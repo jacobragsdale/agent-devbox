@@ -9,8 +9,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-API_PORT="${API_PORT:-18080}"
-TUNNEL_PORT="${TUNNEL_PORT:-18081}"
+API_PORT="${API_PORT:-28080}"
+TUNNEL_PORT="${TUNNEL_PORT:-28081}"
 CATALOG_PATH="${CATALOG_PATH:-$REPO_ROOT/catalog/envs.toml}"
 ENV_ID="${ENV_ID:-fi/python-data}"
 WS_NAME="${WS_NAME:-smoke-bond-prices}"
@@ -59,6 +59,7 @@ API_URL="http://127.0.0.1:${API_PORT}"
 TUNNEL_WS_URL="ws://127.0.0.1:${TUNNEL_PORT}/api/v1/tunnel/ws"
 
 export AGENT_DEVBOX_URL="$API_URL"
+export AGENT_DEVBOX_USER_SSH_CONFIG="$SMOKE_DIR/.ssh/config"
 export AGENT_DEVBOX_STATE_DIR="$SMOKE_DIR/state"
 mkdir -p "$AGENT_DEVBOX_STATE_DIR"
 
@@ -121,19 +122,14 @@ wait_for_health() {
 wait_for_health "api" "${API_URL}/healthz"
 wait_for_health "tunnel" "http://127.0.0.1:${TUNNEL_PORT}/healthz"
 
-has_jq=0
-if command -v jq >/dev/null 2>&1; then
-  has_jq=1
-fi
+command -v jq >/dev/null || { echo "jq is required for smoke assertions" >&2; exit 1; }
 
 check_ok() {
   local label="$1"
   local payload="$2"
-  if [[ "$has_jq" -eq 1 ]]; then
-    if ! printf '%s' "$payload" | jq -e '.ok == true' >/dev/null; then
-      echo "ERROR: ${label} returned ok != true: ${payload}" >&2
-      exit 1
-    fi
+  if ! printf '%s' "$payload" | jq -e '.ok == true' >/dev/null; then
+    echo "ERROR: ${label} returned ok != true: ${payload}" >&2
+    exit 1
   fi
 }
 
@@ -152,9 +148,7 @@ check_ok "env list" "$ENV_LIST_OUT"
 echo "==> [4/12] env check ${ENV_ID} (Bob — expect allowed)"
 BOB_CHECK="$(AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" "$AGENT_DEVBOX_BIN" env check "$ENV_ID" --json)"
 check_ok "env check (Bob)" "$BOB_CHECK"
-if [[ "$has_jq" -eq 1 ]]; then
-  printf '%s' "$BOB_CHECK" | jq -e '.data.allowed == true' >/dev/null
-fi
+printf '%s' "$BOB_CHECK" | jq -e '.data.allowed == true' >/dev/null
 
 echo "==> [5/12] env check ${ENV_ID} (Carol — expect denied, exit 3)"
 set +e
@@ -165,26 +159,18 @@ if [[ "$CAROL_RC" -ne 3 ]]; then
   echo "ERROR: expected exit 3 for Carol env check, got ${CAROL_RC}: ${CAROL_CHECK}" >&2
   exit 1
 fi
-if [[ "$has_jq" -eq 1 ]]; then
-  printf '%s' "$CAROL_CHECK" | jq -e '.data.allowed == false' >/dev/null
-fi
+printf '%s' "$CAROL_CHECK" | jq -e '.data.allowed == false and (.data.missing_groups[0].id|length)>0 and (.data.request_url|startswith("https://"))' >/dev/null
 
 echo "==> [6/12] ws up --env ${ENV_ID} --name ${WS_NAME}"
 WS_UP_OUT="$(AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" "$AGENT_DEVBOX_BIN" ws up --env "$ENV_ID" --name "$WS_NAME" --json)"
 check_ok "ws up" "$WS_UP_OUT"
 
-HOST_ALIAS=""
-if [[ "$has_jq" -eq 1 ]]; then
-  HOST_ALIAS="$(printf '%s' "$WS_UP_OUT" | jq -r '.data.workspace.host_alias')"
-fi
+HOST_ALIAS="$(printf '%s' "$WS_UP_OUT" | jq -r '.data.workspace.host_alias')"
 
 echo "==> [7/12] open ${WS_NAME} --editor none"
 OPEN_OUT="$(AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" "$AGENT_DEVBOX_BIN" open "$WS_NAME" --editor none --json)"
 check_ok "open" "$OPEN_OUT"
 
-if [[ -z "$HOST_ALIAS" ]] && [[ "$has_jq" -eq 1 ]]; then
-  HOST_ALIAS="$(printf '%s' "$OPEN_OUT" | jq -r '.data.host_alias // .data.workspace.host_alias // empty')"
-fi
 
 echo "==> [8/12] ssh-cert ${HOST_ALIAS}"
 AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" \
@@ -200,14 +186,17 @@ check_ok "ws stop" "$STOP_OUT"
 
 echo "==> [11/12] ssh-proxy on stopped workspace (expect fast-fail exit 3, no auto-wake)"
 set +e
-PROXY_OUT="$(AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" "$AGENT_DEVBOX_BIN" ssh-proxy "$HOST_ALIAS" 2>"$SMOKE_DIR/proxy.err")"
+AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" "$AGENT_DEVBOX_BIN" ssh-proxy "$HOST_ALIAS" >"$SMOKE_DIR/proxy.out" 2>"$SMOKE_DIR/proxy.err"
 PROXY_RC=$?
 set -e
-if [[ "$PROXY_RC" -ne 3 ]] || [[ -n "$PROXY_OUT" ]]; then
-  echo "ERROR: expected exit 3 and empty stdout from ssh-proxy on stopped workspace, got rc=${PROXY_RC} stdout=${PROXY_OUT} stderr=$(cat "$SMOKE_DIR/proxy.err")" >&2
+if [[ "$PROXY_RC" -ne 3 ]] || [[ -s "$SMOKE_DIR/proxy.out" ]]; then
+  echo "ERROR: expected exit 3 and empty stdout from ssh-proxy on stopped workspace, got rc=${PROXY_RC} stdout_bytes=$(wc -c <"$SMOKE_DIR/proxy.out") stderr=$(cat "$SMOKE_DIR/proxy.err")" >&2
   exit 1
 fi
 
+grep -qi stopped "$SMOKE_DIR/proxy.err"
+AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" "$AGENT_DEVBOX_BIN" ws show "$WS_NAME" --json | jq -e '.data.status=="stopped" and .data.desired_state=="stopped"' >/dev/null
+echo "    proxy exit=$PROXY_RC stdout_bytes=$(wc -c <"$SMOKE_DIR/proxy.out")"
 echo "==> [12/12] ws rm ${WS_NAME} --yes"
 RM_OUT="$(AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" AGENT_DEVBOX_DEV_GROUPS="$DEV_GROUPS_BOB" "$AGENT_DEVBOX_BIN" ws rm "$WS_NAME" --yes --json)"
 check_ok "ws rm" "$RM_OUT"

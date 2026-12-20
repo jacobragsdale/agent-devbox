@@ -7,14 +7,14 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: agent_devbox
-      POSTGRES_USER: agent_devbox
-      POSTGRES_PASSWORD: agent_devbox_local_dev
+      POSTGRES_USER: devbox
+      POSTGRES_PASSWORD: devbox
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - agent-devbox-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agent_devbox -d agent_devbox"]
+      test: ["CMD-SHELL", "pg_isready -U devbox -d agent_devbox"]
       interval: 5s
       timeout: 3s
       retries: 10
