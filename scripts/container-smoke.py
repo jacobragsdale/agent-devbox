@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import select
 import socket
 import subprocess as sp
 import tempfile
@@ -85,6 +86,7 @@ def sign_skill(tmp):
         "-s",
         str(archive) + ".sig",
         input=archive.read_bytes(),
+        stdout=sp.DEVNULL,
     )
     return "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
 
@@ -109,6 +111,9 @@ def exercise(tmp, stack):
     for name in ("bin", "runtime", "work", "skills", "ssh"):
         (tmp / name).mkdir()
     env = dict(os.environ, NO_PROXY=f"{gateway},127.0.0.1", RUST_LOG="info")
+    # Exercise only the fixture identity and its live group membership.
+    env.pop("AGENT_DEVBOX_TOKEN", None)
+    env.pop("AGENT_DEVBOX_DEV_GROUPS", None)
     auth = dict(
         env,
         ADB_JWT_SECRET=secrets.token_hex(32),
@@ -200,8 +205,7 @@ def exercise(tmp, stack):
         stdout=sp.PIPE,
         text=True,
     ).stdout.strip()
-    stack.callback(run, "docker", "rm", "-f", container)
-    stack.callback(run, "docker", "logs", "--tail", "16", container)
+    stack.callback(run, "docker", "rm", "-f", container, stdout=sp.DEVNULL)
     wait_for(lambda: ready("127.0.0.1", ssh_port))
     opened = cli("open", "demo", "--editor", "none")
     alias = opened["host_alias"]
@@ -329,28 +333,36 @@ def exercise(tmp, stack):
         denied.returncode == 255 and b"remote port forwarding failed" in denied.stderr
     ), denied.stderr
     print("PASS -R rejected")
+
+    def assert_stopped(name, host_alias):
+        assert cli("env", "check", "fi/python-data")["allowed"]
+        before = cli("ws", "show", name)
+        assert before["status"] == before["desired_state"] == "stopped"
+        stopped = sp.run(
+            [BIN / "agent-devbox", "ssh-proxy", host_alias],
+            check=False,
+            env=env,
+            capture_output=True,
+            timeout=4,
+        )
+        assert stopped.returncode == 3 and stopped.stdout == b""
+        assert b"workspace is stopped" in stopped.stderr
+        assert f"agent-devbox open {name}".encode() in stopped.stderr
+        after = cli("ws", "show", name)
+        assert after["status"] == after["desired_state"] == "stopped"
+        assert after["generation"] == before["generation"]
+        print(f"PASS {name} stopped proxy exit 3 stdout_bytes=0 still stopped")
+
     assert cli("ws", "show", "other")["status"] == "running"
     cli("ws", "stop", "other")
-    stopped = sp.run(
-        [BIN / "agent-devbox", "ssh-proxy", other["host_alias"]],
-        check=False,
-        env=env,
-        capture_output=True,
-        timeout=4,
-    )
-    assert (
-        stopped.returncode == 3
-        and stopped.stdout == b""
-        and b"stopped" in stopped.stderr
-    )
-    assert cli("ws", "show", "other")["status"] == "stopped"
+    assert_stopped("other", other["host_alias"])
     upgraded = cli("ws", "upgrade", "other")["workspace"]
     assert upgraded["status"] == "stopped"
     assert not Path(other["cert_path"]).exists()
-    print("PASS stopped proxy exit 3 stdout_bytes=0 still stopped")
     with child(
         *ssh, alias, "echo connected; exec sleep 60", env=env, stdout=sp.PIPE
     ) as session:
+        assert select.select([session.stdout], [], [], 12)[0], "SSH did not connect"
         assert session.stdout.readline() == b"connected\n" and session.poll() is None
         start = time.monotonic()
         (tmp / "revoke").touch()
@@ -359,7 +371,10 @@ def exercise(tmp, stack):
         print(
             f"PASS live session dropped {(time.monotonic() - start):.3f}s after removal"
         )
-    assert cli("ws", "show", "demo")["status"] == "stopped"
+    # Restore access only after the live session has actually terminated.
+    (tmp / "restore").touch()
+    wait_for((tmp / "restored").exists)
+    assert_stopped("demo", alias)
     (tmp / "done").touch()
     assert fixture.wait(timeout=3) == 0
 

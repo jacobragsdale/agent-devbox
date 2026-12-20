@@ -4,7 +4,10 @@
 use agent_devbox_protocol::{sha256_prefixed, Catalog};
 use agent_devbox_server::{
     api_routes::{api_router, ApiState},
-    auth::{CachedDirectoryClient, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_GROUP_FI_ID},
+    auth::{
+        CachedDirectoryClient, DirectoryClient, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID,
+        DEV_GROUP_FI_ID,
+    },
     reconciler::revocation_sweep_once,
     runtime::MemoryRuntime,
     skills::SkillCache,
@@ -88,11 +91,25 @@ async fn container_api() {
     while !dir.join("revoke").exists() {
         tokio::time::sleep(pause).await;
     }
+    let original = directory
+        .lookup_by_principal_id(DEV_BOB_PRINCIPAL_ID)
+        .await
+        .unwrap();
     directory
         .remove_group(DEV_BOB_PRINCIPAL_ID, DEV_GROUP_FI_ID)
         .await;
     assert_eq!(revocation_sweep_once(&state).await.revoked, 1);
     fs::write(dir.join("revoked"), "").unwrap();
+    while !dir.join("restore").exists() {
+        tokio::time::sleep(pause).await;
+    }
+    directory.upsert_user(original).await;
+    state
+        .directory
+        .lookup_by_principal_id_fresh(DEV_BOB_PRINCIPAL_ID)
+        .await
+        .unwrap();
+    fs::write(dir.join("restored"), "").unwrap();
     while !dir.join("done").exists() {
         tokio::time::sleep(pause).await;
     }

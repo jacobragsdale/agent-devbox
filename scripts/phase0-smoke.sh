@@ -9,6 +9,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
+unset AGENT_DEVBOX_TOKEN AGENT_DEVBOX_DEV_GROUPS
 API_PORT="${API_PORT:-28080}"
 TUNNEL_PORT="${TUNNEL_PORT:-28081}"
 CATALOG_PATH="${CATALOG_PATH:-$REPO_ROOT/catalog/envs.toml}"
@@ -194,7 +195,8 @@ if [[ "$PROXY_RC" -ne 3 ]] || [[ -s "$SMOKE_DIR/proxy.out" ]]; then
   exit 1
 fi
 
-grep -qi stopped "$SMOKE_DIR/proxy.err"
+grep -Fq 'workspace is stopped' "$SMOKE_DIR/proxy.err"
+grep -Fq "agent-devbox open $WS_NAME" "$SMOKE_DIR/proxy.err"
 AGENT_DEVBOX_DEV_USER="$DEV_USER_BOB" "$AGENT_DEVBOX_BIN" ws show "$WS_NAME" --json | jq -e '.data.status=="stopped" and .data.desired_state=="stopped"' >/dev/null
 echo "    proxy exit=$PROXY_RC stdout_bytes=$(wc -c <"$SMOKE_DIR/proxy.out")"
 echo "==> [12/12] ws rm ${WS_NAME} --yes"
