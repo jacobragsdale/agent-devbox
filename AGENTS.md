@@ -4,14 +4,14 @@
 
 ## Layout
 
-4-crate Rust workspace (`Cargo.toml`, Rust 2021 edition, `unsafe_code = "forbid"`, `warnings = "deny"`):
+4-crate Rust workspace (`Cargo.toml`, Rust 2021 edition, `warnings = "deny"`):
 
 ```text
 crates/protocol/   Shared wire types, envs.toml schema + validation, error/exit codes,
                    lease math, SSH alias/principal helpers, secret redaction
 crates/cli/        `agent-devbox` binary (Windows + Linux)
 crates/server/     `agent-devbox-server` binary (`--role api` and `--role tunnel`)
-crates/pod-init/   `agent-devbox-pod` static init/entrypoint + in-pod `workspace-ctl`
+crates/pod-init/   `agent-devbox-pod` Debian init/entrypoint + in-pod `workspace-ctl`
 catalog/           Static PR-reviewed `envs.toml` (immutable `@sha256:` image digests)
 base-image/        `agent-devbox/base:debian-12` (UID 1000 `dev`, non-root sshd, uv, CAs)
 skills/            `desktop/` (`official/agent-devbox`) and `workspace/` (`official/agent-devbox-workspace`)
@@ -40,7 +40,7 @@ CARGO_BUILD_JOBS=2 cargo check --locked -p agent-devbox-cli --target x86_64-pc-w
 
 ## Core invariants
 
-- **Strict lints:** Keep `unsafe_code = "forbid"` and `warnings = "deny"` across every crate.
+- **Strict lints:** Keep `warnings = "deny"` everywhere and `unsafe_code = "forbid"` outside CLI. CLI denies unsafe code except for documented Windows FFI in `sspi.rs`.
 - **Two-role server separation:** `--role api` owns K8s RBAC (strictly `adb-sbu-*` namespaces), SSH CA signing keys, directory auth, skill caching, and Postgres. `--role tunnel` holds **zero** K8s RBAC and **zero** CA private keys — it only validates short-lived tunnel JWTs and relays WebSocket bytes to pod `:2222`.
 - **Kubernetes is truth for live state:** Workspaces map to one `StatefulSet` (`replicas: 0 | 1`) + PVC per workspace in `adb-sbu-<sbu>`. Reconcile Postgres against K8s rather than trusting cached DB status alone.
 - **Synchronous `Match exec` SSH cert refresh:** OpenSSH loads `CertificateFile` before launching `ProxyCommand`. Refresh 5-min user certs in `agent-devbox ssh-cert <alias>` via `Match exec`, scoped to one opaque `ws-<id>-g<gen>` principal. Never interpolate user-supplied names into SSH aliases (`adb-<ws-id>` only).

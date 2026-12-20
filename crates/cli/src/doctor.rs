@@ -66,12 +66,12 @@ pub async fn run_doctor(client: &ApiClient, state_dir: &Path) -> DoctorReport {
     // 3. Auth mode
     let auth_status = match client.auth() {
         AuthMode::Bearer(_) | AuthMode::DevHeader { .. } => CheckStatus::Ok,
-        AuthMode::SspiPlaceholder => CheckStatus::Warn,
+        AuthMode::Negotiate if cfg!(windows) => CheckStatus::Ok,
+        AuthMode::Negotiate => CheckStatus::Warn,
     };
     let auth_hint = match client.auth() {
-        AuthMode::SspiPlaceholder => Some(
-            "PORT: Windows SSPI Negotiate not yet configured; set AGENT_DEVBOX_TOKEN or AGENT_DEVBOX_DEV_USER."
-                .to_string(),
+        AuthMode::Negotiate if !cfg!(windows) => Some(
+            "SSPI requires Windows; set AGENT_DEVBOX_TOKEN or AGENT_DEVBOX_DEV_USER.".to_string(),
         ),
         _ => None,
     };

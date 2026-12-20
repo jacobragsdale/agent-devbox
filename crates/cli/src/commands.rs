@@ -94,6 +94,17 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 )
                 .await
             }
+            WsCommand::Upgrade { name_or_id } => {
+                cmd_ws_upgrade(
+                    &client,
+                    &state_dir,
+                    cli.json,
+                    cli.dry_run,
+                    &secrets,
+                    &name_or_id,
+                )
+                .await
+            }
             WsCommand::Stop { name_or_id } => {
                 cmd_ws_stop(
                     &client,
@@ -474,6 +485,41 @@ async fn cmd_ws_extend(
     Ok(ExitCode::Ok)
 }
 
+async fn cmd_ws_upgrade(
+    client: &ApiClient,
+    state_dir: &Path,
+    json_mode: bool,
+    dry_run: bool,
+    secrets: &[&str],
+    name_or_id: &str,
+) -> CliResult<ExitCode> {
+    if dry_run {
+        let path = format!("/api/v1/workspaces/{name_or_id}/upgrade");
+        let plan = json!({"dry_run":true,"action":"ws_upgrade","method":"POST","path":path});
+        emit_ok(json_mode, state_dir, secrets, &plan, |_| {
+            format!("dry-run: would POST {path}")
+        })?;
+    } else {
+        let result = client.ws_upgrade(name_or_id).await?;
+        // Match exec must not reuse a still-fresh certificate from the old generation.
+        let alias = &result.workspace.host_alias;
+        crate::config::parse_host_alias(alias)?;
+        let path = crate::config::ssh_cert_path(state_dir, alias);
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(CliError::with_hint(
+                    ErrorCode::SetupRequired,
+                    format!("upgraded but could not clear the old certificate: {err}"),
+                    format!("Run: agent-devbox open {name_or_id}"),
+                ));
+            }
+        }
+        emit_ok(json_mode, state_dir, secrets, &result, |r| {
+            format_workspace(&r.workspace)
+        })?;
+    }
+    Ok(ExitCode::Ok)
+}
 async fn cmd_ws_stop(
     client: &ApiClient,
     state_dir: &Path,
@@ -605,6 +651,15 @@ async fn cmd_open(
         )
     })?;
     let ssh_config_path = upsert_ssh_config(state_dir, &host_alias, &exe_path)?;
+    if !args.no_ssh_include {
+        let user_path = std::env::var_os("AGENT_DEVBOX_USER_SSH_CONFIG")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".ssh/config")))
+            .ok_or_else(|| {
+                CliError::new(ErrorCode::SetupRequired, "cannot locate user SSH config")
+            })?;
+        crate::ssh::ensure_user_ssh_include(&user_path, &ssh_config_path)?;
+    }
     let ssh_command = format_ssh_command(&ssh_config_path, &host_alias);
 
     let launched = if args.no_launch {

@@ -13,8 +13,7 @@ pub enum AuthMode {
         user: String,
         groups: Option<String>,
     },
-    /// PORT: Windows SSPI / Kerberos Negotiate authentication placeholder.
-    SspiPlaceholder,
+    Negotiate,
 }
 
 impl AuthMode {
@@ -38,14 +37,13 @@ impl AuthMode {
                 };
             }
         }
-        // PORT: Replace with real Windows SSPI Negotiate token acquisition on domain-joined VDIs.
-        Self::SspiPlaceholder
+        Self::Negotiate
     }
 
     pub fn secret_values(&self) -> Vec<&str> {
         match self {
             Self::Bearer(t) => vec![t.as_str()],
-            Self::DevHeader { .. } | Self::SspiPlaceholder => vec![],
+            Self::DevHeader { .. } | Self::Negotiate => vec![],
         }
     }
 
@@ -53,7 +51,7 @@ impl AuthMode {
         match self {
             Self::Bearer(_) => "bearer_token",
             Self::DevHeader { .. } => "dev_header",
-            Self::SspiPlaceholder => "sspi_negotiate_unconfigured",
+            Self::Negotiate => "sspi_negotiate",
         }
     }
 }

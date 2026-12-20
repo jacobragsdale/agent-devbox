@@ -39,7 +39,10 @@ pub fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> CliResult<()> {
             ),
         )
     })?;
-    ensure_private_dir(parent)?;
+    // An overridden user config may live in an existing shared directory.
+    if !parent.is_dir() {
+        ensure_private_dir(parent)?;
+    }
 
     let mut tmp = NamedTempFile::new_in(parent).map_err(|e| {
         CliError::new(
@@ -294,6 +297,67 @@ fn normalize_ssh_path(path: &Path) -> CliResult<String> {
     Ok(s)
 }
 
+/// Keep Include global, even if an earlier manual installation was under a Host block.
+pub fn ensure_user_ssh_include(user: &Path, managed: &Path) -> CliResult<()> {
+    let io_err = |e: std::io::Error| {
+        CliError::new(
+            ErrorCode::SetupRequired,
+            format!("cannot update {}: {e}", user.display()),
+        )
+    };
+    let user = std::path::absolute(user).map_err(io_err)?;
+    let managed = std::path::absolute(managed).map_err(io_err)?;
+    if user == managed || fs::symlink_metadata(&user).is_ok_and(|m| !m.is_file()) {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            "refusing to replace managed config or symlink; use --no-ssh-include",
+        ));
+    }
+    let path = normalize_ssh_path(&managed)?;
+    if path.contains(['"', '*', '?', '[', '%', '$']) {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            "unsafe SSH Include path",
+        ));
+    }
+    let original = match fs::read(&user) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(io_err(e)),
+    };
+    let include = format!("Include \"{path}\"");
+    let mut out = format!("{include}\n").into_bytes();
+    for line in original.split_inclusive(|b| *b == b'\n') {
+        if line.trim_ascii() != include.as_bytes() {
+            out.extend_from_slice(line);
+        }
+    }
+    if out != original {
+        write_private_file_atomic(&user, &out)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn include_is_global_atomic_and_repeatable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user = tmp.path().join(".ssh/config");
+    let managed = tmp.path().join("agent devbox/config");
+    let include = format!("Include \"{}\"\n", normalize_ssh_path(&managed).unwrap());
+    for content in ["", "Host legacy\r\n  User dev\r\nMatch all\r\n"] {
+        if !content.is_empty() {
+            fs::write(&user, format!("{content}{include}")).unwrap();
+        }
+        for _ in 0..2 {
+            ensure_user_ssh_include(&user, &managed).unwrap();
+            assert_eq!(
+                fs::read_to_string(&user).unwrap(),
+                format!("{include}{content}")
+            );
+        }
+    }
+}
+
 fn escape_exec_arg(s: &str) -> String {
     s.replace('"', "\\\"")
 }
@@ -310,14 +374,29 @@ pub fn render_ssh_config_stanza(
 ) -> CliResult<String> {
     parse_host_alias(host_alias)?;
     let exe = normalize_ssh_path(exe_path)?;
-    let exe_exec = escape_exec_arg(&exe);
+    // Inbox Windows OpenSSH 9.5 misparses escaped inner quotes in Match exec.
+    // Avoid the second layer for shell-safe installation paths.
+    if exe.contains(['"', '$', '`', '%']) {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            "unsafe SSH executable path",
+        ));
+    }
+    let exe_exec = if exe
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/:._-".contains(c))
+    {
+        exe.clone()
+    } else {
+        escape_exec_arg(&format!("\"{exe}\""))
+    };
     let identity = normalize_ssh_path(identity_path)?;
     let cert = normalize_ssh_path(cert_path)?;
     let known_hosts = normalize_ssh_path(known_hosts_path)?;
 
     Ok(format!(
         "# BEGIN agent-devbox {host_alias}\n\
-Match host {host_alias} exec \"\\\"{exe_exec}\\\" ssh-cert {host_alias}\"\n\
+Match host {host_alias} exec \"{exe_exec} ssh-cert {host_alias}\"\n\
 Host {host_alias}\n\
   User dev\n\
   IdentityFile \"{identity}\"\n\

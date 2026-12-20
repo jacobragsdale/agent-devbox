@@ -493,6 +493,7 @@ async fn e2e_env_ws_open_cert_and_ws_proxy_relay() {
     let u = base_url.clone();
     let out = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_agent-devbox"))
+            .env("AGENT_DEVBOX_USER_SSH_CONFIG", dir_path.join(".ssh/config"))
             .env("AGENT_DEVBOX_STATE_DIR", dir_path)
             .env("AGENT_DEVBOX_DEV_USER", "alice@contoso.com")
             .env("NO_PROXY", "127.0.0.1,localhost")

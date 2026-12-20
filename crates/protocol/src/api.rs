@@ -9,6 +9,7 @@ pub mod routes {
     pub const WHOAMI: &str = "/api/v1/whoami";
     pub const ENVS: &str = "/api/v1/envs";
     pub const WORKSPACES: &str = "/api/v1/workspaces";
+    pub const WORKSPACE_UPGRADE: &str = "/api/v1/workspaces/{id_or_name}/upgrade";
     pub const POD_STATUS: &str = "/api/v1/pod/status";
     pub const POD_EXTEND: &str = "/api/v1/pod/extend";
     pub const POD_STOP: &str = "/api/v1/pod/stop";
@@ -217,4 +218,10 @@ pub struct TunnelRevokeRequest {
     pub workspace_id: String,
     #[serde(default)]
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceUpgradeResponse {
+    pub workspace: WorkspaceView,
+    pub previous_digest: String,
 }

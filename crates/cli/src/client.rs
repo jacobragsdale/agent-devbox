@@ -28,6 +28,7 @@ impl ApiClient {
         let base_url = parse_base_url(raw_url)?;
         let timeout = Duration::from_secs(timeout_secs.max(1));
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent(concat!("agent-devbox/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -79,8 +80,15 @@ impl ApiClient {
         Ok(url)
     }
 
-    fn apply_auth(&self, req: RequestBuilder) -> RequestBuilder {
-        match &self.auth {
+    fn apply_auth(&self, url: Url, method: Method) -> CliResult<RequestBuilder> {
+        if url.origin() != self.base_url.origin() {
+            return Err(CliError::new(
+                ErrorCode::InvalidInput,
+                "unexpected API origin",
+            ));
+        }
+        let req = self.http.request(method, url);
+        Ok(match &self.auth {
             AuthMode::Bearer(token) => req.bearer_auth(token),
             AuthMode::DevHeader { user, groups } => {
                 let req = req.header("X-Dev-User", user);
@@ -90,9 +98,25 @@ impl ApiClient {
                     req
                 }
             }
-            // PORT: Attach real Windows SSPI Negotiate Authorization header here.
-            AuthMode::SspiPlaceholder => req,
-        }
+            #[cfg(windows)]
+            AuthMode::Negotiate => {
+                let host = self
+                    .base_url
+                    .domain()
+                    .filter(|_| self.base_url.scheme() == "https")
+                    .ok_or_else(|| {
+                        CliError::new(
+                            ErrorCode::SetupRequired,
+                            "Windows SSO requires an HTTPS API hostname",
+                        )
+                    })?;
+                let token = crate::sspi::negotiate_token(host)
+                    .map_err(|e| CliError::new(ErrorCode::Unauthorized, e))?;
+                req.header(header::AUTHORIZATION, format!("Negotiate {token}"))
+            }
+            #[cfg(not(windows))]
+            AuthMode::Negotiate => req,
+        })
     }
 
     async fn send_json<T: DeserializeOwned>(
@@ -102,8 +126,7 @@ impl ApiClient {
         body: Option<&impl Serialize>,
     ) -> CliResult<T> {
         let url = self.endpoint(segments)?;
-        let mut req = self.http.request(method, url);
-        req = self.apply_auth(req);
+        let mut req = self.apply_auth(url, method)?;
         req = req.header(header::ACCEPT, "application/json");
         if let Some(payload) = body {
             req = req.json(payload);
@@ -147,13 +170,14 @@ impl ApiClient {
     }
 
     fn enrich_auth_error(&self, err: CliError, status: StatusCode) -> CliError {
-        if matches!(self.auth, AuthMode::SspiPlaceholder)
+        if !cfg!(windows)
+            && matches!(self.auth, AuthMode::Negotiate)
             && (status == StatusCode::UNAUTHORIZED || err.code == ErrorCode::Unauthorized)
         {
             return CliError::with_hint(
                 ErrorCode::SetupRequired,
-                "authentication required: Windows SSPI Negotiate is not yet configured in this build",
-                "PORT: Enable SSPI Negotiate on domain-joined VDIs, or set AGENT_DEVBOX_TOKEN / AGENT_DEVBOX_DEV_USER.",
+                "authentication required: SSPI requires Windows",
+                "Set AGENT_DEVBOX_TOKEN / AGENT_DEVBOX_DEV_USER.",
             );
         }
         err
@@ -218,6 +242,18 @@ impl ApiClient {
         self.send_json(
             Method::GET,
             &[routes::ENVS, sbu, name, "check"],
+            None::<&()>,
+        )
+        .await
+    }
+
+    pub async fn ws_upgrade(
+        &self,
+        key: &str,
+    ) -> CliResult<agent_devbox_protocol::WorkspaceUpgradeResponse> {
+        self.send_json(
+            Method::POST,
+            &[routes::WORKSPACES, key, "upgrade"],
             None::<&()>,
         )
         .await
@@ -311,5 +347,27 @@ fn status_to_error_code(status: StatusCode) -> ErrorCode {
         StatusCode::SERVICE_UNAVAILABLE => ErrorCode::DirectoryUnavailable,
         StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => ErrorCode::Timeout,
         _ => ErrorCode::RuntimeError,
+    }
+}
+
+#[test]
+fn authentication_is_bound_to_configured_origin() {
+    let api = ApiClient::new(
+        "https://api.example.com",
+        5,
+        AuthMode::Bearer("fixture".into()),
+    )
+    .unwrap();
+    assert!(api
+        .apply_auth(api.endpoint(&["healthz"]).unwrap(), Method::GET)
+        .is_ok());
+    for other in [
+        "https://other.example.com/",
+        "https://api.example.com:8443/",
+        "http://api.example.com/",
+    ] {
+        assert!(api
+            .apply_auth(Url::parse(other).unwrap(), Method::GET)
+            .is_err());
     }
 }

@@ -9,6 +9,9 @@ pub mod error;
 pub mod output;
 pub mod proxy;
 pub mod ssh;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod sspi;
 
 use std::ffi::OsString;
 

@@ -102,6 +102,8 @@ pub enum WsCommand {
         #[arg(long)]
         minutes: Option<u32>,
     },
+    /// Replace the image with the catalog version, retaining /work.
+    Upgrade { name_or_id: String },
     /// Stop a running workspace (scales StatefulSet to 0, keeps PVC).
     Stop {
         /// Workspace name or opaque ID.
@@ -165,4 +167,7 @@ pub struct OpenArgs {
     /// Prepare SSH config/cert and ensure workspace is running without launching an editor.
     #[arg(long)]
     pub no_launch: bool,
+    /// Manage the editor's SSH configFile yourself.
+    #[arg(long)]
+    pub no_ssh_include: bool,
 }

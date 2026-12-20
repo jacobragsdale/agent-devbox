@@ -34,5 +34,9 @@ url.workspace = true
 [dev-dependencies]
 axum.workspace = true
 
-[lints]
-workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authentication_Identity", "Win32_Security_Credentials"] }
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "deny"

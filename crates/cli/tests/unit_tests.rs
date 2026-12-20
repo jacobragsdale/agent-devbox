@@ -46,7 +46,7 @@ fn ssh_config_stanza_has_required_hardening_and_no_percent_n() {
     .unwrap();
 
     assert!(stanza.contains(
-        r#"Match host adb-01j9x7k2ab exec "\"C:/ProgramData/agent-devbox/agent-devbox.exe\" ssh-cert adb-01j9x7k2ab""#
+        r#"Match host adb-01j9x7k2ab exec "C:/ProgramData/agent-devbox/agent-devbox.exe ssh-cert adb-01j9x7k2ab""#
     ));
     assert!(stanza.contains("Host adb-01j9x7k2ab"));
     assert!(stanza.contains("User dev"));
@@ -289,6 +289,7 @@ async fn cli_ws_rm_without_yes_returns_usage_exit_code() {
 async fn cli_dry_run_commands_do_not_touch_server_or_disk() {
     let dir = TempDir::new().unwrap();
     for args in [
+        vec!["--json", "--dry-run", "ws", "upgrade", "demo"],
         vec![
             "--json",
             "--url",
