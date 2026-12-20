@@ -14,20 +14,20 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Install unixODBC runtime libraries (placeholder for vendor ODBC drivers such as SQL Server / Oracle).
 # PORT: Install Microsoft msodbcsql18 or Oracle Instant Client from internal package mirror.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      unixodbc \
+      unixodbc odbcinst \
       libaio1 \
- && rm -rf /var/lib/apt/lists/* \
+ && apt-get clean \
  && mkdir -p /run/secrets/sbu \
  && chmod 0555 /run/secrets/sbu
 
 ENV UV_SYSTEM_PYTHON=1 \
-    UV_PYTHON_PREFERENCE=only-managed \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
     SBU_SECRETS_DIR=/run/secrets/sbu
 
 RUN uv python install 3.12 --install-dir /opt/python \
  && chmod -R a+rX /opt/python \
- && ln -sf /opt/python/cpython-3.12*/bin/python3.12 /usr/local/bin/python3 \
- && ln -sf /opt/python/cpython-3.12*/bin/python3.12 /usr/local/bin/python
+ && ln -sf "$(uv python find --managed-python 3.12)" /usr/local/bin/python3 \
+ && ln -sf "$(uv python find --managed-python 3.12)" /usr/local/bin/python
 
 # PORT: Install internal risk analytics libraries from private PyPI via BuildKit secret.
 # RUN --mount=type=secret,id=pypi_netrc,target=/root/.netrc \

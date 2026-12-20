@@ -10,7 +10,7 @@ USER root
 
 # PORT: Configure internal PyPI index / credentials at build time (never bake tokens into layers).
 ENV UV_SYSTEM_PYTHON=1 \
-    UV_PYTHON_PREFERENCE=only-managed \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
     FI_DATA_API_URL=https://fi-data-api.contoso.internal
 
 # Install Python 3.12 via uv and pre-install non-secret FI client packages.
@@ -18,8 +18,8 @@ ENV UV_SYSTEM_PYTHON=1 \
 #       fetched from https://pypi.contoso.internal/simple via BuildKit secrets if required.
 RUN uv python install 3.12 --install-dir /opt/python \
  && chmod -R a+rX /opt/python \
- && ln -sf /opt/python/cpython-3.12*/bin/python3.12 /usr/local/bin/python3 \
- && ln -sf /opt/python/cpython-3.12*/bin/python3.12 /usr/local/bin/python
+ && ln -sf "$(uv python find --managed-python 3.12)" /usr/local/bin/python3 \
+ && ln -sf "$(uv python find --managed-python 3.12)" /usr/local/bin/python
 
 # Placeholder FI Data API dependencies (commented internal packages for reference):
 # RUN --mount=type=secret,id=pypi_netrc,target=/root/.netrc \

@@ -23,7 +23,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Prepare workspace directories, locked-down sshd config, principals, and RO skills.
-    Init(InitArgs),
+    Init(Box<InitArgs>),
     /// Manage the current workspace from inside the pod using the mounted workspace token.
     #[command(name = "workspace-ctl")]
     WorkspaceCtl(WorkspaceCtlArgs),
@@ -39,6 +39,13 @@ struct InitArgs {
 
     #[arg(long, env = "AGENT_DEVBOX_SKILLS_DIR", default_value = DEFAULT_SKILLS_DIR)]
     skills_dir: PathBuf,
+
+    #[arg(
+        long,
+        env = "AGENT_DEVBOX_BIN_DIR",
+        default_value = "/opt/agent-devbox/bin"
+    )]
+    bin_dir: PathBuf,
 
     #[arg(long, env = "AGENT_DEVBOX_WORKSPACE_ID")]
     workspace_id: String,
@@ -76,7 +83,7 @@ struct InitArgs {
 #[derive(Debug, Args)]
 struct WorkspaceCtlArgs {
     #[arg(long, global = true, env = "AGENT_DEVBOX_POD_API_URL")]
-    api_url: String,
+    api_url: Option<String>,
 
     #[arg(
         long,
@@ -152,6 +159,7 @@ async fn execute() -> Result<u8> {
                 work_dir: args.work_dir,
                 runtime_dir: args.runtime_dir,
                 skills_dir: args.skills_dir,
+                bin_dir: args.bin_dir,
                 workspace_id: args.workspace_id,
                 generation: args.generation,
                 host_key_path: args.host_key_path,
@@ -182,7 +190,12 @@ async fn execute() -> Result<u8> {
                 WorkspaceCtlSubcommand::Stop { json } => (WorkspaceCtlAction::Stop, json),
             };
 
-            let outcome = run_workspace_ctl(&args.api_url, &args.token_file, action).await?;
+            let url = match args.api_url {
+                Some(url) => url,
+                None => std::fs::read_to_string(PathBuf::from(DEFAULT_RUNTIME_DIR).join("api_url"))
+                    .context("missing pod API URL")?,
+            };
+            let outcome = run_workspace_ctl(url.trim(), &args.token_file, action).await?;
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&outcome.raw_json)?);
             } else if let Some(ws) = &outcome.workspace {

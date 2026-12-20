@@ -26,8 +26,8 @@ fi
 
 if test -w /work/repo; then
   probe="/work/repo/.smoke-$$"
-  touch "${probe}"
-  rm -f "${probe}"
+  touch "${probe:?}"
+  rm -f "${probe:?}"
 fi
 
 echo "[sbu-fi smoke] checking Python packages..."

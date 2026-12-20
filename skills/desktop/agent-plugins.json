@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "source": {
+    "id": "agent-devbox",
+    "name": "Agent Devbox Desktop",
+    "description": "Manage isolated devbox workspaces from the desktop."
+  },
+  "packages": [
+    {
+      "id": "agent-devbox",
+      "name": "Agent Devbox Desktop",
+      "description": "Manage isolated devbox workspaces from the desktop.",
+      "components": [
+        {
+          "kind": "skill",
+          "path": "skills/agent-devbox"
+        }
+      ]
+    }
+  ]
+}

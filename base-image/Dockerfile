@@ -5,11 +5,11 @@
 #       and copy the corporate root CA certificate into /usr/local/share/ca-certificates/
 #       before running update-ca-certificates.
 
-FROM debian:bookworm-slim
-
 ARG UV_VERSION=0.13.1
 # PORT: Mirror ghcr.io/astral-sh/uv into contoso.azurecr.io/mirrors/uv
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:${UV_VERSION}
+FROM ${UV_IMAGE} AS uv
+FROM debian:bookworm-slim
 ARG DEV_UID=1000
 ARG DEV_GID=1000
 
@@ -26,24 +26,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       jq \
       ripgrep \
       libstdc++6 \
- && rm -rf /var/lib/apt/lists/* \
+ && apt-get clean && find /etc/ssh -name 'ssh_host_*' -type f -delete \
  && mkdir -p /run/sshd
 
 # PORT: Inject corporate root CA bundle here, e.g.:
 # COPY certs/contoso-root-ca.crt /usr/local/share/ca-certificates/contoso-root-ca.crt
 # RUN update-ca-certificates
 
-COPY --from=${UV_IMAGE} /uv /uvx /usr/local/bin/
+COPY --from=uv /uv /uvx /usr/local/bin/
 
 # Create unprivileged user `dev` (UID 1000, HOME=/work/.home), zero sudo, strip setuid/setgid bits.
 RUN groupadd --gid "${DEV_GID}" dev \
- && useradd --uid "${DEV_UID}" --gid "${DEV_GID}" --home-dir /work/.home --no-create-home --shell /bin/bash dev \
+ && useradd --password '*' --uid "${DEV_UID}" --gid "${DEV_GID}" --home-dir /work/.home --no-create-home --shell /bin/bash dev \
  && mkdir -p /work/repo /work/.home /work/scratch /opt/agent-devbox/bin /opt/agent-devbox/runtime /opt/agent-devbox/skills \
  && chown -R "${DEV_UID}:${DEV_GID}" /work /opt/agent-devbox \
- && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} + || true
+ && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} +
 
 ENV HOME=/work/.home \
-    UV_NATIVE_TLS=1 \
+    UV_SYSTEM_CERTS=1 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \

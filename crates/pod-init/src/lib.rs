@@ -17,7 +17,7 @@ pub const DEFAULT_RUNTIME_DIR: &str = "/opt/agent-devbox/runtime";
 pub const DEFAULT_SKILLS_DIR: &str = "/opt/agent-devbox/skills";
 pub const DEFAULT_HOST_KEY_PATH: &str = "/opt/agent-devbox/runtime/ssh_host_ed25519_key";
 pub const DEFAULT_USER_CA_PUBKEY_PATH: &str = "/opt/agent-devbox/runtime/user_ca.pub";
-pub const DEFAULT_TOKEN_FILE: &str = "/opt/agent-devbox/runtime/token";
+pub const DEFAULT_TOKEN_FILE: &str = "/run/agent-devbox/ssh/workspace_token";
 pub const DEFAULT_SSH_USER: &str = "dev";
 pub const DEFAULT_SSH_PORT: u16 = 2222;
 
@@ -67,6 +67,7 @@ pub struct InitConfig {
     pub work_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub skills_dir: PathBuf,
+    pub bin_dir: PathBuf,
     pub workspace_id: String,
     pub generation: u64,
     pub host_key_path: PathBuf,
@@ -89,6 +90,30 @@ pub struct InitSummary {
     pub principals_path: PathBuf,
     pub principal: String,
     pub installed_skills: Vec<String>,
+}
+
+fn stage_helper(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let pod = dir.join("agent-devbox-pod");
+    let tmp = dir.join(".agent-devbox-pod.tmp");
+    if let Err(err) = fs::copy(std::env::current_exe()?, &tmp) {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
+        ) {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(tmp, pod)?;
+    ensure_symlink(Path::new("agent-devbox-pod"), &dir.join("workspace-ctl"))
 }
 
 /// Runs the full pod `init` sequence.
@@ -116,6 +141,12 @@ pub async fn run_init(cfg: &InitConfig) -> Result<InitSummary> {
         &layout.home_dir,
     )?;
 
+    stage_helper(&cfg.bin_dir)?;
+    // sshd starts sessions with a clean environment. Keep endpoint discovery
+    // on the read-only runtime volume, separate from the projected token.
+    if let Some(url) = &cfg.api_url {
+        write_file_atomic(&cfg.runtime_dir.join("api_url"), url.as_bytes(), 0o644)?;
+    }
     let mut installed_skills = Vec::new();
     if !cfg.skills.is_empty() {
         let Some(api_url) = cfg.api_url.as_deref() else {
@@ -237,6 +268,8 @@ pub fn render_sshd_config(
 Port {ssh_port}
 HostKey {host_key}
 TrustedUserCAKeys {user_ca}
+AuthorizedKeysFile none
+AllowStreamLocalForwarding no
 AuthorizedPrincipalsFile {principals}
 AllowTcpForwarding local
 PermitOpen 127.0.0.1:* localhost:*
@@ -260,7 +293,7 @@ AllowUsers {ssh_user}
 
     if !home.chars().any(char::is_whitespace) {
         cfg.push_str(&format!(
-            "SetEnv PATH=/opt/agent-devbox/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME={home} UV_NATIVE_TLS=1 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt\n"
+            "SetEnv PATH=/opt/agent-devbox/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME={home} UV_SYSTEM_CERTS=1 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt\n"
         ));
     }
 
@@ -470,7 +503,15 @@ pub fn install_skill_archive_verified(
             format!("failed to replace existing skill dir {}", target.display())
         })?;
     }
-    if let Err(err) = fs::rename(&staging, &target) {
+    // V2 packages wrap a component in skills/<package-id>. Also accept
+    // single-skill archives rooted directly at SKILL.md.
+    let nested = staging.join("skills").join(skill_name);
+    let source = if nested.join("SKILL.md").is_file() {
+        &nested
+    } else {
+        &staging
+    };
+    if let Err(err) = fs::rename(source, &target) {
         let _ = fs::remove_dir_all(&staging);
         return Err(err).with_context(|| {
             format!(
@@ -481,6 +522,9 @@ pub fn install_skill_archive_verified(
         });
     }
 
+    if source != &staging {
+        fs::remove_dir_all(staging)?;
+    }
     Ok(target)
 }
 
@@ -856,6 +900,20 @@ mod tests {
 
         // Calling a second time is idempotent.
         prepare_workspace_layout(&work_dir, &skills_dir).unwrap();
+    }
+
+    #[test]
+    fn helper_is_executable_and_link_is_relative() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        stage_helper(tmp.path()).unwrap();
+        stage_helper(tmp.path()).unwrap();
+        let link = tmp.path().join("workspace-ctl");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("agent-devbox-pod"));
+        assert_eq!(
+            fs::metadata(link).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 
     #[test]

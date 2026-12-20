@@ -69,9 +69,15 @@ agent-devbox ws up --env <sbu>/<env> --name <name> --json
 agent-devbox ws list --json
 agent-devbox ws show <name> --json
 
-# Configure isolated SSH config + host pubkey, wake if stopped, and launch Remote-SSH
+# On request, apply the current catalog image. A running workspace restarts,
+# disconnecting active sessions and retaining /work. A stopped one stays stopped.
+agent-devbox ws upgrade <name> --dry-run --json
+agent-devbox ws upgrade <name> --json
+
+# Configure SSH (use --no-ssh-include to manage the user config separately),
+# wake if stopped, and launch Remote-SSH
 agent-devbox open <name> --json
-agent-devbox open <name> --editor cursor --json   # cursor | code | ssh
+agent-devbox open <name> --editor cursor --json   # cursor | code | ssh | none
 
 # Extend lease, stop pod (keeps PVC), or permanently delete StatefulSet + PVC
 agent-devbox ws extend <name> --json
