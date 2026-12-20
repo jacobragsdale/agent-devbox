@@ -7,7 +7,6 @@ use agent_devbox_protocol::ErrorCode;
 use ssh_key::{Algorithm, Certificate, LineEnding, PrivateKey};
 use tempfile::NamedTempFile;
 
-use crate::args::EditorChoice;
 use crate::config::{
     parse_host_alias, ssh_cert_path, ssh_certs_dir, ssh_config_path, ssh_dir, ssh_known_hosts_path,
     ssh_private_key_path, ssh_public_key_path,
@@ -475,28 +474,7 @@ pub fn format_ssh_command(config_path: &Path, host_alias: &str) -> String {
     format!("ssh -F \"{cfg}\" {host_alias}")
 }
 
-/// Launches Cursor or VS Code against Remote-SSH `adb-<id>` at `/work/repo`.
-pub fn launch_editor(editor: EditorChoice, host_alias: &str) -> CliResult<()> {
-    let bin = match editor {
-        EditorChoice::Cursor => "cursor",
-        EditorChoice::Code => "code",
-        EditorChoice::Ssh | EditorChoice::None => return Ok(()),
-    };
-    let remote = format!("ssh-remote+{host_alias}");
-    std::process::Command::new(bin)
-        .arg("--remote")
-        .arg(remote)
-        .arg("/work/repo")
-        .spawn()
-        .map_err(|e| {
-            CliError::with_hint(
-                ErrorCode::SetupRequired,
-                format!("failed to launch `{bin}`: {e}"),
-                format!("Ensure `{bin}` is on PATH or re-run with --editor ssh / --no-launch."),
-            )
-        })?;
-    Ok(())
-}
+pub use crate::editor::launch_editor;
 
 /// Checks POSIX/existence metadata for `<state_dir>/ssh`.
 pub fn check_ssh_dir_permissions(state_dir: &Path) -> (bool, String) {

@@ -33,6 +33,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "url",
  "windows-sys 0.61.2",
+ "winsafe",
 ]
 
 [[package]]
@@ -4551,6 +4552,12 @@ checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "wit-bindgen"

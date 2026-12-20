@@ -5,6 +5,7 @@ pub mod client;
 pub mod commands;
 pub mod config;
 pub mod doctor;
+mod editor;
 pub mod error;
 pub mod output;
 pub mod proxy;

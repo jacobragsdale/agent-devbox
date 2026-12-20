@@ -1,11 +1,12 @@
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::client::ApiClient;
 use crate::config::{AuthMode, ProxyEnv};
+use crate::editor::tool_path;
 use crate::ssh::check_ssh_dir_permissions;
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,7 +164,7 @@ pub async fn run_doctor(client: &ApiClient, state_dir: &Path) -> DoctorReport {
 }
 
 fn check_tool_version(name: &str, bin: &str, args: &[&str], required: bool) -> DoctorCheck {
-    match Command::new(bin).args(args).output() {
+    match tool_path(bin).and_then(|path| Command::new(path).args(args).output()) {
         Ok(out) => {
             // `ssh -V` prints to stderr; `cursor --version` / `code --version` print to stdout.
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -174,7 +175,7 @@ fn check_tool_version(name: &str, bin: &str, args: &[&str], required: bool) -> D
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("present");
-            if out.status.success() || !first.is_empty() {
+            if out.status.success() {
                 DoctorCheck {
                     name: name.to_string(),
                     status: CheckStatus::Ok,
