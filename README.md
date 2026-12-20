@@ -2,6 +2,8 @@
 
 An agent-first Rust CLI and thin AKS control plane giving engineers and technical builders on-demand, isolated Linux dev containers built from SBU-maintained ACR images, accessed natively via **Cursor** or **VS Code Remote-SSH** with pre-installed `agent-plugins` skills — zero `kubectl`, zero manual SSH keys, and zero local code checkouts on the Citrix Windows VDI.
 
+[Phase 0 test report](docs/phase0-report.md) covers live SSH, Windows editor limitations, and the outstanding release gates.
+
 ## Architecture
 
 One server binary deployed as two separate Kubernetes Deployments (`--role api` and `--role tunnel`) so pod-creating RBAC and SSH CA keys never sit in the process relaying untrusted streams:
@@ -10,10 +12,10 @@ One server binary deployed as two separate Kubernetes Deployments (`--role api` 
 Citrix VDI (Windows)                    AKS Control Plane (Namespace: adb-system)
 ┌─────────────────────────────────┐     ┌───────────────────────────────────────────────┐
 │ Cursor / VS Code (+ Copilot)    │     │ Deployment 1: agent-devbox-api                │
-│  • Desktop skill (agent-plugins)│HTTPS│  • Kerberos/Entra SSO + AD object-ID checks   │
+│  • Desktop skill (agent-plugins)│HTTPS│  • Kerberos SSO + AD and Entra ID checks      │
 │  • agent-devbox.exe (Rust CLI)  │────▶│  • Static envs.toml catalog + access API      │
 │    - Match exec: ssh-cert       │     │  • K8s StatefulSet/PVC orchestrator           │
-│    - ProxyCommand: ssh-proxy    │     │  • Ephemeral User SSH CA signer (5-min certs) │
+│    - ProxyCommand: ssh-proxy    │     │  • User SSH CA signer (5-min certificates)    │
 │  • Editor localhost preview     │     │  • Server-side agent-plugins skill cache      │
 └───────────────┬─────────────────┘     │  • PostgreSQL 16 (quotas, leases, audit)      │
                 │ HTTPS/1.1 WebSocket   └──────────────────────┬────────────────────────┘
@@ -35,7 +37,7 @@ Citrix VDI (Windows)                    AKS Control Plane (Namespace: adb-system
 crates/protocol/   Shared wire types, envs.toml schema, exit codes, lease math, redaction
 crates/cli/        Signed Windows + Linux CLI binary (`agent-devbox`)
 crates/server/     Axum control plane supporting `--role api` and `--role tunnel`
-crates/pod-init/   Static init/entrypoint + in-pod `workspace-ctl` helper (`agent-devbox-pod`)
+crates/pod-init/   Debian init/entrypoint + in-pod `workspace-ctl` helper (`agent-devbox-pod`)
 catalog/           Static, PR-reviewed SBU environment definitions (`envs.toml`)
 base-image/        Platform base image (`debian-12`, UID 1000 `dev`, sshd, git, uv, CAs)
 skills/desktop/    `official/agent-devbox` skill for Cursor / VS Code on Windows VDIs
@@ -68,9 +70,12 @@ All user-facing commands accept `--json` and emit `{ "ok": true, "data": ... }` 
 | `agent-devbox ws up --env <id> --name <name> --json` | Idempotently create or wake a workspace and wait for readiness |
 | `agent-devbox ws list \| show <name> --json` | List workspaces, K8s status, `image_drift`, and lease expiry |
 | `agent-devbox ws extend \| stop \| rm --yes <name> --json` | Extend lease, scale to `0` (keep PVC), or delete StatefulSet + PVC |
-| `agent-devbox open <name> [--editor cursor\|code\|ssh] --json` | Write isolated SSH config + host key, wake if stopped, launch Remote-SSH |
+| `agent-devbox ws upgrade <name> [--dry-run] --json` | Repin to the catalog image and rotate the generation. Running workspaces restart with the same PVC. Stopped ones stay stopped. |
+| `agent-devbox open <name> [--editor cursor\|code\|ssh\|none] [--no-ssh-include] --json` | Write isolated SSH config + host key, wake if stopped, launch Remote-SSH |
 | `agent-devbox ssh-cert <alias>` | Hidden synchronous `Match exec` 5-min SSH certificate refresher |
 | `agent-devbox ssh-proxy <alias>` | Hidden `ProxyCommand` WebSocket relay (stdout = raw SSH bytes only) |
+
+By default, `open` prepends a global Include to `~/.ssh/config`. Set `AGENT_DEVBOX_USER_SSH_CONFIG` to use a different file or pass `--no-ssh-include` and point `remote.SSH.configFile` at the managed file printed by `open`. On Windows the CLI uses SSPI for the configured HTTPS API unless a bearer or dev override is set.
 
 Inside a pod, agents use `/opt/agent-devbox/bin/workspace-ctl status|extend|stop --json`.
 
@@ -89,6 +94,18 @@ Run the reproducible local smoke test (starts `--role api` and `--role tunnel` i
 ```sh
 ./scripts/phase0-smoke.sh
 ```
+
+The smoke script needs `jq` and free loopback ports 28080 and 28081. For live PostgreSQL, set `TEST_DATABASE_URL` to an isolated PostgreSQL 16 database and run `CARGO_BUILD_JOBS=2 cargo test --locked -p agent-devbox-server --test pg_store -- --test-threads=2`. Without the variable the test returns early.
+
+For the real container test, use a Linux Docker bridge and a UID 1000 checkout. Build from the repository root.
+
+```sh
+docker build -t agent-devbox-base:phase0 base-image
+docker build -t agent-devbox-init:phase0 -f crates/pod-init/Dockerfile .
+python3 scripts/container-smoke.py
+```
+
+The test builds the workspace, signs a fixture archive, runs the API router with test directory and runtime adapters, and starts a separate tunnel process. It uses real OpenSSH and removes its own test container.
 
 ## Porting to work
 

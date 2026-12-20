@@ -25,19 +25,38 @@ Search the repository for `PORT:` before deploying internally (`rg 'PORT:'`). Re
 
 | Area | Placeholder in public repo | Work value to supply | Where to update |
 | --- | --- | --- | --- |
-| API & tunnel URLs | `https://devbox.contoso.internal`, `wss://tunnel.contoso.internal` | Real internal HTTPS origins (separate hostnames or paths matching ingress) | `skills/desktop/SKILL.md`, Helm values (`deploy/helm/agent-devbox/`), CLI defaults / fleet policy |
+| API & tunnel URLs | `https://devbox.contoso.internal`, `wss://tunnel.contoso.internal` | Real internal HTTPS origins (separate hostnames or paths matching ingress) | `skills/desktop/skills/agent-devbox/SKILL.md`, Helm values (`deploy/helm/agent-devbox/`), CLI defaults / fleet policy |
 | Kerberos SSO / SPN | Placeholder SPN & keytab path | Real `HTTP/<devbox-host>@CORP.CONTOSO.COM` SPN, `KRB5_KTNAME`, `krb5.conf`, readable by non-root UID | Server Helm values & Secret mount (build `--role api` with `--features kerberos`) |
 | LDAP group checks | Placeholder domain/DC/bind | Real AD domain/LDAPS endpoint, query by `objectGUID`, and explicit disabled-account filter `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` with 60s TTL & fail-closed (`503`) | `crates/server` config / Helm values |
 | Entra OIDC / Graph (if used) | Placeholder tenant/client IDs | Real Entra tenant ID, API app registration, and Graph group lookup (using stable Entra OIDs) | `crates/server` config / Helm values |
-| `agent-plugins` workload auth | `https://marketplace.contoso.internal` | Real marketplace URL + `Auth__Machines` / `Auth__WorkloadReaders` workload JWT config for server-side skill caching | `crates/server` config / Helm values, `skills/desktop/SKILL.md` |
+| `agent-plugins` workload auth | `https://marketplace.contoso.internal` | Real marketplace URL + `Auth__Machines` / `Auth__WorkloadReaders` workload JWT config for server-side skill caching | `crates/server` config / Helm values, `skills/desktop/skills/agent-devbox/SKILL.md` |
 | ACR & base image | `contoso.azurecr.io/agent-devbox/base:debian-12` | Real internal ACR registry, pull secrets/workload identity, and SBU image `@sha256:...` digests | `base-image/`, `catalog/envs.toml`, Helm values |
 | Private PyPI mirror | `internal_pypi = true` | Real internal PyPI index URL + egress CIDR allowlist in `adb-sbu-<sbu>` `NetworkPolicy` | `base-image/`, `deploy/helm/agent-devbox/`, `catalog/envs.toml` |
 | Corporate root CA bundle | Placeholder CA bundle | Real internal root/intermediate CA PEMs wired to `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `UV_NATIVE_TLS=1`, `NODE_EXTRA_CA_CERTS` | `base-image/Dockerfile` |
 | AKS pool, storage & zones | Placeholder storage class / node selector | Real AKS user node pool labels/taints (`minCount: 0`), single-zone or ZRS `StorageClass`, disk size & count limits | `deploy/helm/agent-devbox/` |
 | SBU namespaces, ESO & CIDRs | `adb-sbu-fi`, `10.20.40.0/24`, placeholder `objectGUID`s | Real `adb-sbu-<sbu>` namespaces, Azure Key Vault / ExternalSecrets `SecretStore`, approved DB/API CIDRs, real AD/Entra group GUIDs/OIDs, real `[data]` owner sign-off | `catalog/envs.toml`, `deploy/helm/agent-devbox/` |
 | SSH CA signing key & Postgres | Dev ephemeral key / memory store | Production PostgreSQL 16 connection string + isolated ed25519 User SSH CA key (Key Vault / dedicated K8s Secret mounted on `--role api` **only**) | Helm values / Secrets |
-| Signed Windows CLI distribution | Placeholder release URL | Publish signed `agent-devbox.exe` through the existing `agent-plugins` signed Windows release pipeline (no duplicate `/downloads` server) | `agent-plugins` release pipeline & `skills/desktop/SKILL.md` |
+| Signed Windows CLI distribution | Placeholder release URL | Publish signed `agent-devbox.exe` through the existing `agent-plugins` signed Windows release pipeline (no duplicate `/downloads` server) | `agent-plugins` release pipeline & `skills/desktop/skills/agent-devbox/SKILL.md` |
 | Git pass-through (Phase 2) | Disabled / placeholder | GHE Cloud GitHub App or ADO scoped token integration, immutable repo ID persistence, branch/size/secret rulesets | `crates/server` config / Helm values |
+
+### API deployment settings
+
+| PORT: setting | How to supply and verify it |
+| --- | --- |
+| AD | Build the server image with `--build-arg FEATURES=kerberos`. Set `api.kerberosSecret` to a Secret with `http.keytab` and `krb5.conf`. Register the HTTP service principal for the configured API hostname. The chart uses the keytab for both acceptor and LDAP client credentials. Grant only directory read access. |
+| LDAP | Reference a Secret via `api.directoryEnvSecret`. Set `ADB_LDAP_URL`, `ADB_LDAP_DOMAIN` (DNS realm) and `ADB_LDAP_BASE_DN`. Default bind is SASL GSSAPI. Simple bind requires LDAPS and both `ADB_LDAP_BIND_DN` and `ADB_LDAP_BIND_PASSWORD`. Test with nested security groups and a disabled account. AD rule 803 checks bits, 1941 follows membership chains. |
+| Entra | Set `ADB_ENTRA_TENANT_ID`, `ADB_ENTRA_CLIENT_ID` and exactly one of `ADB_ENTRA_CLIENT_SECRET` or `ADB_ENTRA_TOKEN_FILE`. For federation, mount the rotating assertion separately on the API and configure the matching issuer, subject and audience. Grant Graph permission to read account status and transitive security groups. Graph supplies authorization data. The CLI bearer override expects the service's signed user JWT. |
+| Hybrid identity | Keep AD as the owner authority and verify that Entra `onPremisesImmutableId` is the base64 encoding of the binary AD objectGUID before enabling Entra environments. Deployments using another source anchor require an explicit mapping. Do not join accounts by UPN, CN or display name. |
+| Skill reader | Set `api.skillFetcherUrl` to the trusted HTTPS marketplace origin and `api.skillAudience` to its workload audience. The API reads the rotating projected JWT via `ADB_SKILL_FETCHER_TOKEN_FILE` for V2 package metadata and archive requests. Register that workload as a reader. Pin the returned archive digest, including the `sha256:` prefix. |
+| Storage | Use `api.storageClass` / `ADB_STORAGE_CLASS` and `api.rwoPod` / `ADB_RWO_POD` for new claims. An empty class uses the cluster default. Test CSI support before opting into ReadWriteOncePod. Existing claims retain their class and access mode across upgrades. |
+| Role separation | Put the catalog in `api.catalogConfigMap` under `envs.toml`. Use distinct API and tunnel Secrets. Only the API gets `ADB_DATABASE_URL` and `SSH_USER_CA_KEY`. Both roles currently share `ADB_INTERNAL_SECRET` and the symmetric `ADB_JWT_SECRET`. Restrict internal endpoints and suppress request queries at every proxy. Keep one tunnel replica until replay and revocation state can be shared. |
+| Workspace helper | Mount a writable `emptyDir` on init at `/opt/agent-devbox/bin` (`AGENT_DEVBOX_BIN_DIR` or `--bin-dir`), read-only in the main container. Verify the SBU image supports the staged Debian binary and the generated SSH environment. |
+
+### Lab findings to reproduce on VDI
+
+See the [observed results](phase0-report.md). Use a signed CLI path without spaces for inbox Windows OpenSSH 9.5. Verify both Windows trust and the inspecting proxy's **upstream** CA bundle. Do not bypass verification. The managed Include must precede any Host or Match blocks. Test profile persistence separately from an isolated config override.
+
+Set `remote.SSH.localServerDownload` to `always` and test each editor in a real interactive desktop. First prove a piped shell can execute through the generated proxy and return a marker. Session 0 stalled before either server transfer could be confirmed. If a supported editor cannot transfer its server locally, the missing path is a versioned artifact cache on the API and a digest-verified, architecture- and commit-specific extraction step in pod init under `/work/.home`. Check vendor distribution rights, editor install layout, executable bits and offline extension availability before adding that path. Never grant blanket internet access to the pod.
 
 ## 3. Phase 0 Real-VDI Verification Runbook
 
