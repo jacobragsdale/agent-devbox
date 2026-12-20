@@ -82,7 +82,7 @@ spec:
 ---
 # Allow egress ONLY to DNS, agent-devbox-api, internal PyPI CIDR(s), and approved SBU CIDRs.
 # Default-deny egress ensures cloud IMDS (169.254.169.254/32) is never reachable from devbox pods.
-# Every CIDR in allowedCidrs and internalPypiCidrs must exclude 169.254.0.0/16 (enforced by catalog validation).
+# Chart overrides must independently pass the IMDS check.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -124,11 +124,7 @@ spec:
     {{- range $.Values.network.internalPypiCidrs }}
     - to:
         - ipBlock:
-            cidr: {{ . | quote }}
-            {{- if hasPrefix "169.254." . }}
-            except:
-              - "169.254.169.254/32"
-            {{- end }}
+            cidr: {{ include "agent-devbox.egress" . | quote }}
       ports:
         - protocol: TCP
           port: 443
@@ -137,11 +133,7 @@ spec:
     {{- range .allowedCidrs }}
     - to:
         - ipBlock:
-            cidr: {{ . | quote }}
-            {{- if hasPrefix "169.254." . }}
-            except:
-              - "169.254.169.254/32"
-            {{- end }}
+            cidr: {{ include "agent-devbox.egress" . | quote }}
     {{- end }}
 {{- $sbuNs := .namespace }}
 {{- $sbuName := .name }}

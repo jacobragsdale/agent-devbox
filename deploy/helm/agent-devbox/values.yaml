@@ -12,15 +12,25 @@ image:
 imagePullSecrets: []
 
 api:
+  # PORT: leave empty for the cluster default, enable only on supporting CSI drivers.
+  storageClass: ""
+  rwoPod: false
+  podInitImage: contoso.azurecr.io/agent-devbox/pod-init:0.1.0
   replicas: 2
   port: 8080
   serviceAccountName: agent-devbox-api
   # PORT: Point to the real catalog ConfigMap or baked-in path
   catalogPath: /etc/agent-devbox/envs.toml
+  catalogConfigMap: agent-devbox-catalog
+  # PORT: directory settings as ADB_LDAP_* / ADB_ENTRA_* keys. Keep
+  # the keytab and krb5.conf in a mounted Secret, never in values.
+  directoryEnvSecret: ""
+  kerberosSecret: ""
+  skillFetcherUrl: ""
+  skillAudience: ""
   tunnelInternalUrl: http://agent-devbox-tunnel.adb-system.svc.cluster.local:8081
   tunnelPublicWsUrl: wss://tunnel.agent-devbox.contoso.internal/api/v1/tunnel/ws
-  # Secret holding DATABASE_URL, SSH_USER_CA_KEY, TUNNEL_SIGNING_PRIVATE_KEY, INTERNAL_SHARED_SECRET,
-  # and optional AGENT_PLUGINS_CLIENT_SECRET.
+  # Secret holding ADB_DATABASE_URL, SSH_USER_CA_KEY, ADB_JWT_SECRET and ADB_INTERNAL_SECRET.
   # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
   existingSecret: agent-devbox-api-secrets
   resources:
@@ -34,12 +44,13 @@ api:
   tolerations: []
 
 tunnel:
-  replicas: 2
+  # Session revocations and single-use ticket state are local to one relay.
+  replicas: 1
   port: 8081
   # Dedicated SA with ZERO Kubernetes RBAC and automountServiceAccountToken=false.
   serviceAccountName: agent-devbox-tunnel
   apiHeartbeatUrl: http://agent-devbox-api.adb-system.svc.cluster.local:8080
-  # Secret holding ONLY TUNNEL_VERIFY_PUBLIC_KEY and INTERNAL_SHARED_SECRET (no CA privkeys, no DB creds).
+  # Secret holding ONLY ADB_JWT_SECRET and ADB_INTERNAL_SECRET (no CA privkeys, no DB creds).
   # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
   existingSecret: agent-devbox-tunnel-secrets
   resources:

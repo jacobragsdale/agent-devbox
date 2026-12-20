@@ -56,7 +56,38 @@ spec:
             - name: http
               containerPort: {{ .Values.api.port }}
               protocol: TCP
+          {{- with .Values.api.directoryEnvSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ . | quote }}
+          {{- end }}
           env:
+            {{- if .Values.api.kerberosSecret }}
+            - name: KRB5_KTNAME
+              value: /run/kerberos/http.keytab
+            - name: KRB5_CLIENT_KTNAME
+              value: /run/kerberos/http.keytab
+            - name: KRB5_CONFIG
+              value: /run/kerberos/krb5.conf
+            - name: KRB5RCACHEDIR
+              value: /tmp
+            {{- end }}
+            {{- with .Values.api.skillFetcherUrl }}
+            - name: ADB_SKILL_FETCHER_URL
+              value: {{ . | quote }}
+            - name: ADB_SKILL_FETCHER_TOKEN_FILE
+              value: /run/skill-identity/token
+            {{- end }}
+            {{- with .Values.api.storageClass }}
+            - name: ADB_STORAGE_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: ADB_RWO_POD
+              value: {{ .Values.api.rwoPod | quote }}
+            - name: ADB_POD_INIT_IMAGE
+              value: {{ .Values.api.podInitImage | quote }}
+            - name: ADB_API_INTERNAL_URL
+              value: {{ .Values.tunnel.apiHeartbeatUrl | quote }}
             - name: ADB_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -100,12 +131,44 @@ spec:
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
           volumeMounts:
+            - name: catalog
+              mountPath: {{ .Values.api.catalogPath | quote }}
+              subPath: envs.toml
+              readOnly: true
+            {{- if .Values.api.kerberosSecret }}
+            - name: kerberos
+              mountPath: /run/kerberos
+              readOnly: true
+            {{- end }}
+            {{- if .Values.api.skillFetcherUrl }}
+            - name: skill-identity
+              mountPath: /run/skill-identity
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             - name: ssh-ca
               mountPath: /run/secrets/ssh-ca
               readOnly: true
       volumes:
+        - name: catalog
+          configMap:
+            name: {{ .Values.api.catalogConfigMap | quote }}
+        {{- with .Values.api.kerberosSecret }}
+        - name: kerberos
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.api.skillFetcherUrl }}
+        - name: skill-identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+                  audience: {{ required "api.skillAudience is required" .Values.api.skillAudience | quote }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
         - name: ssh-ca
