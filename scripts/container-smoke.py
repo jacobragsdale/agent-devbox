@@ -236,8 +236,17 @@ def exercise(tmp, stack):
         'test "$HOME" = /work/.home && touch /work/repo/ok && test -r ~/.agents/skills/agent-devbox-workspace/SKILL.md',
         env=env,
     )
+    # Editors derive their terminal PATH from a login shell, which can reset sshd's PATH.
+    login = run(
+        *ssh,
+        alias,
+        "bash -lc 'workspace-ctl status --json'",
+        env=env,
+        stdout=sp.PIPE,
+    )
+    assert json.loads(login.stdout)["data"]["status"] == "running"
     print(
-        "PASS Match exec refresh, pinned SSH, workspace-ctl status, writable repo, skill discovery"
+        "PASS Match exec refresh, pinned SSH, workspace-ctl status in normal and login shells, writable repo, skill discovery"
     )
     denied = sp.run(
         [*ssh, alias, "touch /opt/agent-devbox/skills/test"],

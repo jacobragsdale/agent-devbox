@@ -42,6 +42,10 @@ RUN groupadd --gid "${DEV_GID}" dev \
  && chown -R "${DEV_UID}:${DEV_GID}" /work /opt/agent-devbox \
  && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} +
 
+# Remote-SSH probes a login shell. Debian resets PATH in /etc/profile, so
+# expose the read-only helper staged by pod-init on the login PATH as well.
+RUN ln -s /opt/agent-devbox/bin/workspace-ctl /usr/local/bin/workspace-ctl
+
 ENV HOME=/work/.home \
     UV_SYSTEM_CERTS=1 \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
