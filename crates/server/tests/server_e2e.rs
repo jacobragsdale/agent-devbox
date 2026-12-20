@@ -237,6 +237,20 @@ async fn bob_allowed_and_carol_denied_with_request_url() {
         "https://access.contoso.internal/request/sg-fi-dev-data"
     );
 
+    // Bob succeeds on ws up
+    let (st, val) = h
+        .send_json(
+            "POST",
+            "/api/v1/workspaces",
+            DEV_BOB_UPN,
+            Some(json!({ "env_id": "fi/python-data", "name": "bob-ws" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let up: WorkspaceUpResponse = TestHarness::unwrap_ok(val);
+    assert!(up.created);
+    assert_eq!(up.workspace.name, "bob-ws");
+
     // Carol denied on ws up (HTTP 403 with request_url in details)
     let (st, val) = h
         .send_json(
@@ -252,20 +266,6 @@ async fn bob_allowed_and_carol_denied_with_request_url() {
         val["error"]["details"]["request_url"],
         "https://access.contoso.internal/request/sg-fi-dev-data"
     );
-
-    // Bob succeeds on ws up
-    let (st, val) = h
-        .send_json(
-            "POST",
-            "/api/v1/workspaces",
-            DEV_BOB_UPN,
-            Some(json!({ "env_id": "fi/python-data", "name": "bob-ws" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK);
-    let up: WorkspaceUpResponse = TestHarness::unwrap_ok(val);
-    assert!(up.created);
-    assert_eq!(up.workspace.name, "bob-ws");
 }
 
 #[tokio::test]
@@ -490,20 +490,7 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
     let ticket: TunnelTicketResponse = TestHarness::unwrap_ok(val);
     let ws_url = format!("{}?ticket={}", ticket.tunnel_ws_url, ticket.ticket);
 
-    // 1. Browser Origin header MUST be rejected with HTTP 403!
-    let mut origin_req = ws_url.clone().into_client_request().unwrap();
-    origin_req
-        .headers_mut()
-        .insert("Origin", "https://evil.example.com".parse().unwrap());
-    let origin_err = connect_async(origin_req).await.unwrap_err();
-    match origin_err {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        }
-        other => panic!("expected HTTP 403 for Origin header, got {other:?}"),
-    }
-
-    // 2. Valid CLI connection relays raw binary bytes cleanly.
+    // 1. Valid CLI connection relays raw binary bytes cleanly.
     let (mut ws_stream, _) = connect_async(&ws_url).await.expect("tunnel should connect");
     ws_stream
         .send(WsMessage::Binary(Bytes::from_static(b"SSH-2.0-test\r\n")))
@@ -519,11 +506,39 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
         WsMessage::Binary(Bytes::from_static(b"SSH-2.0-test\r\n"))
     );
 
+    // 2. Browser Origin header MUST be rejected with HTTP 403!
+    let (_, body) = h
+        .send_json(
+            "POST",
+            "/api/v1/workspaces/tun-ws/tunnel-ticket",
+            DEV_BOB_UPN,
+            None,
+        )
+        .await;
+    let fresh: TunnelTicketResponse = TestHarness::unwrap_ok(body);
+    let mut origin_req = format!("{}?ticket={}", fresh.tunnel_ws_url, fresh.ticket)
+        .into_client_request()
+        .unwrap();
+    origin_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example.com".parse().unwrap());
+    let origin_err = connect_async(origin_req).await.unwrap_err();
+    match origin_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(String::from_utf8_lossy(resp.body().as_deref().unwrap())
+                .contains("browser Origin forbidden"));
+        }
+        other => panic!("expected HTTP 403 for Origin header, got {other:?}"),
+    }
+
     // 3. Replaying the same single-use ticket MUST be rejected with HTTP 401!
     let replay_err = connect_async(&ws_url).await.unwrap_err();
     match replay_err {
         tokio_tungstenite::tungstenite::Error::Http(resp) => {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(String::from_utf8_lossy(resp.body().as_deref().unwrap())
+                .contains("already been used"));
         }
         other => panic!("expected HTTP 401 for replayed ticket, got {other:?}"),
     }
@@ -707,4 +722,84 @@ async fn pod_skill_endpoint_serves_pinned_and_blocks_unlisted_skills() {
         .unwrap();
     let resp = h.router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn upgrade_rotates_principals_preserves_host_and_never_wakes_stopped_workspace() {
+    let mut h = TestHarness::new(true).await;
+    let (_, body) = h
+        .send_json(
+            "POST",
+            "/api/v1/workspaces",
+            DEV_BOB_UPN,
+            Some(json!({"env_id":"fi/python-data","name":"lab"})),
+        )
+        .await;
+    let ws = TestHarness::unwrap_ok::<WorkspaceUpResponse>(body).workspace;
+    let digest = format!("contoso.azurecr.io/dev@sha256:{}", "a".repeat(64));
+    Arc::make_mut(&mut h.api_state.catalog).envs[0].image = digest.clone();
+    h.router = api_router(h.api_state.clone());
+    let url = "/api/v1/workspaces/lab/upgrade";
+    // Prove a live connection works before rotating the generation.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    h.runtime
+        .set_pod_addr(&ws.id, listener.local_addr().unwrap())
+        .await;
+    let (_, ticket) = h
+        .send_json(
+            "POST",
+            "/api/v1/workspaces/lab/tunnel-ticket",
+            DEV_BOB_UPN,
+            None,
+        )
+        .await;
+    let ticket: TunnelTicketResponse = TestHarness::unwrap_ok(ticket);
+    let (mut socket, _) =
+        connect_async(format!("{}?ticket={}", ticket.tunnel_ws_url, ticket.ticket))
+            .await
+            .unwrap();
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    peer.write_all(b"running").await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, WsMessage::Binary(Bytes::from_static(b"running")));
+
+    let (_, body) = h.send_json("POST", url, DEV_BOB_UPN, None).await;
+    let next = TestHarness::unwrap_ok::<agent_devbox_protocol::WorkspaceUpgradeResponse>(body);
+    let closed = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed, Some(Ok(WsMessage::Close(Some(frame)))) if u16::from(frame.code) == 1008)
+    );
+    assert_eq!(
+        h.send_json("POST", url, DEV_CAROL_UPN, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(next.previous_digest, ws.pinned_digest);
+    assert_eq!(next.workspace.pinned_digest, digest);
+    assert_eq!(next.workspace.generation, ws.generation + 1);
+    assert_eq!(next.workspace.host_public_key, ws.host_public_key);
+    let runtime = h.runtime.get_state(&ws.id).await.unwrap();
+    assert_eq!(runtime.authorized_principal, next.workspace.ssh_principal);
+    assert_eq!(runtime.scale_to_zero_calls, 1);
+    assert_eq!(runtime.delete_calls, 0);
+    assert!(h
+        .store
+        .list_audit_events(10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| e.action == "ws.upgrade" && e.allowed));
+    h.send_json("POST", "/api/v1/workspaces/lab/stop", DEV_BOB_UPN, None)
+        .await;
+    let (_, body) = h.send_json("POST", url, DEV_BOB_UPN, None).await;
+    let stopped = TestHarness::unwrap_ok::<agent_devbox_protocol::WorkspaceUpgradeResponse>(body);
+    assert_eq!(stopped.workspace.status, WorkspaceRuntimeStatus::Stopped);
 }

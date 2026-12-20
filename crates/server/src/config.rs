@@ -17,12 +17,37 @@ pub enum RuntimeKind {
     Memory,
 }
 
+/// PORT: API-only directory endpoints and credentials.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct DirectoryConfig {
+    #[arg(long, env = "ADB_LDAP_URL", hide_env_values = true)]
+    pub ldap_url: Option<String>,
+    #[arg(long, env = "ADB_LDAP_DOMAIN", hide_env_values = true)]
+    pub ldap_domain: Option<String>,
+    #[arg(long, env = "ADB_LDAP_BASE_DN", hide_env_values = true)]
+    pub ldap_base_dn: Option<String>,
+    #[arg(long, env = "ADB_LDAP_BIND_DN", hide_env_values = true)]
+    pub ldap_bind_dn: Option<String>,
+    #[arg(long, env = "ADB_LDAP_BIND_PASSWORD", hide_env_values = true)]
+    pub ldap_bind_password: Option<String>,
+    #[arg(long, env = "ADB_ENTRA_TENANT_ID", hide_env_values = true)]
+    pub entra_tenant_id: Option<String>,
+    #[arg(long, env = "ADB_ENTRA_CLIENT_ID", hide_env_values = true)]
+    pub entra_client_id: Option<String>,
+    #[arg(long, env = "ADB_ENTRA_CLIENT_SECRET", hide_env_values = true)]
+    pub entra_client_secret: Option<String>,
+    #[arg(long, env = "ADB_ENTRA_TOKEN_FILE", hide_env_values = true)]
+    pub entra_token_file: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "agent-devbox-server",
     about = "Control plane and WebSocket SSH tunnel relay for agent-devbox"
 )]
 pub struct CliArgs {
+    #[command(flatten)]
+    pub directory: DirectoryConfig,
     /// Process role (`api`, `tunnel`, or dev-only `all`).
     #[arg(long, env = "ADB_ROLE", value_enum, default_value_t = Role::All)]
     pub role: Role,
@@ -108,6 +133,15 @@ pub struct CliArgs {
     #[arg(long, env = "ADB_SKILL_FETCHER_URL")]
     pub skill_fetcher_url: Option<String>,
 
+    /// PORT: CSI storage class and single-pod support for new claims.
+    #[arg(long, env = "ADB_STORAGE_CLASS")]
+    pub storage_class: Option<String>,
+    #[arg(long, env = "ADB_RWO_POD", default_value_t = false)]
+    pub rwo_pod: bool,
+    /// PORT: projected agent-plugins workload assertion on the API only.
+    #[arg(long, env = "ADB_SKILL_FETCHER_TOKEN_FILE")]
+    pub skill_fetcher_token_file: Option<PathBuf>,
+
     /// Optional container image for the `pod-init` initContainer.
     #[arg(
         long,
@@ -139,6 +173,7 @@ pub struct CliArgs {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    pub directory: DirectoryConfig,
     pub role: Role,
     pub listen: SocketAddr,
     pub catalog: Option<PathBuf>,
@@ -156,6 +191,9 @@ pub struct ServerConfig {
     pub git_upstream_token: Option<String>,
     pub ssh_ca_key_path: Option<PathBuf>,
     pub skill_fetcher_url: Option<String>,
+    pub storage_class: Option<String>,
+    pub rwo_pod: bool,
+    pub skill_fetcher_token_file: Option<PathBuf>,
     pub pod_init_image: String,
     pub reconcile_interval_secs: u64,
     pub revocation_sweep_interval_secs: u64,
@@ -165,6 +203,19 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     pub fn from_args(args: CliArgs) -> anyhow::Result<Self> {
+        if args.role == Role::All && !args.dev_auth {
+            anyhow::bail!("combined role is development only");
+        }
+        if args.role == Role::Tunnel
+            && (args.database_url.is_some()
+                || args.ssh_ca_key_path.is_some()
+                || args.directory.ldap_bind_password.is_some()
+                || args.directory.entra_client_secret.is_some()
+                || args.directory.entra_token_file.is_some()
+                || args.skill_fetcher_token_file.is_some())
+        {
+            anyhow::bail!("API credentials are forbidden on tunnel");
+        }
         let listen = args.listen.unwrap_or_else(|| match args.role {
             Role::Tunnel => SocketAddr::from(([127, 0, 0, 1], 8081)),
             Role::Api | Role::All => SocketAddr::from(([127, 0, 0, 1], 8080)),
@@ -223,6 +274,7 @@ impl ServerConfig {
         }
 
         Ok(Self {
+            directory: args.directory,
             role: args.role,
             listen,
             catalog: args.catalog,
@@ -244,6 +296,9 @@ impl ServerConfig {
             skill_fetcher_url: args
                 .skill_fetcher_url
                 .map(|s| s.trim_end_matches('/').to_string()),
+            storage_class: args.storage_class,
+            rwo_pod: args.rwo_pod,
+            skill_fetcher_token_file: args.skill_fetcher_token_file,
             pod_init_image: args.pod_init_image,
             reconcile_interval_secs: args.reconcile_interval_secs.max(1),
             revocation_sweep_interval_secs: args.revocation_sweep_interval_secs.max(1),
@@ -251,4 +306,35 @@ impl ServerConfig {
             heartbeat_extension_minutes: args.heartbeat_extension_minutes.max(1),
         })
     }
+}
+
+#[test]
+fn tunnel_rejects_api_secrets_and_storage_flags_reach_server_config() {
+    let tunnel = ["server", "--role", "tunnel", "--dev-auth"];
+    assert!(ServerConfig::from_args(CliArgs::parse_from(tunnel)).is_ok());
+    for flag in [
+        "--ssh-ca-key-path",
+        "--database-url",
+        "--skill-fetcher-token-file",
+        "--entra-client-secret",
+        "--ldap-bind-password",
+    ] {
+        let args = CliArgs::parse_from(tunnel.into_iter().chain([flag, "fixture"]));
+        let err = ServerConfig::from_args(args).unwrap_err();
+        assert_eq!(err.to_string(), "API credentials are forbidden on tunnel");
+    }
+    let api = CliArgs::parse_from([
+        "server",
+        "--dev-auth",
+        "--role",
+        "api",
+        "--catalog",
+        "envs.toml",
+        "--storage-class",
+        "example",
+        "--rwo-pod",
+    ]);
+    let cfg = ServerConfig::from_args(api).unwrap();
+    assert!(cfg.rwo_pod);
+    assert_eq!(cfg.storage_class.as_deref(), Some("example"));
 }

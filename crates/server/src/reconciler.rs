@@ -81,11 +81,20 @@ pub async fn revocation_sweep_once(state: &ApiState) -> RevocationReport {
 
     for ws in active {
         report.checked += 1;
-        let reason = match state
+        let identity = state
             .directory
             .lookup_by_principal_id_fresh(&ws.owner_id)
-            .await
-        {
+            .await;
+        let resolved = match (identity, state.catalog.get(&ws.env_id)) {
+            (Ok(identity), Some(env)) if identity.enabled => {
+                state
+                    .directory
+                    .for_access(&identity, env.access.directory, true)
+                    .await
+            }
+            (other, _) => other,
+        };
+        let reason = match resolved {
             Ok(identity) => {
                 if !identity.enabled {
                     Some("account disabled in directory".to_string())

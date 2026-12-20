@@ -55,7 +55,7 @@ pub struct AccessEvaluation {
 /// Evaluates access strictly by stable group object `id` (objectGUID / Entra OID),
 /// NEVER by bare CN / display name.
 pub fn evaluate_access(identity: &CallerIdentity, access: &AccessSpec) -> AccessEvaluation {
-    if !identity.enabled {
+    if !identity.enabled || identity.directory != access.directory {
         return AccessEvaluation {
             allowed: false,
             matched_groups: Vec::new(),
@@ -81,14 +81,110 @@ pub fn evaluate_access(identity: &CallerIdentity, access: &AccessSpec) -> Access
     }
 }
 
-/// Directory lookup abstraction.
-///
-/// PORT: Implement for:
-/// - Active Directory LDAP: match `objectGUID` for principals and groups, and enforce
-///   `!(userAccountControl:1.2.840.113556.1.4.803:=2)` so disabled accounts are excluded.
-/// - Microsoft Entra ID (Graph API): match Entra Object IDs and check `accountEnabled == true`.
+#[cfg(all(feature = "kerberos", target_os = "linux"))]
+mod ad;
+#[cfg(all(feature = "kerberos", target_os = "linux"))]
+pub use ad::AdLdapDirectoryClient;
+mod graph;
+pub use graph::EntraGraphDirectoryClient;
+
+impl From<DirectoryError> for ApiError {
+    fn from(err: DirectoryError) -> Self {
+        match err {
+            DirectoryError::Unavailable(msg) => Self::directory_unavailable(msg),
+            DirectoryError::NotFound(_) => Self::unauthorized("account unavailable"),
+        }
+    }
+}
+
+pub fn configured(
+    cfg: &crate::config::DirectoryConfig,
+) -> anyhow::Result<Arc<dyn DirectoryClient>> {
+    let graph = if cfg.entra_tenant_id.is_some() {
+        Some(Arc::new(CachedDirectoryClient::with_default_ttl(Arc::new(
+            EntraGraphDirectoryClient::new(cfg)?,
+        ))) as Arc<dyn DirectoryClient>)
+    } else {
+        None
+    };
+    if cfg.ldap_url.is_some() {
+        #[cfg(all(feature = "kerberos", target_os = "linux"))]
+        return Ok(Arc::new(HybridDirectory {
+            ad: Arc::new(CachedDirectoryClient::with_default_ttl(Arc::new(
+                AdLdapDirectoryClient::new(cfg)?,
+            ))),
+            graph,
+        }));
+        #[cfg(not(all(feature = "kerberos", target_os = "linux")))]
+        anyhow::bail!("LDAP requires the Linux kerberos feature");
+    }
+    graph.ok_or_else(|| anyhow::anyhow!("configure LDAP or Entra for API authentication"))
+}
+
+#[cfg(any(test, all(feature = "kerberos", target_os = "linux")))]
+struct HybridDirectory {
+    ad: Arc<dyn DirectoryClient>,
+    graph: Option<Arc<dyn DirectoryClient>>,
+}
+#[cfg(any(test, all(feature = "kerberos", target_os = "linux")))]
+#[async_trait]
+impl DirectoryClient for HybridDirectory {
+    fn accepts_kerberos(&self) -> bool {
+        true
+    }
+    async fn lookup_by_principal_id(&self, id: &str) -> Result<CallerIdentity, DirectoryError> {
+        self.ad.lookup_by_principal_id(id).await
+    }
+    async fn lookup_by_upn(&self, upn: &str) -> Result<CallerIdentity, DirectoryError> {
+        self.ad.lookup_by_upn(upn).await
+    }
+    async fn lookup_by_principal_id_fresh(
+        &self,
+        id: &str,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        self.ad.lookup_by_principal_id_fresh(id).await
+    }
+    async fn for_access(
+        &self,
+        identity: &CallerIdentity,
+        kind: DirectoryKind,
+        fresh: bool,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        if kind == DirectoryKind::Ad {
+            return Ok(identity.clone());
+        }
+        let graph = self
+            .graph
+            .as_ref()
+            .ok_or_else(|| DirectoryError::Unavailable("Entra not configured".into()))?;
+        if fresh {
+            graph
+                .lookup_by_principal_id_fresh(&identity.principal_id)
+                .await
+        } else {
+            graph.lookup_by_principal_id(&identity.principal_id).await
+        }
+    }
+}
+
 #[async_trait]
 pub trait DirectoryClient: Send + Sync {
+    fn accepts_kerberos(&self) -> bool {
+        false
+    }
+    async fn for_access(
+        &self,
+        identity: &CallerIdentity,
+        kind: DirectoryKind,
+        _fresh: bool,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        if identity.directory != kind {
+            return Err(DirectoryError::Unavailable(
+                "directory not configured".into(),
+            ));
+        }
+        Ok(identity.clone())
+    }
     async fn lookup_by_principal_id(
         &self,
         principal_id: &str,
@@ -139,49 +235,34 @@ impl<D: DirectoryClient> CachedDirectoryClient<D> {
     }
 
     pub async fn invalidate_principal(&self, principal_id: &str) {
-        let mut by_id = self.by_id.write().await;
-        if let Some(removed) = by_id.remove(principal_id) {
-            let mut by_upn = self.by_upn.write().await;
-            by_upn.remove(&removed.identity.upn.to_ascii_lowercase());
-        }
+        self.by_id.write().await.remove(principal_id);
+        self.by_upn
+            .write()
+            .await
+            .retain(|_, entry| entry.identity.principal_id != principal_id);
     }
 
-    async fn store_cached(&self, identity: &CallerIdentity) {
-        let expires_at = Instant::now() + self.ttl;
-        {
-            let mut by_id = self.by_id.write().await;
-            if by_id.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
-                let now = Instant::now();
-                by_id.retain(|_, v| v.expires_at > now);
-                if by_id.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
-                    by_id.clear();
-                }
+    async fn cache(
+        &self,
+        index: &RwLock<HashMap<String, CacheEntry>>,
+        key: &str,
+        identity: &CallerIdentity,
+    ) {
+        let mut entries = index.write().await;
+        let now = Instant::now();
+        if entries.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
+            entries.retain(|_, v| v.expires_at > now);
+            if entries.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
+                entries.clear();
             }
-            by_id.insert(
-                identity.principal_id.clone(),
-                CacheEntry {
-                    identity: identity.clone(),
-                    expires_at,
-                },
-            );
         }
-        {
-            let mut by_upn = self.by_upn.write().await;
-            if by_upn.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
-                let now = Instant::now();
-                by_upn.retain(|_, v| v.expires_at > now);
-                if by_upn.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
-                    by_upn.clear();
-                }
-            }
-            by_upn.insert(
-                identity.upn.to_ascii_lowercase(),
-                CacheEntry {
-                    identity: identity.clone(),
-                    expires_at,
-                },
-            );
-        }
+        entries.insert(
+            key.to_owned(),
+            CacheEntry {
+                identity: identity.clone(),
+                expires_at: now + self.ttl,
+            },
+        );
     }
 }
 
@@ -202,7 +283,7 @@ impl<D: DirectoryClient> DirectoryClient for CachedDirectoryClient<D> {
         // Fail closed on any error — never return stale membership.
         match self.inner.lookup_by_principal_id(principal_id).await {
             Ok(identity) => {
-                self.store_cached(&identity).await;
+                self.cache(&self.by_id, principal_id, &identity).await;
                 Ok(identity)
             }
             Err(err) => {
@@ -224,7 +305,8 @@ impl<D: DirectoryClient> DirectoryClient for CachedDirectoryClient<D> {
         }
         match self.inner.lookup_by_upn(upn).await {
             Ok(identity) => {
-                self.store_cached(&identity).await;
+                // The returned display UPN need not be the Kerberos logon name.
+                self.cache(&self.by_upn, &key, &identity).await;
                 Ok(identity)
             }
             Err(err) => {
@@ -241,7 +323,8 @@ impl<D: DirectoryClient> DirectoryClient for CachedDirectoryClient<D> {
     ) -> Result<CallerIdentity, DirectoryError> {
         match self.inner.lookup_by_principal_id_fresh(principal_id).await {
             Ok(identity) => {
-                self.store_cached(&identity).await;
+                self.invalidate_principal(principal_id).await;
+                self.cache(&self.by_id, principal_id, &identity).await;
                 Ok(identity)
             }
             Err(err) => {
@@ -361,32 +444,6 @@ impl DirectoryClient for StaticDevDirectory {
             .find(|u| u.upn.to_ascii_lowercase() == target)
             .cloned()
             .ok_or_else(|| DirectoryError::NotFound(upn.to_string()))
-    }
-}
-
-/// Fail-closed placeholder directory used when `--dev-auth` is `false` and no real
-/// AD LDAP / Entra Graph provider is wired yet.
-///
-/// PORT: Replace with real AD LDAP (`objectGUID` + enabled filter) or Entra Graph client.
-pub struct UnconfiguredDirectory;
-
-#[async_trait]
-impl DirectoryClient for UnconfiguredDirectory {
-    async fn lookup_by_principal_id(
-        &self,
-        _principal_id: &str,
-    ) -> Result<CallerIdentity, DirectoryError> {
-        Err(DirectoryError::Unavailable(
-            "production directory provider not configured (PORT: wire AD LDAP / Entra Graph)"
-                .to_string(),
-        ))
-    }
-
-    async fn lookup_by_upn(&self, _upn: &str) -> Result<CallerIdentity, DirectoryError> {
-        Err(DirectoryError::Unavailable(
-            "production directory provider not configured (PORT: wire AD LDAP / Entra Graph)"
-                .to_string(),
-        ))
     }
 }
 
@@ -583,10 +640,43 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-/// Authenticates an end-user HTTP request using:
-/// 1. `Authorization: Bearer <user JWT>` (verified against `jwt_secret` + live directory)
-/// 2. `X-Dev-User` (+ optional `X-Dev-Groups`) ONLY when `dev_auth == true`
-/// 3. `PORT:` `Authorization: Negotiate <spnego>` placeholder (Kerberos/SSPI)
+/// Authenticate each request independently, never the proxy connection.
+pub async fn authenticate_request(
+    headers: &HeaderMap,
+    directory: &dyn DirectoryClient,
+    jwt_secret: &str,
+    dev_auth: bool,
+) -> Result<(CallerIdentity, Option<String>), ApiError> {
+    if let Some((scheme, token)) = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split_once(' '))
+    {
+        if scheme.eq_ignore_ascii_case("negotiate") {
+            #[cfg(all(feature = "kerberos", target_os = "linux"))]
+            {
+                if dev_auth || !directory.accepts_kerberos() {
+                    return Err(ApiError::unauthorized("Kerberos requires AD"));
+                }
+                let (principal, answer) = ad::accept(token).await?;
+                let identity = directory.lookup_by_upn(&principal).await?;
+                if !identity.enabled {
+                    return Err(ApiError::unauthorized("account disabled"));
+                }
+                return Ok((identity, answer));
+            }
+            #[cfg(not(all(feature = "kerberos", target_os = "linux")))]
+            {
+                let _ = token;
+                return Err(ApiError::unauthorized("Kerberos unavailable"));
+            }
+        }
+    }
+    authenticate_user(headers, directory, jwt_secret, dev_auth)
+        .await
+        .map(|caller| (caller, None))
+}
+
 pub async fn authenticate_user(
     headers: &HeaderMap,
     directory: &dyn DirectoryClient,
@@ -609,22 +699,6 @@ pub async fn authenticate_user(
             return Err(ApiError::unauthorized("account is disabled"));
         }
         return Ok(identity);
-    }
-
-    // 2. PORT: Kerberos / Negotiate (SPNEGO) placeholder.
-    if let Some(auth_val) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if auth_val
-            .split_once(' ')
-            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("negotiate"))
-        {
-            return Err(ApiError::unauthorized(
-                "Negotiate/Kerberos authentication not wired in this build",
-            )
-            .with_hint("PORT: enable the `kerberos` feature with GSSAPI keytab validation"));
-        }
     }
 
     // 3. Explicit dev-auth header opt-in (NEVER enabled unless --dev-auth is passed).
@@ -711,6 +785,43 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn environment_authority_is_explicit_and_sweep_bypasses_cache() {
+        let ad = Arc::new(StaticDevDirectory::seeded());
+        let graph = Arc::new(StaticDevDirectory::seeded());
+        let bob = ad.lookup_by_upn(DEV_BOB_UPN).await.unwrap();
+        graph
+            .upsert_user(CallerIdentity {
+                directory: DirectoryKind::Entra,
+                ..bob.clone()
+            })
+            .await;
+        let client = HybridDirectory {
+            ad,
+            graph: Some(Arc::new(CachedDirectoryClient::with_default_ttl(
+                graph.clone(),
+            ))),
+        };
+        let check = client
+            .for_access(&bob, DirectoryKind::Entra, false)
+            .await
+            .unwrap();
+        assert_eq!(check.directory, DirectoryKind::Entra);
+        graph.set_groups(&bob.principal_id, vec![]).await;
+        assert!(client
+            .for_access(&bob, DirectoryKind::Entra, true)
+            .await
+            .unwrap()
+            .groups
+            .is_empty());
+        assert!(!client
+            .for_access(&bob, DirectoryKind::Ad, false)
+            .await
+            .unwrap()
+            .groups
+            .is_empty());
+    }
+
     #[test]
     fn matches_strictly_by_stable_group_id_never_cn() {
         let identity = CallerIdentity {
@@ -758,6 +869,9 @@ mod tests {
             .unwrap();
         assert!(!fresh.groups.iter().any(|g| g.id == DEV_GROUP_FI_ID));
 
+        let login = cached.lookup_by_upn(DEV_BOB_UPN).await.unwrap();
+        assert!(!login.groups.iter().any(|g| g.id == DEV_GROUP_FI_ID));
+
         // Outage fails closed even if cached earlier
         dev.set_unavailable(Some("ldap timeout".to_string())).await;
         let err = cached
@@ -770,5 +884,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, DirectoryError::Unavailable(_)));
+        assert!(matches!(
+            cached.lookup_by_upn(DEV_BOB_UPN).await,
+            Err(DirectoryError::Unavailable(_))
+        ));
     }
 }

@@ -21,9 +21,7 @@ use axum::Router;
 use tower_http::trace::TraceLayer;
 
 use crate::api_routes::{api_router, ApiState};
-use crate::auth::{
-    CachedDirectoryClient, DirectoryClient, StaticDevDirectory, UnconfiguredDirectory,
-};
+use crate::auth::{CachedDirectoryClient, DirectoryClient, StaticDevDirectory};
 use crate::config::{Role, RuntimeKind, ServerConfig};
 use crate::reconciler::spawn_background_tasks;
 use crate::runtime::{KubeRuntime, MemoryRuntime, WorkspaceRuntime};
@@ -32,9 +30,16 @@ use crate::ssh_ca::SshCa;
 use crate::store::{MemoryStore, PgStore, Store};
 use crate::tunnel::{tunnel_router, tunnel_sub_router, TunnelState};
 
+// WebSocket query strings contain a short-lived bearer ticket.
+fn request_span(req: &axum::extract::Request) -> tracing::Span {
+    tracing::debug_span!("request", method = %req.method(), path = req.uri().path())
+}
+
 pub async fn build_router_and_tasks(
     cfg: &ServerConfig,
 ) -> anyhow::Result<(Router, Vec<tokio::task::JoinHandle<()>>)> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match cfg.role {
         Role::Tunnel => {
             let tunnel_state = TunnelState::new(
@@ -44,7 +49,8 @@ pub async fn build_router_and_tasks(
                 Duration::from_secs(cfg.heartbeat_interval_secs),
             );
             Ok((
-                tunnel_router(tunnel_state).layer(TraceLayer::new_for_http()),
+                tunnel_router(tunnel_state)
+                    .layer(TraceLayer::new_for_http().make_span_with(request_span)),
                 Vec::new(),
             ))
         }
@@ -72,10 +78,7 @@ pub async fn build_router_and_tasks(
                     StaticDevDirectory::seeded(),
                 )))
             } else {
-                tracing::warn!(
-                    "PORT: production directory client not configured; all lookups will fail closed (503)"
-                );
-                Arc::new(UnconfiguredDirectory)
+                auth::configured(&cfg.directory)?
             };
 
             let runtime: Arc<dyn WorkspaceRuntime> = match cfg.runtime {
@@ -84,7 +87,8 @@ pub async fn build_router_and_tasks(
                         cfg.pod_init_image.clone(),
                         cfg.api_internal_url.clone(),
                     )
-                    .await?,
+                    .await?
+                    .with_storage(cfg.storage_class.clone(), cfg.rwo_pod),
                 ),
                 RuntimeKind::Memory => Arc::new(MemoryRuntime::new()),
             };
@@ -101,10 +105,13 @@ pub async fn build_router_and_tasks(
                 }
             });
 
-            let fetcher: Option<Arc<dyn SkillFetcher>> = cfg
-                .skill_fetcher_url
-                .as_ref()
-                .map(|url| Arc::new(AgentPluginsHttpFetcher::new(url)) as Arc<dyn SkillFetcher>);
+            let fetcher: Option<Arc<dyn SkillFetcher>> =
+                cfg.skill_fetcher_url.as_ref().map(|url| {
+                    Arc::new(
+                        AgentPluginsHttpFetcher::new(url)
+                            .with_token_file(cfg.skill_fetcher_token_file.clone()),
+                    ) as Arc<dyn SkillFetcher>
+                });
             let skills = Arc::new(SkillCache::new(fetcher));
 
             let mut api_state = ApiState {
@@ -149,7 +156,10 @@ pub async fn build_router_and_tasks(
                 Duration::from_secs(cfg.revocation_sweep_interval_secs),
             );
 
-            Ok((router.layer(TraceLayer::new_for_http()), vec![rec_h, rev_h]))
+            Ok((
+                router.layer(TraceLayer::new_for_http().make_span_with(request_span)),
+                vec![rec_h, rev_h],
+            ))
         }
     }
 }

@@ -116,6 +116,11 @@ pub fn generate_workspace_id() -> String {
 
 #[async_trait]
 pub trait Store: Send + Sync {
+    async fn upgrade_workspace(
+        &self,
+        previous: &WorkspaceRecord,
+        digest: &str,
+    ) -> Result<WorkspaceRecord, StoreError>;
     async fn create_workspace_with_quota(
         &self,
         input: NewWorkspaceInput,
@@ -225,6 +230,29 @@ impl MemoryStore {
 
 #[async_trait]
 impl Store for MemoryStore {
+    async fn upgrade_workspace(
+        &self,
+        previous: &WorkspaceRecord,
+        digest: &str,
+    ) -> Result<WorkspaceRecord, StoreError> {
+        let mut data = self.inner.write().await;
+        let ws = data
+            .workspaces
+            .get_mut(&previous.id)
+            .ok_or(StoreError::NotFound)?;
+        if ws.generation != previous.generation
+            || ws.desired_state != previous.desired_state
+            || ws.desired_state == WorkspaceDesiredState::Deleted
+        {
+            return Err(StoreError::Conflict(
+                "workspace changed during upgrade".into(),
+            ));
+        }
+        ws.generation += 1;
+        ws.pinned_digest = digest.to_owned();
+        Ok(ws.clone())
+    }
+
     async fn create_workspace_with_quota(
         &self,
         input: NewWorkspaceInput,
@@ -564,6 +592,27 @@ const WS_SELECT_COLS: &str = "id, slug, owner_id, owner_upn, env_id, namespace, 
 
 #[async_trait]
 impl Store for PgStore {
+    async fn upgrade_workspace(
+        &self,
+        previous: &WorkspaceRecord,
+        digest: &str,
+    ) -> Result<WorkspaceRecord, StoreError> {
+        let sql = format!(
+            "UPDATE workspaces SET pinned_digest=$2, generation=generation+1
+            WHERE id=$1 AND generation=$3 AND desired_state=$4 AND desired_state<>'deleted'
+            RETURNING {WS_SELECT_COLS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(&previous.id)
+            .bind(digest)
+            .bind(previous.generation as i64)
+            .bind(state_to_str(previous.desired_state))
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::Conflict("workspace changed during upgrade".into()))?;
+        row_to_workspace(&row)
+    }
+
     async fn create_workspace_with_quota(
         &self,
         input: NewWorkspaceInput,

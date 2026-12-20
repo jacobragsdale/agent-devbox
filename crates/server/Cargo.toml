@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-kerberos = []
+kerberos = ["dep:libgssapi", "dep:ldap3"]
 
 [dependencies]
 agent-devbox-protocol.workspace = true
@@ -47,7 +47,13 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libgssapi = { version = "0.9", optional = true }
+ldap3 = { version = "0.12", optional = true, default-features = false, features = ["gssapi", "tls-rustls-aws-lc-rs"] }
+
 [dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true
 tokio-tungstenite.workspace = true
 
 [lints]

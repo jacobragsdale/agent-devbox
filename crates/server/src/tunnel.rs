@@ -109,7 +109,7 @@ impl TunnelState {
             );
         }
         for (_, notify) in sessions {
-            notify.notify_waiters();
+            notify.notify_one();
         }
         count
     }
@@ -180,6 +180,7 @@ pub fn tunnel_router(state: TunnelState) -> Router {
         .route(routes::HEALTHZ, get(tunnel_healthz))
         .route(routes::TUNNEL_WS, get(tunnel_ws_handler))
         .route(routes::INTERNAL_REVOKE, post(internal_revoke_handler))
+        .layer(axum::middleware::from_fn(reject_origin))
         .with_state(state)
 }
 
@@ -188,9 +189,16 @@ pub fn tunnel_sub_router(state: TunnelState) -> Router {
     Router::new()
         .route(routes::TUNNEL_WS, get(tunnel_ws_handler))
         .route(routes::INTERNAL_REVOKE, post(internal_revoke_handler))
+        .layer(axum::middleware::from_fn(reject_origin))
         .with_state(state)
 }
 
+async fn reject_origin(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.headers().contains_key(header::ORIGIN) {
+        return ApiError::access_denied("browser Origin forbidden").into_response();
+    }
+    next.run(req).await
+}
 async fn tunnel_healthz() -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -250,6 +258,11 @@ async fn relay_session(
 ) {
     let (session_id, cancel_notify) = state.register_session(&workspace_id).await;
 
+    // Reject unused tickets issued before a stop or generation change.
+    if !matches!(state.send_heartbeat(&workspace_id,generation).await,Ok(reply) if reply.active) {
+        state.unregister_session(&workspace_id, session_id).await;
+        return;
+    }
     let stream = match tokio::time::timeout(
         Duration::from_secs(TCP_CONNECT_TIMEOUT_SECS),
         TcpStream::connect(pod_addr),

@@ -27,48 +27,108 @@ pub trait SkillFetcher: Send + Sync {
     async fn fetch_skill_zip(&self, skill_id: &str, digest: &str) -> Result<Bytes, SkillError>;
 }
 
-/// Stub HTTP fetcher targeting `agent-plugins` with workload identity.
+/// HTTP fetcher targeting `agent-plugins` with workload identity.
 ///
 /// PORT: Authenticate to `agent-plugins` using `Auth__Machines` / `Auth__WorkloadReaders`
 /// (projected Azure Workload Identity JWT or configured machine credential).
 pub struct AgentPluginsHttpFetcher {
     base_url: String,
     client: reqwest::Client,
+    token_file: Option<std::path::PathBuf>,
 }
 
 impl AgentPluginsHttpFetcher {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("HTTP client"),
+            token_file: None,
         }
     }
+    pub fn with_token_file(mut self, file: Option<std::path::PathBuf>) -> Self {
+        self.token_file = file;
+        self
+    }
+
+    async fn get(&self, url: &str) -> Result<reqwest::Response, SkillError> {
+        let mut request = self.client.get(url);
+        if let Some(file) = &self.token_file {
+            let token = tokio::fs::read_to_string(file)
+                .await
+                .map_err(|_| SkillError::Fetch("cannot read workload token".into()))?;
+            if token.trim().is_empty() {
+                return Err(SkillError::Fetch("empty workload token".into()));
+            }
+            request = request.bearer_auth(token.trim());
+        }
+        request
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| match e.status() {
+                Some(reqwest::StatusCode::NOT_FOUND) => SkillError::NotFound(url.into()),
+                _ => SkillError::Fetch(e.to_string()),
+            })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Package {
+    versions: Vec<Version>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Version {
+    version: String,
+    archive_digest: String,
+    yanked: bool,
+    purged: bool,
 }
 
 #[async_trait]
 impl SkillFetcher for AgentPluginsHttpFetcher {
     async fn fetch_skill_zip(&self, skill_id: &str, digest: &str) -> Result<Bytes, SkillError> {
-        let url = format!("{}/api/v1/skills/{skill_id}/archive", self.base_url);
-        let resp = self
-            .client
+        let url = format!("{}/api/v2/packages/{skill_id}", self.base_url);
+        let package = self
             .get(&url)
-            .query(&[("digest", digest)])
-            // PORT: Attach Authorization: Bearer <workload-identity-jwt> for Auth__Machines.
-            .send()
+            .await?
+            .json::<Package>()
             .await
             .map_err(|e| SkillError::Fetch(e.to_string()))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(SkillError::NotFound(skill_id.to_string()));
-        }
-        if !resp.status().is_success() {
-            return Err(SkillError::Fetch(format!(
-                "upstream returned HTTP {}",
-                resp.status()
-            )));
-        }
-        resp.bytes()
+        let version = package
+            .versions
+            .into_iter()
+            .find(|v| {
+                !v.yanked
+                    && !v.purged
+                    && v.archive_digest
+                        .strip_prefix("sha256:")
+                        .unwrap_or(&v.archive_digest)
+                        == digest.trim_start_matches("sha256:")
+            })
+            .ok_or_else(|| SkillError::NotFound(skill_id.into()))?;
+        let mut archive = url::Url::parse(&url).map_err(|e| SkillError::Fetch(e.to_string()))?;
+        archive
+            .path_segments_mut()
+            .map_err(|_| SkillError::Fetch("invalid package URL".into()))?
+            .extend(["versions", &version.version, "archive"]);
+        let mut response = self.get(archive.as_str()).await?;
+        let mut data = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| SkillError::Fetch(e.to_string()))
+            .map_err(|e| SkillError::Fetch(e.to_string()))?
+        {
+            if data.len() + chunk.len() > 64 * 1024 * 1024 {
+                return Err(SkillError::Fetch("oversized archive".into()));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data.into())
     }
 }
 
@@ -145,6 +205,57 @@ fn verify_digest(skill_id: &str, expected_digest: &str, bytes: &[u8]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sends_rotated_workload_token_and_caches_only_verified_bytes() {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        let digest = sha256_prefixed(b"ok");
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let path = temp.path().to_owned();
+        std::fs::write(&path, "first\n").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fetcher =
+            AgentPluginsHttpFetcher::new(format!("http://{}", listener.local_addr().unwrap()))
+                .with_token_file(Some(path.clone()));
+        let app = Router::new()
+            .route(
+                "/api/v2/packages/official/test",
+                get(|| async {
+                    Json(serde_json::json!({"versions":[{
+                        "version":"1.0.0", "archiveDigest":sha256_prefixed(b"ok"),
+                        "yanked":false, "purged":false
+                    }]}))
+                }),
+            )
+            .route(
+                "/api/v2/packages/official/test/versions/1.0.0/archive",
+                get(|headers: HeaderMap| async move {
+                    match headers["authorization"].to_str().unwrap() {
+                        "Bearer first" | "Bearer next" => "ok",
+                        "Bearer corrupt" => "bad",
+                        _ => panic!("unexpected auth"),
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(
+            fetcher
+                .fetch_skill_zip("official/test", &digest)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        std::fs::write(&path, "corrupt").unwrap();
+        let cache = SkillCache::new(Some(Arc::new(fetcher)));
+        assert!(matches!(
+            cache.get("official/test", &digest).await,
+            Err(SkillError::DigestMismatch { .. })
+        ));
+        std::fs::write(&path, "next").unwrap();
+        assert_eq!(cache.get("official/test", &digest).await.unwrap(), "ok");
+        drop(temp);
+        assert_eq!(cache.get("official/test", &digest).await.unwrap(), "ok");
+    }
 
     #[tokio::test]
     async fn verifies_digest_on_insert_and_get() {

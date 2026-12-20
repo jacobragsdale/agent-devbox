@@ -57,6 +57,10 @@ pub trait WorkspaceRuntime: Send + Sync {
     /// Scales `StatefulSet` to `replicas: 0` while preserving the PVC and host key Secret.
     async fn scale_to_zero(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError>;
 
+    async fn drain(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
+        self.scale_to_zero(ws).await
+    }
+
     /// Deletes `StatefulSet`, `Secret`, and `PVC`.
     async fn delete_workspace(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError>;
 
@@ -129,7 +133,12 @@ pub fn build_ssh_secret(
 
 /// Builds the persistent `/work` PVC for a workspace.
 /// PORT: Confirm single-zone or ZRS `StorageClass` name with AKS cloud team.
-pub fn build_pvc(ws: &WorkspaceRecord, env: &EnvSpec) -> PersistentVolumeClaim {
+pub fn build_pvc(
+    ws: &WorkspaceRecord,
+    env: &EnvSpec,
+    storage_class: Option<&str>,
+    rwo_pod: bool,
+) -> PersistentVolumeClaim {
     let mut requests = BTreeMap::new();
     requests.insert(
         "storage".to_string(),
@@ -144,7 +153,13 @@ pub fn build_pvc(ws: &WorkspaceRecord, env: &EnvSpec) -> PersistentVolumeClaim {
             ..Default::default()
         },
         spec: Some(PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+            storage_class_name: storage_class.map(str::to_owned),
+            access_modes: Some(vec![if rwo_pod {
+                "ReadWriteOncePod"
+            } else {
+                "ReadWriteOnce"
+            }
+            .to_string()]),
             resources: Some(VolumeResourceRequirements {
                 requests: Some(requests),
                 ..Default::default()
@@ -167,7 +182,18 @@ pub fn build_statefulset(
     let mut selector_labels = BTreeMap::new();
     selector_labels.insert("agent-devbox/workspace-id".to_string(), ws.id.clone());
 
+    let bin_mount = |read_only| VolumeMount {
+        name: "bin".into(),
+        mount_path: "/opt/agent-devbox/bin".into(),
+        read_only: Some(read_only),
+        ..Default::default()
+    };
     let mut volumes = vec![
+        Volume {
+            name: "bin".into(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Default::default()
+        },
         Volume {
             name: "work".to_string(),
             persistent_volume_claim: Some(
@@ -200,6 +226,7 @@ pub fn build_statefulset(
     ];
 
     let mut main_mounts = vec![
+        bin_mount(true),
         VolumeMount {
             name: "work".to_string(),
             mount_path: "/work".to_string(),
@@ -293,6 +320,7 @@ pub fn build_statefulset(
         image: Some(pod_init_image.to_string()),
         args: Some(init_args),
         volume_mounts: Some(vec![
+            bin_mount(false),
             VolumeMount {
                 name: "skills".to_string(),
                 mount_path: "/opt/agent-devbox/skills".to_string(),
@@ -366,9 +394,8 @@ pub fn build_statefulset(
         ..Default::default()
     };
 
-    // Never automount the default K8s API service account token unless Tier A explicitly
-    // configures a dedicated Azure Workload Identity service account.
-    let automount_sa = env.data.workload_identity_sa.is_some();
+    // Workload identity uses an audience-specific projection, never the Kubernetes API token.
+    let automount_sa = false;
 
     StatefulSet {
         metadata: ObjectMeta {
@@ -386,6 +413,10 @@ pub fn build_statefulset(
             },
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
+                    annotations: Some(BTreeMap::from([(
+                        "agent-devbox/generation".to_string(),
+                        ws.generation.to_string(),
+                    )])),
                     labels: Some(labels),
                     ..Default::default()
                 }),
@@ -420,9 +451,17 @@ pub struct KubeRuntime {
     client: kube::Client,
     pod_init_image: String,
     api_internal_url: String,
+    storage_class: Option<String>,
+    rwo_pod: bool,
 }
 
 impl KubeRuntime {
+    pub fn with_storage(mut self, class: Option<String>, rwo_pod: bool) -> Self {
+        self.storage_class = class;
+        self.rwo_pod = rwo_pod;
+        self
+    }
+
     pub async fn try_default(
         pod_init_image: String,
         api_internal_url: String,
@@ -432,6 +471,8 @@ impl KubeRuntime {
             client,
             pod_init_image,
             api_internal_url,
+            storage_class: None,
+            rwo_pod: false,
         })
     }
 
@@ -444,12 +485,28 @@ impl KubeRuntime {
             client,
             pod_init_image,
             api_internal_url,
+            storage_class: None,
+            rwo_pod: false,
         }
     }
 }
 
 #[async_trait]
 impl WorkspaceRuntime for KubeRuntime {
+    async fn drain(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
+        self.scale_to_zero(ws).await?;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &ws.namespace);
+        let name = format!("{}-0", statefulset_name(&ws.id));
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while pods.get_opt(&name).await?.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| RuntimeError::Other("old pod did not terminate".into()))?
+    }
+
     async fn ensure_running(
         &self,
         ws: &WorkspaceRecord,
@@ -482,10 +539,11 @@ impl WorkspaceRuntime for KubeRuntime {
                 .await?;
         }
 
-        // 2. PVC (idempotent SSA apply)
-        let pvc = build_pvc(ws, env);
-        pvcs.patch(&pvc_name(&ws.id), &patch_params, &Patch::Apply(&pvc))
-            .await?;
+        // Existing claims keep their storage class, capacity and access mode.
+        if pvcs.get_opt(&pvc_name(&ws.id)).await?.is_none() {
+            let pvc = build_pvc(ws, env, self.storage_class.as_deref(), self.rwo_pod);
+            pvcs.create(&Default::default(), &pvc).await?;
+        }
 
         // 3. StatefulSet (replicas: 1)
         let sts = build_statefulset(ws, env, &self.pod_init_image, &self.api_internal_url);
@@ -562,7 +620,15 @@ impl WorkspaceRuntime for KubeRuntime {
 
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &ws.namespace);
         let pod_name = format!("{}-0", statefulset_name(&ws.id));
-        let pod = pods.get_opt(&pod_name).await?;
+        let generation = ws.generation.to_string();
+        let pod = pods.get_opt(&pod_name).await?.filter(|p| {
+            p.metadata.deletion_timestamp.is_none()
+                && p.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|m| m.get("agent-devbox/generation"))
+                    == Some(&generation)
+        });
         let pod_ip = pod
             .as_ref()
             .and_then(|p| p.status.as_ref())
@@ -847,6 +913,24 @@ max_lease_minutes = 480
             &vec!["ALL".to_string()]
         );
 
+        for (container, ro) in [
+            (main, true),
+            (&pod_spec.init_containers.as_ref().unwrap()[0], false),
+        ] {
+            assert!(container
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "bin"
+                    && m.mount_path == "/opt/agent-devbox/bin"
+                    && m.read_only == Some(ro)));
+        }
+        assert!(pod_spec
+            .volumes
+            .unwrap()
+            .iter()
+            .any(|v| v.name == "bin" && v.empty_dir.is_some()));
         let mounts = main.volume_mounts.as_ref().unwrap();
         let skills = mounts
             .iter()
@@ -871,6 +955,19 @@ max_lease_minutes = 480
     }
 
     #[test]
+    fn pvc_access_and_class() {
+        for (class, rwo, mode) in [
+            (None, false, "ReadWriteOnce"),
+            (Some("zrs"), true, "ReadWriteOncePod"),
+        ] {
+            let spec = build_pvc(&sample_ws(), &sample_env(false), class, rwo)
+                .spec
+                .unwrap();
+            assert_eq!(spec.storage_class_name.as_deref(), class);
+            assert_eq!(spec.access_modes.unwrap(), vec![mode]);
+        }
+    }
+    #[test]
     fn tier_a_enables_workload_identity_sa() {
         let ws = sample_ws();
         let env = sample_env(false);
@@ -881,7 +978,7 @@ max_lease_minutes = 480
             "http://agent-devbox-api:8080",
         );
         let pod_spec = sts.spec.unwrap().template.spec.unwrap();
-        assert_eq!(pod_spec.automount_service_account_token, Some(true));
+        assert_eq!(pod_spec.automount_service_account_token, Some(false));
         assert_eq!(
             pod_spec.service_account_name.as_deref(),
             Some("adb-fi-data-reader")

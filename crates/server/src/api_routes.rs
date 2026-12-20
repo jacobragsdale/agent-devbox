@@ -20,8 +20,8 @@ use chrono::Utc;
 use serde_json::json;
 
 use crate::auth::{
-    authenticate_user, evaluate_access, extract_bearer_token, sign_pod_token, sign_tunnel_ticket,
-    verify_internal_secret, verify_pod_token, CallerIdentity, DirectoryClient,
+    authenticate_request, evaluate_access, extract_bearer_token, sign_pod_token,
+    sign_tunnel_ticket, verify_internal_secret, verify_pod_token, CallerIdentity, DirectoryClient,
 };
 use crate::error::{ok_json, ApiError, ApiResult};
 use crate::git_proxy::git_proxy_handler;
@@ -212,7 +212,6 @@ impl HeartbeatSink for ApiState {
 
 pub fn api_router(state: ApiState) -> Router {
     let mut router = Router::new()
-        .route(routes::HEALTHZ, get(healthz_handler))
         .route(routes::WHOAMI, get(whoami_handler))
         .route(routes::ENVS, get(env_list_handler))
         .route("/api/v1/envs/{sbu}/{name}", get(env_show_handler))
@@ -241,6 +240,12 @@ pub fn api_router(state: ApiState) -> Router {
             "/api/v1/workspaces/{id_or_name}/tunnel-ticket",
             post(workspace_tunnel_ticket_handler),
         )
+        .route(routes::WORKSPACE_UPGRADE, post(workspace_upgrade_handler))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            authenticate,
+        ))
+        .route(routes::HEALTHZ, get(healthz_handler))
         .route(routes::POD_STATUS, get(pod_status_handler))
         .route(routes::POD_EXTEND, post(pod_extend_handler))
         .route(routes::POD_STOP, post(pod_stop_handler))
@@ -263,21 +268,51 @@ async fn healthz_handler() -> impl IntoResponse {
     )
 }
 
-async fn require_user(state: &ApiState, headers: &HeaderMap) -> Result<CallerIdentity, ApiError> {
-    authenticate_user(
-        headers,
+async fn authenticate(
+    State(state): State<ApiState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (caller, answer) = match authenticate_request(
+        req.headers(),
         state.directory.as_ref(),
         &state.jwt_secret,
         state.dev_auth,
     )
     .await
+    {
+        Ok(auth) => auth,
+        Err(err) => {
+            let mut response = err.into_response();
+            if state.directory.accepts_kerberos() && response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    header::HeaderValue::from_static("Negotiate"),
+                );
+            }
+            return response;
+        }
+    };
+    req.extensions_mut().insert(caller);
+    let mut response = next.run(req).await;
+    if let Some(value) = answer.and_then(|s| s.parse().ok()) {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    response
 }
 
-fn check_env_access_or_err(
+async fn check_env_access_or_err(
+    state: &ApiState,
     caller: &CallerIdentity,
     env: &agent_devbox_protocol::EnvSpec,
 ) -> Result<(), ApiError> {
-    let eval = evaluate_access(caller, &env.access);
+    let resolved = state
+        .directory
+        .for_access(caller, env.access.directory, false)
+        .await?;
+    let eval = evaluate_access(&resolved, &env.access);
     if !eval.allowed {
         let missing_names: Vec<_> = eval
             .missing_groups
@@ -314,9 +349,8 @@ fn map_store_err(err: StoreError) -> ApiError {
 
 async fn whoami_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
 ) -> ApiResult<WhoamiResponse> {
-    let caller = require_user(&state, &headers).await?;
     let quota = state
         .store
         .quota_for_owner(
@@ -338,21 +372,15 @@ async fn whoami_handler(
     })
 }
 
-async fn env_list_handler(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-) -> ApiResult<EnvListResponse> {
-    let _caller = require_user(&state, &headers).await?;
+async fn env_list_handler(State(state): State<ApiState>) -> ApiResult<EnvListResponse> {
     let envs = state.catalog.envs.iter().map(EnvSummary::from).collect();
     ok_json(EnvListResponse { envs })
 }
 
 async fn env_show_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path((sbu, name)): Path<(String, String)>,
 ) -> ApiResult<EnvShowResponse> {
-    let _caller = require_user(&state, &headers).await?;
     let env_id = format!("{sbu}/{name}");
     let env = state
         .catalog
@@ -363,17 +391,20 @@ async fn env_show_handler(
 
 async fn env_check_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path((sbu, name)): Path<(String, String)>,
 ) -> ApiResult<EnvCheckResponse> {
-    let caller = require_user(&state, &headers).await?;
     let env_id = format!("{sbu}/{name}");
     let env = state
         .catalog
         .get(&env_id)
         .ok_or_else(|| ApiError::not_found(format!("environment `{env_id}` not found")))?;
 
-    let eval = evaluate_access(&caller, &env.access);
+    let resolved = state
+        .directory
+        .for_access(&caller, env.access.directory, false)
+        .await?;
+    let eval = evaluate_access(&resolved, &env.access);
     state
         .record_audit(
             &caller.principal_id,
@@ -399,10 +430,9 @@ async fn env_check_handler(
 
 async fn workspace_up_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Json(req): Json<WorkspaceUpRequest>,
 ) -> ApiResult<WorkspaceUpResponse> {
-    let caller = require_user(&state, &headers).await?;
     if !is_valid_workspace_name(&req.name) {
         return Err(ApiError::invalid_input(format!(
             "invalid workspace name `{}` (use 1-32 lowercase letters, digits, or hyphens)",
@@ -414,7 +444,7 @@ async fn workspace_up_handler(
         .get(&req.env_id)
         .ok_or_else(|| ApiError::not_found(format!("environment `{}` not found", req.env_id)))?;
 
-    if let Err(err) = check_env_access_or_err(&caller, env) {
+    if let Err(err) = check_env_access_or_err(&state, &caller, env).await {
         state
             .record_audit(
                 &caller.principal_id,
@@ -585,9 +615,8 @@ async fn workspace_up_handler(
 
 async fn workspace_list_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
 ) -> ApiResult<WorkspaceListResponse> {
-    let caller = require_user(&state, &headers).await?;
     let records = state
         .store
         .list_workspaces_for_owner(&caller.principal_id)
@@ -614,10 +643,9 @@ async fn workspace_list_handler(
 
 async fn workspace_show_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<WorkspaceView> {
-    let caller = require_user(&state, &headers).await?;
     let ws = state
         .store
         .get_workspace_for_owner(&caller.principal_id, &id_or_name)
@@ -627,13 +655,125 @@ async fn workspace_show_handler(
     ok_json(state.build_workspace_view(&ws).await?)
 }
 
+async fn workspace_upgrade_handler(
+    State(state): State<ApiState>,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
+    Path(key): Path<String>,
+) -> ApiResult<agent_devbox_protocol::WorkspaceUpgradeResponse> {
+    let old = state
+        .store
+        .get_workspace_for_owner(&caller.principal_id, &key)
+        .await
+        .map_err(map_store_err)?
+        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    let env = state
+        .catalog
+        .get(&old.env_id)
+        .ok_or_else(|| ApiError::not_found("environment removed"))?;
+    check_env_access_or_err(&state, &caller, env).await?;
+    if old.namespace != env.namespace {
+        return Err(ApiError::conflict(
+            "upgrades cannot move PVCs between namespaces",
+        ));
+    }
+    let live = state
+        .runtime
+        .inspect_status(&old)
+        .await
+        .map_err(|e| ApiError::runtime(e.to_string()))?;
+    let restart = match (old.desired_state, live.status) {
+        (WorkspaceDesiredState::Running, WorkspaceRuntimeStatus::Running) => true,
+        (WorkspaceDesiredState::Stopped, WorkspaceRuntimeStatus::Stopped) => false,
+        _ => {
+            return Err(ApiError::conflict(
+                "workspace must be running or fully stopped to upgrade",
+            ))
+        }
+    };
+    let ws = state
+        .store
+        .upgrade_workspace(&old, &env.image)
+        .await
+        .map_err(map_store_err)?;
+    state
+        .notify_tunnel_revoke(&ws.id, "workspace upgraded")
+        .await;
+    let result = async {
+        if restart {
+            state
+                .runtime
+                .drain(&ws)
+                .await
+                .map_err(|e| ApiError::runtime(e.to_string()))?;
+            let current = state
+                .store
+                .get_workspace_by_id(&ws.id)
+                .await
+                .map_err(map_store_err)?;
+            if !current.is_some_and(|row| {
+                row.desired_state == WorkspaceDesiredState::Running
+                    && row.generation == ws.generation
+            }) {
+                return Err(ApiError::conflict("workspace changed during upgrade"));
+            }
+            let token = sign_pod_token(
+                &state.jwt_secret,
+                &ws.id,
+                ws.generation,
+                &ws.owner_id,
+                POD_TOKEN_TTL_SECS,
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            state
+                .runtime
+                .ensure_running(&ws, env, "", state.ssh_ca.public_key_openssh(), &token)
+                .await
+                .map_err(|e| ApiError::runtime(e.to_string()))?;
+        }
+        Ok(())
+    }
+    .await;
+    state
+        .record_audit(
+            &caller.principal_id,
+            &caller.upn,
+            Some(&ws.id),
+            "ws.upgrade",
+            result.is_ok(),
+            json!({
+                "previous_digest": old.pinned_digest,
+                "digest": ws.pinned_digest,
+                "generation": ws.generation
+            }),
+        )
+        .await;
+    if let Err(err) = result {
+        if err.code != ErrorCode::Conflict {
+            state
+                .runtime
+                .scale_to_zero(&ws)
+                .await
+                .map_err(|e| ApiError::runtime(e.to_string()))?;
+            state
+                .store
+                .set_workspace_stopped(&ws.id)
+                .await
+                .map_err(map_store_err)?;
+        }
+        return Err(err);
+    }
+    ok_json(agent_devbox_protocol::WorkspaceUpgradeResponse {
+        workspace: state.build_workspace_view(&ws).await?,
+        previous_digest: old.pinned_digest,
+    })
+}
+
 async fn workspace_extend_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
     Json(req): Json<WorkspaceExtendRequest>,
 ) -> ApiResult<WorkspaceView> {
-    let caller = require_user(&state, &headers).await?;
     let ws = state
         .store
         .get_workspace_for_owner(&caller.principal_id, &id_or_name)
@@ -651,7 +791,7 @@ async fn workspace_extend_handler(
         .catalog
         .get(&ws.env_id)
         .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
-    check_env_access_or_err(&caller, env)?;
+    check_env_access_or_err(&state, &caller, env).await?;
 
     let now = Utc::now();
     let requested = req.minutes.unwrap_or(env.runtime.default_lease_minutes);
@@ -686,10 +826,9 @@ async fn workspace_extend_handler(
 
 async fn workspace_stop_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<WorkspaceView> {
-    let caller = require_user(&state, &headers).await?;
     let ws = state
         .store
         .get_workspace_for_owner(&caller.principal_id, &id_or_name)
@@ -725,10 +864,9 @@ async fn workspace_stop_handler(
 
 async fn workspace_delete_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<WorkspaceDeleteResponse> {
-    let caller = require_user(&state, &headers).await?;
     let ws = state
         .store
         .get_workspace_for_owner(&caller.principal_id, &id_or_name)
@@ -768,11 +906,10 @@ async fn workspace_delete_handler(
 
 async fn workspace_ssh_cert_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
     Json(req): Json<SshCertRequest>,
 ) -> ApiResult<SshCertResponse> {
-    let caller = require_user(&state, &headers).await?;
     let ws = state
         .store
         .get_workspace_for_owner(&caller.principal_id, &id_or_name)
@@ -784,7 +921,7 @@ async fn workspace_ssh_cert_handler(
         .catalog
         .get(&ws.env_id)
         .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
-    check_env_access_or_err(&caller, env)?;
+    check_env_access_or_err(&state, &caller, env).await?;
 
     if ws.desired_state != WorkspaceDesiredState::Running {
         return Err(
@@ -835,10 +972,9 @@ async fn workspace_ssh_cert_handler(
 
 async fn workspace_tunnel_ticket_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<TunnelTicketResponse> {
-    let caller = require_user(&state, &headers).await?;
     let ws = state
         .store
         .get_workspace_for_owner(&caller.principal_id, &id_or_name)
@@ -850,7 +986,7 @@ async fn workspace_tunnel_ticket_handler(
         .catalog
         .get(&ws.env_id)
         .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
-    check_env_access_or_err(&caller, env)?;
+    check_env_access_or_err(&state, &caller, env).await?;
 
     // NEVER auto-wake a stopped pod on tunnel-ticket!
     if ws.desired_state != WorkspaceDesiredState::Running {
