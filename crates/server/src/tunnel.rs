@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 
-use crate::auth::{verify_internal_secret, verify_tunnel_ticket};
+use crate::auth::{extract_bearer_token, verify_internal_secret, verify_tunnel_ticket};
 use crate::error::{ok_json, ApiError, ApiResult};
 
 pub const WS_KEEPALIVE_INTERVAL_SECS: u64 = 25;
@@ -223,11 +223,21 @@ async fn tunnel_ws_handler(
             .into_response();
     }
 
-    let Some(ticket) = query.ticket.filter(|s| !s.trim().is_empty()) else {
+    // Allow older CLI builds during a relay-first rollout. Never fall back from
+    // an invalid Authorization header or accept two sources of credentials.
+    let ticket = match (
+        headers.get_all(header::AUTHORIZATION).iter().count(),
+        query.ticket.as_deref(),
+    ) {
+        (1, None) => extract_bearer_token(&headers),
+        (0, legacy) => legacy.filter(|s| !s.trim().is_empty()),
+        _ => return ApiError::unauthorized("ambiguous tunnel ticket").into_response(),
+    };
+    let Some(ticket) = ticket else {
         return ApiError::unauthorized("missing tunnel ticket").into_response();
     };
 
-    let claims = match verify_tunnel_ticket(&state.jwt_secret, &ticket) {
+    let claims = match verify_tunnel_ticket(&state.jwt_secret, ticket) {
         Ok(c) => c,
         Err(err) => return err.into_response(),
     };

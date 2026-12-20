@@ -336,7 +336,12 @@ async fn tunnel_ws(
     if headers.contains_key(axum::http::header::ORIGIN) {
         state.ws_saw_origin.store(true, Ordering::SeqCst);
     }
-    if query.get("ticket").map(String::as_str) == Some("ticket-xyz-123") {
+    if !query.contains_key("ticket")
+        && headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            == Some("Bearer ticket-xyz-123")
+    {
         state.ws_ticket_ok.store(true, Ordering::SeqCst);
     } else {
         return StatusCode::UNAUTHORIZED.into_response();

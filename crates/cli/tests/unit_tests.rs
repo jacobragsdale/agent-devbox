@@ -212,15 +212,27 @@ fn exit_code_mapping_matches_protocol_contract() {
 }
 
 #[test]
-fn tunnel_ws_request_omits_origin_and_appends_ticket() {
+fn tunnel_ws_request_keeps_ticket_out_of_urls_and_debug_output() {
     let (url, req) = build_tunnel_ws_request(
         "wss://devbox.contoso.internal/api/v1/tunnel/ws",
         "tok+a/b=c",
     )
     .unwrap();
     assert!(req.headers().get(http::header::ORIGIN).is_none());
-    let pairs: Vec<_> = url.query_pairs().collect();
-    assert_eq!(pairs, vec![("ticket".into(), "tok+a/b=c".into())]);
+    assert_eq!(url.query(), None);
+    assert_eq!(req.uri().query(), None);
+    let auth = &req.headers()[http::header::AUTHORIZATION];
+    assert_eq!(auth, "Bearer tok+a/b=c");
+    assert!(auth.is_sensitive());
+    assert!(!format!("{req:?}").contains("tok+a/b=c"));
+    for bad_url in [
+        "wss://devbox.contoso.internal/ws?ticket=unexpected",
+        "wss://user:unexpected@devbox.contoso.internal/ws",
+    ] {
+        let err = build_tunnel_ws_request(bad_url, "ok").unwrap_err();
+        assert!(!err.message.contains("unexpected"));
+        assert!(err.message.contains("credentials"));
+    }
 }
 
 #[test]

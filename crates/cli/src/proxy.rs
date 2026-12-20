@@ -4,7 +4,7 @@ use agent_devbox_protocol::ErrorCode;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use http::header::ORIGIN;
+use http::header::{HeaderValue, AUTHORIZATION, ORIGIN};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -19,15 +19,15 @@ use crate::error::{CliError, CliResult};
 const RELAY_BUF_BYTES: usize = 16 * 1024;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Builds the authenticated WebSocket URL and HTTP/1.1 upgrade request WITHOUT any `Origin` header.
+/// Put the single-use ticket in a sensitive header, outside proxy request URLs.
 pub fn build_tunnel_ws_request(
     tunnel_ws_url: &str,
     ticket: &str,
 ) -> CliResult<(Url, http::Request<()>)> {
-    let mut url = Url::parse(tunnel_ws_url).map_err(|e| {
+    let url = Url::parse(tunnel_ws_url).map_err(|e| {
         CliError::new(
             ErrorCode::Internal,
-            format!("invalid tunnel_ws_url `{tunnel_ws_url}`: {e}"),
+            format!("invalid tunnel WebSocket URL: {e}"),
         )
     })?;
     match url.scheme() {
@@ -39,7 +39,18 @@ pub fn build_tunnel_ws_request(
             ));
         }
     }
-    url.query_pairs_mut().append_pair("ticket", ticket);
+    if url.query_pairs().any(|(key, _)| key == "ticket")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            "tunnel URL must not contain credentials",
+        ));
+    }
+    let mut auth = HeaderValue::from_str(&format!("Bearer {ticket}"))
+        .map_err(|_| CliError::new(ErrorCode::Internal, "invalid tunnel ticket"))?;
+    auth.set_sensitive(true);
 
     let mut req = url.as_str().into_client_request().map_err(|e| {
         CliError::new(
@@ -48,6 +59,7 @@ pub fn build_tunnel_ws_request(
         )
     })?;
     // Strictly never send a browser Origin header on CLI tunnel connections.
+    req.headers_mut().insert(AUTHORIZATION, auth);
     req.headers_mut().remove(ORIGIN);
     Ok((url, req))
 }
@@ -105,10 +117,7 @@ pub async fn connect_ws(
             tokio::time::timeout(timeout, open_http_connect_tunnel(proxy_raw, ws_url))
                 .await
                 .map_err(|_| {
-                    CliError::new(
-                        ErrorCode::Timeout,
-                        format!("proxy CONNECT tunnel to `{proxy_raw}` timed out"),
-                    )
+                    CliError::new(ErrorCode::Timeout, "proxy CONNECT tunnel timed out")
                 })??;
         let connector = if ws_url.scheme() == "wss" {
             None
@@ -149,18 +158,11 @@ pub async fn connect_ws(
 
 /// Opens an HTTP/1.1 `CONNECT host:port` tunnel through `proxy_raw`.
 pub async fn open_http_connect_tunnel(proxy_raw: &str, target: &Url) -> CliResult<TcpStream> {
-    let proxy = Url::parse(proxy_raw).map_err(|e| {
-        CliError::new(
-            ErrorCode::InvalidInput,
-            format!("invalid proxy URL `{proxy_raw}`: {e}"),
-        )
-    })?;
-    let proxy_host = proxy.host_str().ok_or_else(|| {
-        CliError::new(
-            ErrorCode::InvalidInput,
-            format!("proxy URL `{proxy_raw}` is missing a host"),
-        )
-    })?;
+    let proxy = Url::parse(proxy_raw)
+        .map_err(|e| CliError::new(ErrorCode::InvalidInput, format!("invalid proxy URL: {e}")))?;
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| CliError::new(ErrorCode::InvalidInput, "proxy URL is missing a host"))?;
     let proxy_port = proxy.port_or_known_default().unwrap_or(8080);
 
     let target_host = target.host_str().ok_or_else(|| {

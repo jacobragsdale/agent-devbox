@@ -491,7 +491,15 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
     let ws_url = format!("{}?ticket={}", ticket.tunnel_ws_url, ticket.ticket);
 
     // 1. Valid CLI connection relays raw binary bytes cleanly.
-    let (mut ws_stream, _) = connect_async(&ws_url).await.expect("tunnel should connect");
+    let authenticated = |url: &str, ticket: &str| {
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Authorization", format!("Bearer {ticket}").parse().unwrap());
+        req
+    };
+    let (mut ws_stream, _) = connect_async(authenticated(&ticket.tunnel_ws_url, &ticket.ticket))
+        .await
+        .expect("tunnel should connect");
     ws_stream
         .send(WsMessage::Binary(Bytes::from_static(b"SSH-2.0-test\r\n")))
         .await
@@ -516,9 +524,7 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
         )
         .await;
     let fresh: TunnelTicketResponse = TestHarness::unwrap_ok(body);
-    let mut origin_req = format!("{}?ticket={}", fresh.tunnel_ws_url, fresh.ticket)
-        .into_client_request()
-        .unwrap();
+    let mut origin_req = authenticated(&fresh.tunnel_ws_url, &fresh.ticket);
     origin_req
         .headers_mut()
         .insert("Origin", "https://evil.example.com".parse().unwrap());
@@ -532,7 +538,20 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
         other => panic!("expected HTTP 403 for Origin header, got {other:?}"),
     }
 
-    // 3. Replaying the same single-use ticket MUST be rejected with HTTP 401!
+    let ambiguous = authenticated(
+        &format!("{}?ticket={}", fresh.tunnel_ws_url, fresh.ticket),
+        &fresh.ticket,
+    );
+    let err = connect_async(ambiguous).await.unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(String::from_utf8_lossy(resp.body().as_deref().unwrap())
+                .contains("ambiguous tunnel ticket"));
+        }
+        _ => panic!("expected HTTP 401 for credentials in both header and URL"),
+    }
+    // 3. Replaying the same single-use ticket via the legacy URL must also fail.
     let replay_err = connect_async(&ws_url).await.unwrap_err();
     match replay_err {
         tokio_tungstenite::tungstenite::Error::Http(resp) => {

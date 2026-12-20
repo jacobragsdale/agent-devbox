@@ -79,6 +79,8 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
   tunnelAnnotations:
+    # Older CLI versions include a single-use ticket in the query string.
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "28800"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "28800"
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
