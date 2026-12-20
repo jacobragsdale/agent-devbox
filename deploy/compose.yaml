@@ -1,0 +1,24 @@
+# Local PostgreSQL 16 for agent-devbox development and integration tests.
+# Uses an explicit container name to stay isolated from all other containers on the host.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agent-devbox-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agent_devbox
+      POSTGRES_USER: agent_devbox
+      POSTGRES_PASSWORD: agent_devbox_local_dev
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - agent-devbox-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_devbox -d agent_devbox"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  agent-devbox-pgdata:
+    name: agent-devbox-pgdata

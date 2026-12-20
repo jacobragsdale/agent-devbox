@@ -1,0 +1,63 @@
+{{- if .Values.ingress.enabled }}
+# API ingress (HTTP/JSON control plane; large header buffers for Kerberos Negotiate tokens).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-devbox-api
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: api
+  {{- with .Values.ingress.apiAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.apiHost }}
+      secretName: {{ .Values.ingress.tlsSecretName }}
+  rules:
+    - host: {{ .Values.ingress.apiHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: agent-devbox-api
+                port:
+                  name: http
+---
+# Tunnel ingress (long-lived 8h HTTP/1.1 WebSockets + large header buffers; zero API traffic).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-devbox-tunnel
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: tunnel
+  {{- with .Values.ingress.tunnelAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.tunnelHost }}
+      secretName: {{ .Values.ingress.tlsSecretName }}
+  rules:
+    - host: {{ .Values.ingress.tunnelHost }}
+      http:
+        paths:
+          - path: /api/v1/tunnel/ws
+            pathType: Prefix
+            backend:
+              service:
+                name: agent-devbox-tunnel
+                port:
+                  name: ws
+{{- end }}

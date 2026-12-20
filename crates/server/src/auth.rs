@@ -1,0 +1,774 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agent_devbox_protocol::{AccessSpec, DirectoryKind, GroupRef};
+use async_trait::async_trait;
+use axum::http::HeaderMap;
+use chrono::Utc;
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+
+pub const DEFAULT_DIRECTORY_CACHE_TTL_SECS: u64 = 60;
+const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4096;
+
+/// Seeded dev-directory identities matching plan §8 / Winbox test personas.
+pub const DEV_BOB_PRINCIPAL_ID: &str = "00000000-0000-0000-0000-00000000b0b1";
+pub const DEV_BOB_UPN: &str = "bob@contoso.com";
+pub const DEV_CAROL_PRINCIPAL_ID: &str = "00000000-0000-0000-0000-00000000c0c1";
+pub const DEV_CAROL_UPN: &str = "carol@contoso.com";
+pub const DEV_GROUP_FI_ID: &str = "11111111-1111-1111-1111-111111111111";
+pub const DEV_GROUP_FI_NAME: &str = "sg-fi-dev-data";
+pub const DEV_GROUP_RISK_ID: &str = "22222222-2222-2222-2222-222222222222";
+pub const DEV_GROUP_RISK_NAME: &str = "sg-risk-dev-ro";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerIdentity {
+    pub principal_id: String,
+    pub upn: String,
+    pub display_name: String,
+    pub directory: DirectoryKind,
+    pub enabled: bool,
+    pub groups: Vec<GroupRef>,
+}
+
+#[derive(Debug, Error, Clone)]
+pub enum DirectoryError {
+    #[error("directory unavailable: {0}")]
+    Unavailable(String),
+    #[error("user not found: {0}")]
+    NotFound(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessEvaluation {
+    pub allowed: bool,
+    pub matched_groups: Vec<GroupRef>,
+    pub missing_groups: Vec<GroupRef>,
+}
+
+/// Evaluates access strictly by stable group object `id` (objectGUID / Entra OID),
+/// NEVER by bare CN / display name.
+pub fn evaluate_access(identity: &CallerIdentity, access: &AccessSpec) -> AccessEvaluation {
+    if !identity.enabled {
+        return AccessEvaluation {
+            allowed: false,
+            matched_groups: Vec::new(),
+            missing_groups: access.required_groups.clone(),
+        };
+    }
+
+    let mut matched = Vec::new();
+    let mut missing = Vec::new();
+
+    for req in &access.required_groups {
+        if identity.groups.iter().any(|g| g.id == req.id) {
+            matched.push(req.clone());
+        } else {
+            missing.push(req.clone());
+        }
+    }
+
+    AccessEvaluation {
+        allowed: missing.is_empty(),
+        matched_groups: matched,
+        missing_groups: missing,
+    }
+}
+
+/// Directory lookup abstraction.
+///
+/// PORT: Implement for:
+/// - Active Directory LDAP: match `objectGUID` for principals and groups, and enforce
+///   `!(userAccountControl:1.2.840.113556.1.4.803:=2)` so disabled accounts are excluded.
+/// - Microsoft Entra ID (Graph API): match Entra Object IDs and check `accountEnabled == true`.
+#[async_trait]
+pub trait DirectoryClient: Send + Sync {
+    async fn lookup_by_principal_id(
+        &self,
+        principal_id: &str,
+    ) -> Result<CallerIdentity, DirectoryError>;
+
+    async fn lookup_by_upn(&self, upn: &str) -> Result<CallerIdentity, DirectoryError>;
+
+    /// Uncached live lookup used by the background revocation sweep.
+    async fn lookup_by_principal_id_fresh(
+        &self,
+        principal_id: &str,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        self.lookup_by_principal_id(principal_id).await
+    }
+}
+
+struct CacheEntry {
+    identity: CallerIdentity,
+    expires_at: Instant,
+}
+
+/// Bounded TTL cache (default 60s) wrapping any `DirectoryClient`.
+/// **Fails closed**: on any directory error, returns `DirectoryError::Unavailable`
+/// rather than serving stale cached membership.
+pub struct CachedDirectoryClient<D> {
+    inner: Arc<D>,
+    ttl: Duration,
+    by_id: RwLock<HashMap<String, CacheEntry>>,
+    by_upn: RwLock<HashMap<String, CacheEntry>>,
+}
+
+impl<D: DirectoryClient> CachedDirectoryClient<D> {
+    pub fn new(inner: Arc<D>, ttl: Duration) -> Self {
+        Self {
+            inner,
+            ttl,
+            by_id: RwLock::new(HashMap::new()),
+            by_upn: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_default_ttl(inner: Arc<D>) -> Self {
+        Self::new(inner, Duration::from_secs(DEFAULT_DIRECTORY_CACHE_TTL_SECS))
+    }
+
+    pub fn inner(&self) -> &Arc<D> {
+        &self.inner
+    }
+
+    pub async fn invalidate_principal(&self, principal_id: &str) {
+        let mut by_id = self.by_id.write().await;
+        if let Some(removed) = by_id.remove(principal_id) {
+            let mut by_upn = self.by_upn.write().await;
+            by_upn.remove(&removed.identity.upn.to_ascii_lowercase());
+        }
+    }
+
+    async fn store_cached(&self, identity: &CallerIdentity) {
+        let expires_at = Instant::now() + self.ttl;
+        {
+            let mut by_id = self.by_id.write().await;
+            if by_id.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
+                let now = Instant::now();
+                by_id.retain(|_, v| v.expires_at > now);
+                if by_id.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
+                    by_id.clear();
+                }
+            }
+            by_id.insert(
+                identity.principal_id.clone(),
+                CacheEntry {
+                    identity: identity.clone(),
+                    expires_at,
+                },
+            );
+        }
+        {
+            let mut by_upn = self.by_upn.write().await;
+            if by_upn.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
+                let now = Instant::now();
+                by_upn.retain(|_, v| v.expires_at > now);
+                if by_upn.len() >= MAX_DIRECTORY_CACHE_ENTRIES {
+                    by_upn.clear();
+                }
+            }
+            by_upn.insert(
+                identity.upn.to_ascii_lowercase(),
+                CacheEntry {
+                    identity: identity.clone(),
+                    expires_at,
+                },
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl<D: DirectoryClient> DirectoryClient for CachedDirectoryClient<D> {
+    async fn lookup_by_principal_id(
+        &self,
+        principal_id: &str,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        {
+            let cache = self.by_id.read().await;
+            if let Some(entry) = cache.get(principal_id) {
+                if entry.expires_at > Instant::now() {
+                    return Ok(entry.identity.clone());
+                }
+            }
+        }
+        // Fail closed on any error — never return stale membership.
+        match self.inner.lookup_by_principal_id(principal_id).await {
+            Ok(identity) => {
+                self.store_cached(&identity).await;
+                Ok(identity)
+            }
+            Err(err) => {
+                self.invalidate_principal(principal_id).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn lookup_by_upn(&self, upn: &str) -> Result<CallerIdentity, DirectoryError> {
+        let key = upn.to_ascii_lowercase();
+        {
+            let cache = self.by_upn.read().await;
+            if let Some(entry) = cache.get(&key) {
+                if entry.expires_at > Instant::now() {
+                    return Ok(entry.identity.clone());
+                }
+            }
+        }
+        match self.inner.lookup_by_upn(upn).await {
+            Ok(identity) => {
+                self.store_cached(&identity).await;
+                Ok(identity)
+            }
+            Err(err) => {
+                let mut by_upn = self.by_upn.write().await;
+                by_upn.remove(&key);
+                Err(err)
+            }
+        }
+    }
+
+    async fn lookup_by_principal_id_fresh(
+        &self,
+        principal_id: &str,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        match self.inner.lookup_by_principal_id_fresh(principal_id).await {
+            Ok(identity) => {
+                self.store_cached(&identity).await;
+                Ok(identity)
+            }
+            Err(err) => {
+                self.invalidate_principal(principal_id).await;
+                Err(err)
+            }
+        }
+    }
+}
+
+struct DevDirectoryData {
+    users: HashMap<String, CallerIdentity>,
+    unavailable_reason: Option<String>,
+}
+
+/// Seeded development directory with Bob (`sg-fi-dev-data`, `sg-risk-dev-ro`)
+/// and Carol (no SBU groups), plus dynamic mutators for revocation and outage tests.
+#[derive(Clone)]
+pub struct StaticDevDirectory {
+    inner: Arc<RwLock<DevDirectoryData>>,
+}
+
+impl StaticDevDirectory {
+    pub fn seeded() -> Self {
+        let mut users = HashMap::new();
+        let bob = CallerIdentity {
+            principal_id: DEV_BOB_PRINCIPAL_ID.to_string(),
+            upn: DEV_BOB_UPN.to_string(),
+            display_name: "Bob Builder".to_string(),
+            directory: DirectoryKind::Ad,
+            enabled: true,
+            groups: vec![
+                GroupRef {
+                    id: DEV_GROUP_FI_ID.to_string(),
+                    name: DEV_GROUP_FI_NAME.to_string(),
+                },
+                GroupRef {
+                    id: DEV_GROUP_RISK_ID.to_string(),
+                    name: DEV_GROUP_RISK_NAME.to_string(),
+                },
+            ],
+        };
+        let carol = CallerIdentity {
+            principal_id: DEV_CAROL_PRINCIPAL_ID.to_string(),
+            upn: DEV_CAROL_UPN.to_string(),
+            display_name: "Carol Analyst".to_string(),
+            directory: DirectoryKind::Ad,
+            enabled: true,
+            groups: Vec::new(),
+        };
+        users.insert(bob.principal_id.clone(), bob);
+        users.insert(carol.principal_id.clone(), carol);
+        Self {
+            inner: Arc::new(RwLock::new(DevDirectoryData {
+                users,
+                unavailable_reason: None,
+            })),
+        }
+    }
+
+    pub async fn upsert_user(&self, identity: CallerIdentity) {
+        let mut data = self.inner.write().await;
+        data.users.insert(identity.principal_id.clone(), identity);
+    }
+
+    pub async fn set_groups(&self, principal_id: &str, groups: Vec<GroupRef>) {
+        let mut data = self.inner.write().await;
+        if let Some(user) = data.users.get_mut(principal_id) {
+            user.groups = groups;
+        }
+    }
+
+    pub async fn remove_group(&self, principal_id: &str, group_id: &str) {
+        let mut data = self.inner.write().await;
+        if let Some(user) = data.users.get_mut(principal_id) {
+            user.groups.retain(|g| g.id != group_id);
+        }
+    }
+
+    pub async fn set_enabled(&self, principal_id: &str, enabled: bool) {
+        let mut data = self.inner.write().await;
+        if let Some(user) = data.users.get_mut(principal_id) {
+            user.enabled = enabled;
+        }
+    }
+
+    pub async fn set_unavailable(&self, reason: Option<String>) {
+        let mut data = self.inner.write().await;
+        data.unavailable_reason = reason;
+    }
+}
+
+#[async_trait]
+impl DirectoryClient for StaticDevDirectory {
+    async fn lookup_by_principal_id(
+        &self,
+        principal_id: &str,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        let data = self.inner.read().await;
+        if let Some(reason) = &data.unavailable_reason {
+            return Err(DirectoryError::Unavailable(reason.clone()));
+        }
+        data.users
+            .get(principal_id)
+            .cloned()
+            .ok_or_else(|| DirectoryError::NotFound(principal_id.to_string()))
+    }
+
+    async fn lookup_by_upn(&self, upn: &str) -> Result<CallerIdentity, DirectoryError> {
+        let data = self.inner.read().await;
+        if let Some(reason) = &data.unavailable_reason {
+            return Err(DirectoryError::Unavailable(reason.clone()));
+        }
+        let target = upn.to_ascii_lowercase();
+        data.users
+            .values()
+            .find(|u| u.upn.to_ascii_lowercase() == target)
+            .cloned()
+            .ok_or_else(|| DirectoryError::NotFound(upn.to_string()))
+    }
+}
+
+/// Fail-closed placeholder directory used when `--dev-auth` is `false` and no real
+/// AD LDAP / Entra Graph provider is wired yet.
+///
+/// PORT: Replace with real AD LDAP (`objectGUID` + enabled filter) or Entra Graph client.
+pub struct UnconfiguredDirectory;
+
+#[async_trait]
+impl DirectoryClient for UnconfiguredDirectory {
+    async fn lookup_by_principal_id(
+        &self,
+        _principal_id: &str,
+    ) -> Result<CallerIdentity, DirectoryError> {
+        Err(DirectoryError::Unavailable(
+            "production directory provider not configured (PORT: wire AD LDAP / Entra Graph)"
+                .to_string(),
+        ))
+    }
+
+    async fn lookup_by_upn(&self, _upn: &str) -> Result<CallerIdentity, DirectoryError> {
+        Err(DirectoryError::Unavailable(
+            "production directory provider not configured (PORT: wire AD LDAP / Entra Graph)"
+                .to_string(),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JWT Claims & Signing Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserJwtClaims {
+    pub kind: String, // "user"
+    pub sub: String,  // principal_id
+    pub upn: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodTokenClaims {
+    pub kind: String, // "pod"
+    pub ws_id: String,
+    pub generation: u64,
+    pub owner_id: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelTicketClaims {
+    pub kind: String, // "tunnel"
+    pub jti: String,
+    pub ws_id: String,
+    pub generation: u64,
+    pub owner_id: String,
+    pub pod_addr: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+pub fn sign_user_jwt(
+    secret: &str,
+    principal_id: &str,
+    upn: &str,
+    ttl_secs: i64,
+) -> anyhow::Result<String> {
+    let now = Utc::now().timestamp();
+    let claims = UserJwtClaims {
+        kind: "user".to_string(),
+        sub: principal_id.to_string(),
+        upn: upn.to_string(),
+        iat: now,
+        exp: now + ttl_secs,
+        jti: Uuid::new_v4().to_string(),
+    };
+    Ok(encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )?)
+}
+
+pub fn verify_user_jwt(secret: &str, token: &str) -> Result<UserJwtClaims, ApiError> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+    validation.leeway = 5;
+    let data = decode::<UserJwtClaims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| ApiError::unauthorized("invalid or expired bearer token"))?;
+    if data.claims.kind != "user" {
+        return Err(ApiError::unauthorized("unexpected token kind"));
+    }
+    Ok(data.claims)
+}
+
+pub fn sign_pod_token(
+    secret: &str,
+    ws_id: &str,
+    generation: u64,
+    owner_id: &str,
+    ttl_secs: i64,
+) -> anyhow::Result<String> {
+    let now = Utc::now().timestamp();
+    let claims = PodTokenClaims {
+        kind: "pod".to_string(),
+        ws_id: ws_id.to_string(),
+        generation,
+        owner_id: owner_id.to_string(),
+        iat: now,
+        exp: now + ttl_secs,
+        jti: Uuid::new_v4().to_string(),
+    };
+    Ok(encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )?)
+}
+
+pub fn verify_pod_token(secret: &str, token: &str) -> Result<PodTokenClaims, ApiError> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+    validation.leeway = 5;
+    let data = decode::<PodTokenClaims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| ApiError::unauthorized("invalid or expired pod workspace token"))?;
+    if data.claims.kind != "pod" {
+        return Err(ApiError::unauthorized("unexpected token kind"));
+    }
+    Ok(data.claims)
+}
+
+pub fn sign_tunnel_ticket(
+    secret: &str,
+    ws_id: &str,
+    generation: u64,
+    owner_id: &str,
+    pod_addr: &str,
+    ttl_secs: i64,
+) -> anyhow::Result<(String, chrono::DateTime<Utc>)> {
+    let now = Utc::now();
+    let exp_dt = now + chrono::Duration::seconds(ttl_secs);
+    let claims = TunnelTicketClaims {
+        kind: "tunnel".to_string(),
+        jti: Uuid::new_v4().to_string(),
+        ws_id: ws_id.to_string(),
+        generation,
+        owner_id: owner_id.to_string(),
+        pod_addr: pod_addr.to_string(),
+        iat: now.timestamp(),
+        exp: exp_dt.timestamp(),
+    };
+    let token = encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )?;
+    Ok((token, exp_dt))
+}
+
+pub fn verify_tunnel_ticket(secret: &str, ticket: &str) -> Result<TunnelTicketClaims, ApiError> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+    validation.leeway = 2;
+    let data = decode::<TunnelTicketClaims>(
+        ticket,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .map_err(|_| ApiError::unauthorized("invalid or expired tunnel ticket"))?;
+    if data.claims.kind != "tunnel" {
+        return Err(ApiError::unauthorized("unexpected ticket kind"));
+    }
+    Ok(data.claims)
+}
+
+/// Parses `X-Dev-Groups` header entries (`id:name` or `id=name` or bare `id`, comma-separated).
+fn parse_dev_groups(raw: &str) -> Vec<GroupRef> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            if let Some((id, name)) = entry.split_once(':').or_else(|| entry.split_once('=')) {
+                GroupRef {
+                    id: id.trim().to_string(),
+                    name: name.trim().to_string(),
+                }
+            } else {
+                GroupRef {
+                    id: entry.to_string(),
+                    name: entry.to_string(),
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let val = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let (scheme, token) = val.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+/// Authenticates an end-user HTTP request using:
+/// 1. `Authorization: Bearer <user JWT>` (verified against `jwt_secret` + live directory)
+/// 2. `X-Dev-User` (+ optional `X-Dev-Groups`) ONLY when `dev_auth == true`
+/// 3. `PORT:` `Authorization: Negotiate <spnego>` placeholder (Kerberos/SSPI)
+pub async fn authenticate_user(
+    headers: &HeaderMap,
+    directory: &dyn DirectoryClient,
+    jwt_secret: &str,
+    dev_auth: bool,
+) -> Result<CallerIdentity, ApiError> {
+    // 1. Bearer JWT (machine/dev token)
+    if let Some(bearer) = extract_bearer_token(headers) {
+        let claims = verify_user_jwt(jwt_secret, bearer)?;
+        let identity = directory
+            .lookup_by_principal_id(&claims.sub)
+            .await
+            .map_err(|e| match e {
+                DirectoryError::Unavailable(msg) => ApiError::directory_unavailable(msg),
+                DirectoryError::NotFound(_) => {
+                    ApiError::unauthorized("user not found in directory")
+                }
+            })?;
+        if !identity.enabled {
+            return Err(ApiError::unauthorized("account is disabled"));
+        }
+        return Ok(identity);
+    }
+
+    // 2. PORT: Kerberos / Negotiate (SPNEGO) placeholder.
+    if let Some(auth_val) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if auth_val
+            .split_once(' ')
+            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("negotiate"))
+        {
+            return Err(ApiError::unauthorized(
+                "Negotiate/Kerberos authentication not wired in this build",
+            )
+            .with_hint("PORT: enable the `kerberos` feature with GSSAPI keytab validation"));
+        }
+    }
+
+    // 3. Explicit dev-auth header opt-in (NEVER enabled unless --dev-auth is passed).
+    if dev_auth {
+        if let Some(dev_user) = headers
+            .get("x-dev-user")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let dev_groups = headers
+                .get("x-dev-groups")
+                .and_then(|v| v.to_str().ok())
+                .map(parse_dev_groups);
+
+            let lookup = if dev_user.contains('@') {
+                directory.lookup_by_upn(dev_user).await
+            } else {
+                directory.lookup_by_principal_id(dev_user).await
+            };
+
+            match lookup {
+                Ok(mut identity) => {
+                    if !identity.enabled {
+                        return Err(ApiError::unauthorized("account is disabled"));
+                    }
+                    if let Some(groups) = dev_groups {
+                        identity.groups = groups;
+                    }
+                    return Ok(identity);
+                }
+                Err(DirectoryError::Unavailable(msg)) => {
+                    return Err(ApiError::directory_unavailable(msg));
+                }
+                Err(DirectoryError::NotFound(_)) => {
+                    if let Some(groups) = dev_groups {
+                        let upn = if dev_user.contains('@') {
+                            dev_user.to_string()
+                        } else {
+                            format!("{dev_user}@contoso.com")
+                        };
+                        return Ok(CallerIdentity {
+                            principal_id: dev_user.to_string(),
+                            upn,
+                            display_name: dev_user.to_string(),
+                            directory: DirectoryKind::Ad,
+                            enabled: true,
+                            groups,
+                        });
+                    }
+                    return Err(ApiError::unauthorized("dev user not found in directory"));
+                }
+            }
+        }
+    }
+
+    Err(ApiError::unauthorized("missing authentication credentials"))
+}
+
+/// Validates the internal service secret (`X-Internal-Secret`) used between `api` and `tunnel`.
+pub fn verify_internal_secret(headers: &HeaderMap, expected: &str) -> Result<(), ApiError> {
+    let provided = headers
+        .get("x-internal-secret")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::unauthorized("missing X-Internal-Secret header"))?;
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err(ApiError::unauthorized("invalid X-Internal-Secret header"));
+    }
+    Ok(())
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_strictly_by_stable_group_id_never_cn() {
+        let identity = CallerIdentity {
+            principal_id: "user-1".to_string(),
+            upn: "user@contoso.com".to_string(),
+            display_name: "User".to_string(),
+            directory: DirectoryKind::Ad,
+            enabled: true,
+            groups: vec![GroupRef {
+                // Same display name, WRONG stable object ID -> must be denied!
+                id: "99999999-9999-9999-9999-999999999999".to_string(),
+                name: DEV_GROUP_FI_NAME.to_string(),
+            }],
+        };
+        let access = AccessSpec {
+            directory: DirectoryKind::Ad,
+            required_groups: vec![GroupRef {
+                id: DEV_GROUP_FI_ID.to_string(),
+                name: DEV_GROUP_FI_NAME.to_string(),
+            }],
+            request_url: "https://access.contoso.internal/request/sg-fi-dev-data".to_string(),
+            request_instructions: "Request access".to_string(),
+        };
+        let eval = evaluate_access(&identity, &access);
+        assert!(!eval.allowed);
+        assert!(eval.matched_groups.is_empty());
+        assert_eq!(eval.missing_groups.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_fails_closed_on_directory_error() {
+        let dev = Arc::new(StaticDevDirectory::seeded());
+        let cached = CachedDirectoryClient::new(dev.clone(), Duration::from_secs(60));
+
+        // Warm cache
+        let bob = cached.lookup_by_upn(DEV_BOB_UPN).await.unwrap();
+        assert_eq!(bob.principal_id, DEV_BOB_PRINCIPAL_ID);
+
+        // Fresh lookup bypasses cache after mutation
+        dev.remove_group(DEV_BOB_PRINCIPAL_ID, DEV_GROUP_FI_ID)
+            .await;
+        let fresh = cached
+            .lookup_by_principal_id_fresh(DEV_BOB_PRINCIPAL_ID)
+            .await
+            .unwrap();
+        assert!(!fresh.groups.iter().any(|g| g.id == DEV_GROUP_FI_ID));
+
+        // Outage fails closed even if cached earlier
+        dev.set_unavailable(Some("ldap timeout".to_string())).await;
+        let err = cached
+            .lookup_by_principal_id_fresh(DEV_BOB_PRINCIPAL_ID)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DirectoryError::Unavailable(_)));
+        let err2 = cached
+            .lookup_by_principal_id(DEV_BOB_PRINCIPAL_ID)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, DirectoryError::Unavailable(_)));
+    }
+}

@@ -1,0 +1,147 @@
+# Default values for agent-devbox.
+# PORT: Replace all contoso / placeholder values with real corporate AKS/ACR/Key Vault/network values.
+
+namespace: adb-system
+
+image:
+  # PORT: Replace with real internal ACR repository and pinned @sha256 digest
+  repository: contoso.azurecr.io/agent-devbox/server
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+api:
+  replicas: 2
+  port: 8080
+  serviceAccountName: agent-devbox-api
+  # PORT: Point to the real catalog ConfigMap or baked-in path
+  catalogPath: /etc/agent-devbox/envs.toml
+  tunnelInternalUrl: http://agent-devbox-tunnel.adb-system.svc.cluster.local:8081
+  tunnelPublicWsUrl: wss://tunnel.agent-devbox.contoso.internal/api/v1/tunnel/ws
+  # Secret holding DATABASE_URL, SSH_USER_CA_KEY, TUNNEL_SIGNING_PRIVATE_KEY, INTERNAL_SHARED_SECRET,
+  # and optional AGENT_PLUGINS_CLIENT_SECRET.
+  # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
+  existingSecret: agent-devbox-api-secrets
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+
+tunnel:
+  replicas: 2
+  port: 8081
+  # Dedicated SA with ZERO Kubernetes RBAC and automountServiceAccountToken=false.
+  serviceAccountName: agent-devbox-tunnel
+  apiHeartbeatUrl: http://agent-devbox-api.adb-system.svc.cluster.local:8080
+  # Secret holding ONLY TUNNEL_VERIFY_PUBLIC_KEY and INTERNAL_SHARED_SECRET (no CA privkeys, no DB creds).
+  # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
+  existingSecret: agent-devbox-tunnel-secrets
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  nodeSelector: {}
+  tolerations: []
+
+ingress:
+  enabled: true
+  # PORT: Match cluster ingress class (e.g. nginx, azure-application-gateway, cilium)
+  className: nginx
+  apiHost: api.agent-devbox.contoso.internal
+  tunnelHost: tunnel.agent-devbox.contoso.internal
+  tlsSecretName: agent-devbox-tls
+  # Annotations tuned for 8-hour WebSockets and large Kerberos Negotiate headers.
+  # PORT: Adjust annotations if using a non-nginx ingress controller.
+  apiAnnotations:
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "64k"
+    nginx.ingress.kubernetes.io/proxy-buffers-number: "8"
+    nginx.ingress.kubernetes.io/large-client-header-buffers: "4 64k"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+  tunnelAnnotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "28800"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "28800"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "64k"
+    nginx.ingress.kubernetes.io/proxy-buffers-number: "8"
+    nginx.ingress.kubernetes.io/large-client-header-buffers: "4 64k"
+    nginx.ingress.kubernetes.io/upstream-hash-by: "$arg_ws"
+
+network:
+  # PORT: Replace with real internal PyPI / package mirror CIDR(s).
+  # Must NOT overlap 169.254.0.0/16 (cloud IMDS).
+  internalPypiCidrs:
+    - "10.10.20.0/24"
+  # PORT: Adjust if your cluster CoreDNS uses a different namespace/label selector.
+  dnsNamespaceLabel: kubernetes.io/metadata.name
+  dnsNamespaceValue: kube-system
+  dnsPodLabelKey: k8s-app
+  dnsPodLabelValue: kube-dns
+
+# Per-SBU isolated namespaces. Each namespace receives:
+#   - PodSecurity: enforce=restricted, warn=restricted, audit=restricted
+#   - Scoped Role + RoleBinding for agent-devbox-api ONLY (no ClusterRole)
+#   - ResourceQuota & LimitRange
+#   - Default-deny NetworkPolicy + explicit allowlist (tunnel :2222 in; DNS, API, PyPI, SBU CIDRs out; IMDS blocked)
+#   - Optional Tier B ExternalSecret resources
+sbus:
+  - name: fi
+    namespace: adb-sbu-fi
+    quota:
+      pods: "40"
+      requestsCpu: "80"
+      requestsMemory: "160Gi"
+      persistentVolumeClaims: "100"
+      requestsStorage: "2Ti"
+    limits:
+      defaultCpu: "2"
+      defaultMemory: "4Gi"
+      defaultRequestCpu: "500m"
+      defaultRequestMemory: "1Gi"
+      maxCpu: "8"
+      maxMemory: "32Gi"
+    # PORT: Replace with approved FI Data API CIDRs (must exclude 169.254.169.254/32 IMDS).
+    allowedCidrs:
+      - "10.20.40.0/24"
+    externalSecrets: []
+
+  - name: risk
+    namespace: adb-sbu-risk
+    quota:
+      pods: "20"
+      requestsCpu: "40"
+      requestsMemory: "80Gi"
+      persistentVolumeClaims: "50"
+      requestsStorage: "1Ti"
+    limits:
+      defaultCpu: "2"
+      defaultMemory: "4Gi"
+      defaultRequestCpu: "500m"
+      defaultRequestMemory: "1Gi"
+      maxCpu: "8"
+      maxMemory: "32Gi"
+    # PORT: Replace with approved Risk UAT replica DB CIDRs (must exclude 169.254.169.254/32 IMDS).
+    allowedCidrs:
+      - "10.30.50.0/24"
+    # Tier B example ExternalSecret (enabled when secretStoreRef is configured).
+    externalSecrets:
+      - name: risk-uat-odbc-ro
+        enabled: false
+        # PORT: Replace with real ClusterSecretStore / SecretStore name backed by Azure Key Vault
+        secretStoreName: kv-adb-sbu-risk
+        secretStoreKind: SecretStore
+        refreshInterval: "1h"
+        remoteKeys:
+          - secretKey: odbc.ini
+            remoteRefKey: risk-uat-ro-odbc-ini
+          - secretKey: credentials.json
+            remoteRefKey: risk-uat-ro-credentials

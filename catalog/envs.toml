@@ -1,0 +1,96 @@
+# Static, PR-reviewed catalog of SBU devbox environments.
+# All image references and skill archives MUST be pinned by immutable @sha256 / sha256: digests.
+# PORT: Replace contoso placeholders, digests, directory group GUIDs/OIDs, and egress CIDRs
+#       with real enterprise values before deploying to corporate AKS.
+
+[[env]]
+id = "fi/python-data"
+sbu = "fi"
+namespace = "adb-sbu-fi"
+name = "Fixed Income Python Data"
+description = "Tier A devbox with Python 3.12, uv, Polars, Pandas, DuckDB, and FI Data API client (zero DB credentials)."
+image = "contoso.azurecr.io/devbox-envs/fi-python@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+packages = ["fi-core", "fi-datasets", "httpx", "polars", "pandas", "duckdb"]
+owners = ["fi-platform@contoso.com"]
+
+[env.access]
+directory = "ad"
+required_groups = [
+  # PORT: Replace with real AD objectGUID
+  { id = "11111111-1111-1111-1111-111111111111", name = "sg-fi-dev-data" }
+]
+request_url = "https://access.contoso.internal/request/sg-fi-dev-data"
+request_instructions = "Request membership in sg-fi-dev-data via the Contoso Access Portal (manager approval typically <1 hour)."
+
+[env.data]
+tier = "api"
+classification = "internal_dev"
+read_only = true
+owner = "fi-data-owner@contoso.com"
+attestation = "All members of sg-fi-dev-data are entitled to the read-only FI dev dataset catalog via the FI Data API."
+workload_identity_sa = "adb-fi-data-reader"
+
+[env.skills]
+install = [
+  # PORT: Replace with published agent-plugins archive digests
+  { id = "official/agent-devbox-workspace", digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { id = "fi/fi-datasets", digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+]
+
+[env.egress]
+internal_pypi = true
+# PORT: Replace with approved FI Data API CIDRs
+allowed_cidrs = ["10.20.40.0/24"]
+
+[env.runtime]
+cpu = "2"
+memory = "4Gi"
+disk_gb = 20
+default_lease_minutes = 120
+max_lease_minutes = 480
+
+[[env]]
+id = "risk/legacy-analytics"
+sbu = "risk"
+namespace = "adb-sbu-risk"
+name = "Risk Legacy Analytics"
+description = "Tier B devbox with Python 3.12, unixODBC runtime, and read-only Risk UAT credentials via External Secrets Operator."
+image = "contoso.azurecr.io/devbox-envs/risk-legacy@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+packages = ["risk-analytics", "pyodbc", "pandas", "sqlalchemy"]
+owners = ["risk-platform@contoso.com"]
+
+[env.access]
+directory = "entra"
+required_groups = [
+  # PORT: Replace with real Entra group Object ID
+  { id = "22222222-2222-2222-2222-222222222222", name = "sg-risk-dev-ro" }
+]
+request_url = "https://access.contoso.internal/request/sg-risk-dev-ro"
+request_instructions = "Request membership in sg-risk-dev-ro with Risk Data Owner approval."
+
+[env.data]
+tier = "service_account"
+classification = "restricted_ro"
+read_only = true
+owner = "risk-data-owner@contoso.com"
+attestation = "All members of sg-risk-uat-ro are entitled to read-only Risk UAT replica access under the risk-uat-ro service account (zero prod write credentials)."
+secret_refs = ["risk-uat-odbc-ro"]
+
+[env.skills]
+install = [
+  # PORT: Replace with published agent-plugins archive digests
+  { id = "official/agent-devbox-workspace", digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  { id = "risk/risk-odbc-guide", digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
+]
+
+[env.egress]
+internal_pypi = true
+# PORT: Replace with approved Risk UAT replica DB CIDRs
+allowed_cidrs = ["10.30.50.0/24"]
+
+[env.runtime]
+cpu = "2"
+memory = "4Gi"
+disk_gb = 30
+default_lease_minutes = 120
+max_lease_minutes = 480

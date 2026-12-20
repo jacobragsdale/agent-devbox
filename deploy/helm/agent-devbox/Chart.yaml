@@ -1,0 +1,6 @@
+apiVersion: v2
+name: agent-devbox
+description: Split-role AKS control plane (api + tunnel) and per-SBU isolated namespaces for agent-devbox
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
