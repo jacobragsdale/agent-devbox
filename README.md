@@ -2,7 +2,7 @@
 
 An agent-first Rust CLI and thin AKS control plane giving engineers and technical builders on-demand, isolated Linux dev containers built from SBU-maintained ACR images, accessed natively via **Cursor** or **VS Code Remote-SSH** with pre-installed `agent-plugins` skills — zero `kubectl`, zero manual SSH keys, and zero local code checkouts on the Citrix Windows VDI.
 
-[Phase 0 test report](docs/phase0-report.md) covers live SSH, Windows editor limitations, and the outstanding release gates.
+The [Phase 0 test report](docs/phase0-report.md) covers live PostgreSQL, SSH through an inspecting proxy, both Windows editors and K3s. The [porting guide](docs/porting.md) lists the tested client settings and remaining corporate acceptance checks.
 
 ## Architecture
 
