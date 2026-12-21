@@ -63,6 +63,8 @@ const RUN_PAGES: u32 = 6;
 /// A run can take several seconds to appear after a dispatch. Within this window the same
 /// process does not dispatch the same release again.
 const DISPATCH_MEMO: Duration = Duration::from_secs(15 * 60);
+/// The same after a dispatch GitHub did not answer, which may or may not have started one.
+const UNANSWERED_DISPATCH_MEMO: Duration = Duration::from_secs(2 * 60);
 const TOKEN_REFRESH_MARGIN_MINUTES: i64 = 5;
 
 type Perms = &'static [(&'static str, &'static str)];
@@ -133,6 +135,11 @@ struct CachedToken {
     refresh_at: DateTime<Utc>,
 }
 
+struct Dispatched {
+    at: Instant,
+    answered: bool,
+}
+
 struct Inner {
     api: String,
     org: String,
@@ -145,7 +152,7 @@ struct Inner {
     content: AppKey,
     installations: Mutex<HashMap<(App, bool), u64>>,
     tokens: Mutex<HashMap<(App, Scope, Perms), CachedToken>>,
-    dispatched: Mutex<HashMap<String, Instant>>,
+    dispatched: Mutex<HashMap<String, Dispatched>>,
     trees: TreeCache,
 }
 
@@ -808,10 +815,7 @@ impl GitHubHost {
             "has_projects": false,
             // Stamped at creation so no crash can leave an unstamped repository behind.
             // The PATCH in provision_repo covers a host that ignores this field.
-            "custom_properties": {
-                stamps::REPO_APP_ID: req.app_id,
-                stamps::REPO_SLUG: req.slug,
-            },
+            "custom_properties": req.stamps(),
         });
         let path = format!("/orgs/{}/repos", self.inner.org);
         let reply = self.send(Method::POST, &path, token, Some(&body)).await?;
@@ -1236,10 +1240,15 @@ impl GitHubHost {
         if self.get_commit(&token, repo_id, new).await?.is_none() {
             return Err(SourceError::NotFound(format!("commit {new}")));
         }
-        Err(SourceError::Denied(format!(
-            "refs/heads/{branch}: GitHub refused to move to {new} ({}); branches only fast-forward",
-            reply.message()
-        )))
+        // A 422 is also how a repository rule refuses a push.
+        if reply
+            .message()
+            .to_ascii_lowercase()
+            .contains("fast forward")
+        {
+            return Ok(RefAdvance::NotFastForward);
+        }
+        Err(reply.error(&format!("{method} {path}")))
     }
 
     /// The regular files of `commit`, sorted by path: from the cache, or with two calls
@@ -1326,10 +1335,33 @@ impl GitHubHost {
         Ok(repo.id)
     }
 
-    fn recently_dispatched(&self, release_id: &str) -> bool {
+    /// Claims the one dispatch of a release. `false`: it was already dispatched.
+    fn claim_dispatch(&self, release_id: &str) -> Result<bool, SourceError> {
         let mut memo = lock(&self.inner.dispatched);
-        memo.retain(|_, at| at.elapsed() < DISPATCH_MEMO);
-        memo.contains_key(release_id)
+        memo.retain(|_, d| {
+            let window = if d.answered {
+                DISPATCH_MEMO
+            } else {
+                UNANSWERED_DISPATCH_MEMO
+            };
+            d.at.elapsed() < window
+        });
+        match memo.get(release_id) {
+            Some(d) if d.answered => Ok(false),
+            Some(_) => Err(SourceError::Unavailable(
+                "an earlier dispatch has not been answered; waiting for its run".into(),
+            )),
+            None => {
+                memo.insert(
+                    release_id.to_string(),
+                    Dispatched {
+                        at: Instant::now(),
+                        answered: false,
+                    },
+                );
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -1369,13 +1401,12 @@ impl SourceHost for GitHubHost {
         )
         .await?;
         let props = self.repo_properties(&admin, repo_id).await?;
-        let mut missing = Vec::new();
-        if !props.contains_key(stamps::REPO_APP_ID) {
-            missing.push(json!({ "property_name": stamps::REPO_APP_ID, "value": req.app_id }));
-        }
-        if !props.contains_key(stamps::REPO_SLUG) {
-            missing.push(json!({ "property_name": stamps::REPO_SLUG, "value": req.slug }));
-        }
+        let missing: Vec<Value> = req
+            .stamps()
+            .into_iter()
+            .filter(|(name, _)| !props.contains_key(name))
+            .map(|(name, value)| json!({ "property_name": name, "value": value }))
+            .collect();
         if !missing.is_empty() {
             self.call(
                 Method::PATCH,
@@ -1422,36 +1453,6 @@ impl SourceHost for GitHubHost {
             Err(e) => return Err(e),
         };
         self.load_repo(&token, repo_id).await
-    }
-
-    async fn stamp_repo(
-        &self,
-        repo_id: u64,
-        properties: &BTreeMap<String, String>,
-    ) -> Result<(), SourceError> {
-        if properties.is_empty() {
-            return Ok(());
-        }
-        if properties.keys().any(|k| !is_name(k)) {
-            return Err(SourceError::Invalid(
-                "custom property names must be plain names".into(),
-            ));
-        }
-        let token = self
-            .token(App::Provisioning, Scope::Repo(repo_id), REPO_ADMIN_WRITE)
-            .await?;
-        let list: Vec<Value> = properties
-            .iter()
-            .map(|(k, v)| json!({ "property_name": k, "value": v }))
-            .collect();
-        self.call(
-            Method::PATCH,
-            &format!("/repositories/{repo_id}/properties/values"),
-            &token,
-            Some(&json!({ "properties": list })),
-        )
-        .await?;
-        Ok(())
     }
 
     async fn list_app_repos(&self) -> Result<Vec<RepoRef>, SourceError> {
@@ -1649,14 +1650,15 @@ impl SourceHost for GitHubHost {
         require_release_id(&req.release_id)?;
         require_app_id(&req.app_id)?;
         require_object_id(&req.source_commit, "source commit")?;
-        if self.find_build(&req.release_id).await?.is_some()
-            || self.recently_dispatched(&req.release_id)
-        {
+        if self.find_build(&req.release_id).await?.is_some() {
             return Ok(());
         }
         let token = self
             .token(App::Provisioning, Scope::Pipeline, PIPELINE_WRITE)
             .await?;
+        if !self.claim_dispatch(&req.release_id)? {
+            return Ok(());
+        }
         let body = json!({
             "ref": self.inner.pipeline_ref,
             "inputs": {
@@ -1667,17 +1669,20 @@ impl SourceHost for GitHubHost {
                 "template_version": req.template_version,
             },
         });
-        self.call(
-            Method::POST,
-            &format!(
-                "/repos/{}/actions/workflows/{}/dispatches",
-                self.inner.pipeline_repo, self.inner.workflow
-            ),
-            &token,
-            Some(&body),
-        )
-        .await?;
-        lock(&self.inner.dispatched).insert(req.release_id.clone(), Instant::now());
+        let path = format!(
+            "/repos/{}/actions/workflows/{}/dispatches",
+            self.inner.pipeline_repo, self.inner.workflow
+        );
+        // No answer keeps the claim: the run may have started.
+        let reply = self.send(Method::POST, &path, &token, Some(&body)).await?;
+        let mut memo = lock(&self.inner.dispatched);
+        if !reply.ok() {
+            memo.remove(&req.release_id);
+            return Err(reply.error(&format!("POST {path}")));
+        }
+        if let Some(claim) = memo.get_mut(&req.release_id) {
+            claim.answered = true;
+        }
         Ok(())
     }
 
@@ -1755,6 +1760,7 @@ mod tests {
         ProvisionRepo {
             app_id: app_id.into(),
             slug: "milestones".into(),
+            env_id: "general-dev".into(),
             description: "Milestone tracker".into(),
         }
     }
@@ -2160,8 +2166,20 @@ mod tests {
                 actual: Some(second.clone())
             }
         );
-        assert!(matches!(
+        assert_eq!(
             host.advance_ref(repo.id, "draft", Some(&second), &first)
+                .await
+                .unwrap(),
+            RefAdvance::NotFastForward
+        );
+        // A repository rule answers with the same status; that is not a stale commit.
+        fake.with(|s| s.refuse_ref_updates = true);
+        let third = host
+            .create_commit(repo.id, &spec(Some(&second), &[("a", "3")]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            host.advance_ref(repo.id, "draft", Some(&second), &third)
                 .await,
             Err(SourceError::Denied(_))
         ));
@@ -2202,6 +2220,20 @@ mod tests {
         host.dispatch_build(&dispatch).await.unwrap();
         host.dispatch_build(&dispatch).await.unwrap();
         assert_eq!(fake.with(|s| s.dispatches.len()), 2);
+
+        // Nor does one that GitHub took but did not answer, whether or not its run shows.
+        fake.with(|s| s.drop_dispatch_answers = true);
+        dispatch.release_id = "rel-3".into();
+        for _ in 0..2 {
+            assert!(matches!(
+                host.dispatch_build(&dispatch).await,
+                Err(SourceError::Unavailable(_))
+            ));
+        }
+        assert_eq!(fake.with(|s| s.dispatches.len()), 3);
+        fake.with(|s| s.hide_runs = false);
+        host.dispatch_build(&dispatch).await.unwrap();
+        assert_eq!(fake.with(|s| s.dispatches.len()), 3);
         assert_tokens_are_narrow(&fake);
     }
 

@@ -8,9 +8,8 @@
 //! parent: a different head is `save_parent_mismatch` and nothing moves.
 
 use agent_devbox_protocol::{
-    is_valid_project_path, reasons, tree_digest, AppRestoreRequest, AppRestoreResponse, DiskState,
-    FrozenFile, RejectedFile, SaveRequest, SaveResponse, SaveStatus, SkippedFile, SourceFile,
-    DRAFT_BRANCH,
+    is_at_or_below, reasons, tree_digest, AppRestoreRequest, AppRestoreResponse, DiskState,
+    FrozenFile, RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, DRAFT_BRANCH,
 };
 use agent_devbox_source::validate::sha256_hex;
 use agent_devbox_source::{
@@ -91,7 +90,7 @@ pub struct CommitOpInput {
     /// Paths the helper did not send. A retry rebuilds the tree with their kept versions
     /// from this list, so its digest matches the one persisted here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<SkippedFile>,
+    pub skipped: Vec<RejectedFile>,
 }
 
 impl CommitOpInput {
@@ -279,41 +278,18 @@ fn ensure_frozen_known(state: &ApiState, app: &AppRecord) -> Result<(), ApiError
     .with_details(json!({ "reason": TEMPLATE_UNKNOWN_REASON })))
 }
 
-/// Files the helper did not send because they are over the size limit: each must be a
-/// project path that is not also sent. Each is rejected as too large, so its saved
-/// version (if any) is kept and the save is partial. They do not count toward the file or
-/// total limits, which apply to what is sent.
-fn skipped_files(
-    sent: &[SourceFile],
-    skipped: &[SkippedFile],
-) -> Result<Vec<RejectedFile>, ApiError> {
-    let mut out: Vec<RejectedFile> = Vec::with_capacity(skipped.len());
-    for s in skipped {
-        if !is_valid_project_path(&s.path) {
-            return Err(ApiError::invalid_input(format!(
-                "skipped path `{}` is not a project path",
-                s.path
-            ))
-            .with_details(json!({ "reason": reasons::PATH_OUTSIDE_PROJECT, "files": [s.path] })));
-        }
-        if sent.iter().any(|f| f.path == s.path) || out.iter().any(|r| r.path == s.path) {
-            return Err(ApiError::invalid_input(format!(
-                "`{}` is listed both as sent and as skipped",
-                s.path
-            )));
-        }
-        out.push(RejectedFile {
-            path: s.path.clone(),
-            reason: reasons::FILE_TOO_LARGE.to_string(),
-            detail: format!(
-                "{} bytes, over the {}-byte limit; the saved version is kept",
-                s.size_bytes,
-                agent_devbox_protocol::limits::MAX_SAVE_FILE_BYTES
-            ),
-            line: None,
-        });
+/// Refuses a save that sends a path the helper also reports as not sent.
+fn check_skipped(sent: &[SourceFile], skipped: &[RejectedFile]) -> Result<(), ApiError> {
+    match skipped
+        .iter()
+        .find(|s| sent.iter().any(|f| is_at_or_below(&f.path, &s.path)))
+    {
+        Some(s) => Err(ApiError::invalid_input(format!(
+            "`{}` is listed both as sent and as skipped",
+            s.path
+        ))),
+        None => Ok(()),
     }
-    Ok(out)
 }
 
 /// A frozen file is held to its template hash, never to the per-file size limit: the
@@ -383,29 +359,28 @@ async fn build_save_tree(
     let mut files: Vec<Option<CommitFile>> = files.into_iter().map(Some).collect();
     let mut tree: Vec<CommitFile> = accepted.iter().filter_map(|&i| files[i].take()).collect();
     // A refused path keeps its last saved version. Its new bytes never reach the host.
-    let keep: Vec<&str> = rejected
-        .iter()
-        .map(|r| r.path.as_str())
-        .filter(|p| is_valid_project_path(p))
-        .collect();
-    if !keep.is_empty() {
+    if !rejected.is_empty() {
         let parent_tree = state
             .source
             .read_tree(app.repo_id, parent)
             .await
             .map_err(source_err)?;
-        for path in keep {
-            let Some(entry) = parent_tree.iter().find(|e| e.path == path) else {
+        for entry in parent_tree {
+            if !rejected
+                .iter()
+                .any(|r| is_at_or_below(&entry.path, &r.path))
+                || tree.iter().any(|f| f.path == entry.path)
+            {
                 continue;
-            };
+            }
             if let Some(content) = state
                 .source
-                .read_file(app.repo_id, parent, path)
+                .read_file(app.repo_id, parent, &entry.path)
                 .await
                 .map_err(source_err)?
             {
                 tree.push(CommitFile {
-                    path: path.to_string(),
+                    path: entry.path,
                     executable: entry.executable,
                     content,
                 });
@@ -471,13 +446,22 @@ pub async fn drive_commit_operation(
         .map_err(source_err)?
     {
         RefAdvance::Advanced | RefAdvance::AlreadyAt => {}
+        RefAdvance::NotFastForward => {
+            return Err(ApiError::internal(format!(
+                "commit {commit} does not descend from the draft it was made on"
+            )))
+        }
         RefAdvance::Conflict { actual } => {
             let err = parent_mismatch(&input.parent, actual.as_deref());
-            state
+            let ended = state
                 .apps
                 .finish_operation(&op.id, OperationState::Failed, error_to_json(&err))
                 .await
                 .map_err(app_store_err)?;
+            // A concurrent retry landed this commit and other work followed it.
+            if let (OperationState::Done, Some(result)) = (ended.state, &ended.result) {
+                return Ok((app.clone(), decode_json(result, "save result")?));
+            }
             return Err(err);
         }
     }
@@ -666,8 +650,9 @@ pub async fn save_for_workspace(
     // 1. Validate. A refused save changes nothing.
     ensure_frozen_known(state, &app)?;
     let files = decode_files(&req.files)?;
-    let skipped = skipped_files(&req.files, &req.skipped)?;
-    let (tree, rejected) = build_save_tree(state, &app, &app.draft.commit, files, skipped).await?;
+    check_skipped(&req.files, &req.skipped)?;
+    let (tree, rejected) =
+        build_save_tree(state, &app, &app.draft.commit, files, req.skipped.clone()).await?;
     // 2. The workspace must be based on the current draft.
     if req.expected_parent != app.draft.commit {
         return Err(parent_mismatch(
@@ -773,8 +758,9 @@ async fn resume_save(
         // persisted skipped list. It must be the tree the row describes, or the retry would
         // make a different commit.
         let files = decode_files(&req.files)?;
-        let skipped = skipped_files(&req.files, &input.skipped)?;
-        let (tree, _) = build_save_tree(state, app, &input.parent, files, skipped).await?;
+        check_skipped(&req.files, &input.skipped)?;
+        let (tree, _) =
+            build_save_tree(state, app, &input.parent, files, input.skipped.clone()).await?;
         if digest_of_files(&tree) != input.tree_digest {
             return Err(ApiError::invalid_input(
                 "request_id was already used for a save of a different project tree",

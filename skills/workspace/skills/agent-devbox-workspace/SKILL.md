@@ -45,7 +45,7 @@ workspace-ctl app sync --force --json                             # same, discar
 - There is no autosave and no Git remote. `workspace-ctl app save` is the only way work leaves this workspace. `.git`, `node_modules`, `dist`, `build`, virtual environments and caches are never saved. A commit or push made here is not saved.
 - Save when a step works and the owner is happy with it, and always before stopping.
 - `saved`: done. `unchanged`: nothing new.
-- `saved_partial`: the files listed in `rejected` were left out; the rest was saved. Fix each and save again: `secret_detected` (remove the credential; apps take none), `file_too_large` (over 512 KB), `binary_not_allowed` (only png, jpg, webp, ico and woff2 may be binary), `path_not_allowed` (environment files, keys, spreadsheets, databases, archives, logs, generated folders), `workflow_file` (`.github/` belongs to the platform).
+- `saved_partial`: the files listed in `rejected` were left out; the rest was saved. Fix each and save again: `secret_detected` (remove the credential; apps take none), `file_too_large` (over 512 KB), `binary_not_allowed` (only png, jpg, webp, ico and woff2 may be binary), `path_not_allowed` (environment files, keys, spreadsheets, databases, archives, logs, generated folders, links; an earlier saved version stays), `workflow_file` (`.github/` belongs to the platform).
 - `dependencies_frozen`: nothing was saved, because a dependency manifest or lockfile changed. Put it back exactly (next section).
 - `save_parent_mismatch`: nothing was saved, because a newer draft was saved elsewhere (a desktop chat, or a restore). Copy the content of your changed files (`app status` lists them), ask the owner, `sync --force`, redo your changes, check, save.
 - `save_too_large`: over 600 files or 12 MB in total. Remove generated or large files.
@@ -60,7 +60,7 @@ workspace-ctl app sync --force --json                             # same, discar
 
 ### Preview and data
 
-- `devbox.toml` sets the preview command. The dev server binds to `127.0.0.1` (port 5173 by default). Only the owner reaches it, through their own desktop.
+- `devbox.toml` sets the preview command. The dev server binds to `127.0.0.1` on port 5173. Only the owner reaches it, through their own desktop.
 - Pilot apps use synthetic data. Generate sample data in source code or small text files. Never load real or personal data, and never add credentials, connection strings or tokens.
 - Apps in the pilot are read-only: no saved user input, uploads, app databases, scheduled jobs or external sharing. Never fake a durable write with a local file or browser storage; tell the owner what the pilot supports.
 

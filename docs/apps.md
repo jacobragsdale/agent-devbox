@@ -15,7 +15,7 @@ OpenCode on Windows ── agent-devbox mcp (stdio, one SSH session) ── mana
    and shell denied               │                            (GitHub)     (confirm, admin)
                           workspace-ctl tool-server                  │
                           in the private workspace         one platform workflow
-                                                           fetch → build → publish
+                                                           fetch → build
                                                                      │
 Viewer ── forward-auth proxy ── GET /gateway/v1/authz        image by digest
                  │                                                   │
@@ -30,7 +30,7 @@ Viewer ── forward-auth proxy ── GET /gateway/v1/authz        image by di
 | Source host | `crates/source` | `GitHubHost` at work, `LocalHost` for the lab, `MemoryHost` for tests. |
 | Helper | `crates/pod-init`, `workspace-ctl` | Workspace token. Runs the tool server, saves and hydrates the project. Commands the agent runs in the workspace run as the same user and can read that token. It can save and read its own app's draft, and nothing else: it cannot share, release or reach another app. |
 | Desktop adapter | `crates/cli`, `agent-devbox mcp` | The user's sign-in. One persistent SSH session per open app. |
-| Gateway | A stock forward-auth proxy (Traefik `forwardAuth`, ingress-nginx `auth-url`) | A shared secret that proves to the API a request came through the proxy. It asks the API for every request. |
+| Gateway | Traefik 3.8 or later, with its stock `forwardAuth` | A shared secret that proves to the API a request came through the proxy. It asks the API for every request. |
 
 The two server roles are unchanged. The gateway is configuration for a stock proxy plus routes on the API. The portal is two server-rendered pages on the API.
 
@@ -54,7 +54,7 @@ Roles are **owner** (a column), **viewer** (a grant), **approver** and **admin**
 
 ## Source
 
-- One private repository per app, in an organization that holds nothing else. Workflows are disabled on it. Two custom properties record the app ID and slug, and three more record the live release.
+- One private repository per app, in an organization that holds nothing else. Workflows are disabled on it. Three custom properties record the app ID, its slug and its environment ID.
 - Saves advance the `draft` branch. **`main` moves only when a release reaches production**, by fast-forward to that release's commit. A rollback never moves it. Production is the observed release, never a branch tip.
 - GitHub's Git Data API refuses an empty repository, so provisioning writes one commit on a branch named `adb-init`. `draft` and `main` start absent.
 - GitHub App layout at work: a *provisioning* App (administration, custom properties), a *content* App (contents only, **no Workflows permission**, so GitHub itself refuses a pushed workflow file) and a read-only *fetch* App (contents read). The API holds the first two keys. The platform repository holds only the fetch App's key, so a workflow pushed there cannot write to an app repository. All three are installed on all repositories of the dedicated organization. Every content token and every per-app provisioning token is narrowed to one repository, by ID once the ID is known, and reads ask for read permission only. Two calls cannot be narrowed and use an organization-wide provisioning token: creating a repository, and searching the organization by custom property during reconcile.
@@ -85,7 +85,7 @@ A stop keeps the disk. Deleting an app workspace disk is allowed only when `disk
 
 - Every tool takes `app` explicitly. There is no current app, so a second chat cannot write without naming one.
 - OpenCode shares one adapter process between the chats of a folder. The adapter keys every open app, writer session and SSH connection by the chat ID sent with each call, so a second chat starts with nothing open.
-- `app open` takes the writer session. A second chat gets `writer_session_active` and must ask to take over, which cuts the first chat's SSH connection before the new session is issued. The first chat's next call gets `writer_session_replaced`. A tunnel ticket for an app workspace carries the session ID, and the relay checks it is still the live one when the connection opens. Status shows who holds the session and until when, never the ID.
+- `app_open` takes the writer session. A second chat gets `writer_session_active` and must ask to take over, which cuts the first chat's SSH connection before the new session is issued. The first chat's next call gets `writer_session_replaced`, `app_stop` included, so it cannot stop the workspace under the second. A tunnel ticket for an app workspace carries the session ID, and the relay checks it is still the live one when the connection opens. Status shows who holds the session and until when, never the ID.
 - Writes and edits carry the file revision last read. A mismatch is `revision_mismatch` and changes nothing.
 - A screenshot is a size-limited MCP image, never a CLI JSON field.
 - The managed OpenCode profile denies local `edit`, `write` and every local shell command, `agent-devbox` included: the adapter's tools cover the whole app journey, and an allowed command prefix can be escaped through PowerShell's argument syntax. That is desktop policy. The server-side rules above hold when it is absent.
@@ -94,8 +94,8 @@ A stop keeps the disk. Deleting an app workspace disk is allowed only when `disk
 ## Release
 
 1. **Freeze and build** (`deploy dev`). A release row is written for one saved commit and the API dispatches the single platform workflow with the app ID, repository ID, commit and `release_id`.
-2. **The workflow** has three jobs. *fetch* uses the read-only fetch App to mint a token narrowed to that repository ID, checks the repository's `adb-app-id` property against the input and uploads the tree at that commit. *build* has `permissions: {}`, no checkout, no secrets and no OIDC, and receives the tree and the recipe as artifacts. It runs the central recipe over the tree (install from frozen locks, typecheck, tests, image smoke test) and uploads `image.tar` and `evidence.json`. *publish* never checks out or runs app code, derives the image name from the app ID and pushes by digest. At home *publish* is skipped and the dev deployer imports the artifact.
-3. **Import.** The dev deployer downloads the artifact of exactly that run and attempt, checks `evidence.json` against the desired record, pushes `apps/<app-id>` by digest and reports the digest.
+2. **The workflow** has two jobs, and neither can push an image. *fetch* uses the read-only fetch App to mint a token narrowed to that repository ID, checks the repository's `adb-app-id` property against the input and uploads the tree at that commit. *build* has `permissions: {}`, no checkout, no secrets and no OIDC, and receives the tree and the recipe as artifacts. It runs the central recipe over the tree (install from frozen locks, typecheck, tests, image smoke test) and uploads `image.tar` and `evidence.json`.
+3. **Import.** The dev deployer downloads the artifact of exactly that run and attempt, checks `evidence.json` against the desired record, pushes the archive under a name taken from the app ID and reports the digest the registry stored.
 4. **Review.** The dev deployer serves the image on a fresh origin for this release. The owner sees it first. Named reviewers are added by a confirmed grant and expire with the review after 72 hours.
 5. **Promote** (`release request`). The owner confirms in the browser. The confirmation is bound to the release, image digest and access revision. Only a release whose review was observed serving can be promoted. The API then requests `serve` on prod at a new revision. The prod deployer copies the image by digest, applies it, and reports. The API fast-forwards `main` and stamps the repository once prod is observed serving.
 6. **Rollback** is the same confirmation for a release that has already served production. It never restores earlier grants and never moves `main`. The next edit starts from the healthy release: the server appends its tree to the draft as a new checkpoint when the draft has no later work, and otherwise asks. An open workspace picks that checkpoint up at its next sync.
@@ -104,7 +104,7 @@ Every request carries a per-app, per-target **revision**, and every change of wh
 
 The API believes a deployer only about what it asked for. A report counts when its release, commit, image digest and revision equal the request, and a build counts when the API listed that run for import, the run succeeded and every check in its evidence passed.
 
-A deployer removes only what the API explicitly marks absent. A Deployment the API does not mention keeps serving and is reported, so an empty or restored database cannot take an app down. A pass that would remove more than five running apps removes nothing and fails loudly.
+A deployer removes only what the API explicitly marks absent. A Deployment the API does not mention keeps serving and is reported, so an empty or restored database cannot take an app down. A pass removes at most five running apps, says so loudly when more are waiting, and leaves those to later passes.
 
 ### Containment is the control
 
@@ -117,13 +117,13 @@ A confirmation is accepted only as a browser form post from the portal page itse
 - Each app and each review has its own origin under a site that holds nothing but apps. The management site (API, portal) is a different registrable domain.
 - The proxy forwards every request to `GET /gateway/v1/authz`. Without a session the browser is sent to `/_adb/login` on the app origin, which sets a short-lived pre-login cookie and redirects to sign-in on the management site. That returns to `/_adb/callback` on the app origin with a single-use code, accepted only together with the pre-login cookie, so a sign-in cannot be completed in a browser that did not start it. The session cookie is `__Host-adb-session`: host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, bound to that origin. An app's script cannot set a cookie for a sibling or for the portal.
 - The proxy strips identity headers and **every cookie** before the app, and `Set-Cookie` from app responses. An app keeps interface state in local storage. A request that registers a service worker is refused, so no cached copy outlives a removed viewer. `/_adb/` on each app origin is a second Ingress that routes to the API with no authorization step, so sign-in can complete.
-- The API answers the proxy only when the request carries the gateway secret and the forwarded host. Without them it answers 403. For a request with no session it answers a redirect (Traefik) or 401 (ingress-nginx, which redirects by itself), set by `--gateway-unauthenticated`.
+- The API answers the proxy only when the request carries the gateway secret and the forwarded host. Without them it answers 403. For a request with no session it answers a redirect to sign-in.
 - A refusal is one page that names nobody, whether the app is unknown, paused or not shared with the viewer. Removing a viewer matches the directory ID, then the sign-in name, then a display name only when it is unique.
-- Authorization is re-evaluated on every request against grants and the directory, cached for at most 60 seconds. The proxy cuts any response after 60 seconds, so a removed viewer loses an open stream within **two minutes**. That bound needs a proxy that can cut a response and refuse protocol upgrades (Traefik 3.8 or later). ingress-nginx can do neither without snippets: behind it a new request is denied within 60 seconds, and a response already open stays open until the app ends it.
+- Authorization is re-evaluated on every request against grants and the directory, cached for at most 60 seconds. The proxy cuts any response after 60 seconds, so a removed viewer loses an open stream within **two minutes**. That bound needs a proxy that can cut a response and refuse protocol upgrades, which is why Traefik 3.8 or later is the only gateway.
 
 ## Recovery
 
-A nightly `pg_dump` is kept outside the database volume. The mapping also lives outside PostgreSQL: on each repository (app ID, slug, live release, commit, digest) and on each Deployment (app ID, release, commit, digest, revision). The restore script marks the database as restored. While the mark is set the API lets only owners view apps and refuses confirmations, so access removed after the backup does not come back. `admin reconcile --after-restore` then rediscovers apps from stamped repositories, advances draft pointers to the host's heads, records the releases and pauses the deployers observe, invalidates every outstanding confirmation, **suspends every grant** until its owner grants it again, and clears the mark. Deployers stay stopped until it has run, and a second plain reconcile after their first pass records what they report. For an app the restored database knows, an old deployment task cannot regain authority because its revision is below the stamped one.
+A nightly `pg_dump` is kept outside the database volume. The mapping also lives outside PostgreSQL: on each repository (app ID, slug, environment) and on each Deployment (app ID, release, commit, digest, revision). The restore script marks the database as restored. While the mark is set the API lets only owners view apps and refuses confirmations, so access removed after the backup does not come back. The deployers keep running: they refuse the older orders of the restored database and report what really runs. Once each has reported, `admin reconcile` rediscovers apps from stamped repositories, advances draft pointers to the host's heads, records the releases and pauses the deployers observe, invalidates every outstanding confirmation, **suspends every grant** until its owner grants it again, and clears the mark. It is refused before that, because the reports in the dump are as old as the dump. For an app the restored database knows, an old deployment task cannot regain authority because its revision is below the stamped one.
 
 ## Not in the pilot
 

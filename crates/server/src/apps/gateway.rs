@@ -9,8 +9,8 @@
 //! link made in one browser therefore cannot sign another browser in, and a session for
 //! one host is refused on every other.
 //!
-//! `authz` never sets a cookie on any status: ingress-nginx copies `Set-Cookie` from a 2xx
-//! authorization answer onto the app's response. Cookies are set only on `/_adb/*`.
+//! `authz` never sets a cookie on any status, since a proxy may copy one onto the app's
+//! response. Cookies are set only on `/_adb/*`.
 
 use agent_devbox_protocol::{app_routes, AccessScope, AppState};
 use axum::extract::{Query, State};
@@ -19,30 +19,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use chrono::{Duration, Utc};
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::api_routes::ApiState;
 use crate::apps::access::decide_view;
 use crate::apps::app_store_err;
 use crate::apps::store::AppRecord;
 use crate::apps::web::{cookie, hmac_sha256, html_escape, normalize_host, random_hex};
-use crate::auth::{constant_time_eq, CallerIdentity, DirectoryError};
+use crate::auth::{
+    constant_time_eq, sign_token, verify_token, CallerIdentity, DirectoryError, Token,
+    TOKEN_LEEWAY_SECS,
+};
 use crate::error::ApiError;
-
-/// How `authz` answers a request without a valid session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum UnauthenticatedMode {
-    /// 302 to `/_adb/login` on the app origin for GET and HEAD, 401 otherwise. For proxies
-    /// that pass the auth response to the browser (Traefik forwardAuth).
-    #[default]
-    Redirect,
-    /// Always 401. For proxies that accept only 2xx, 401 and 403 from the auth endpoint
-    /// and redirect themselves (ingress-nginx `auth-signin`).
-    Unauthorized,
-}
 
 pub const SESSION_COOKIE: &str = "__Host-adb-session";
 pub const PRELOGIN_COOKIE: &str = "__Host-adb-prelogin";
@@ -54,8 +43,6 @@ const STATE_LABEL: &str = "adb-gateway-prelogin";
 const SESSION_TTL_HOURS: i64 = 8;
 const CODE_TTL_SECS: i64 = 60;
 const PRELOGIN_TTL_SECS: i64 = 600;
-/// Clock skew accepted on codes and sessions.
-const LEEWAY_SECS: u64 = 5;
 
 /// Routes the proxy and app origins reach without user authentication.
 pub fn public_routes(router: Router<ApiState>) -> Router<ApiState> {
@@ -73,13 +60,10 @@ pub fn user_routes(router: Router<ApiState>) -> Router<ApiState> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GatewayClaims {
-    kind: String,
     sub: String,
     upn: String,
-    aud: String,
-    iat: i64,
-    exp: i64,
-    jti: String,
+    /// The one app origin it is good for.
+    host: String,
     /// Code only: SHA-256 of the pre-login cookie of the browser that started sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nh: Option<String>,
@@ -88,42 +72,15 @@ struct GatewayClaims {
 fn sign(
     state: &ApiState,
     kind: &str,
-    person: &CallerIdentity,
-    host: &str,
     ttl: Duration,
-    nonce_hash: Option<String>,
+    claims: GatewayClaims,
 ) -> Result<String, ApiError> {
-    let now = Utc::now();
-    let claims = GatewayClaims {
-        kind: kind.into(),
-        sub: person.principal_id.clone(),
-        upn: person.upn.clone(),
-        aud: host.into(),
-        iat: now.timestamp(),
-        exp: (now + ttl).timestamp(),
-        jti: Uuid::new_v4().to_string(),
-        nh: nonce_hash,
-    };
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
-    )
-    .map_err(|e| ApiError::internal(e.to_string()))
+    sign_token(&state.jwt_secret, kind, Some(Utc::now() + ttl), claims)
 }
 
 /// Valid only for `kind` and exactly `host`.
-fn verify(state: &ApiState, kind: &str, token: &str, host: &str) -> Option<GatewayClaims> {
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.set_audience(&[host]);
-    validation.leeway = LEEWAY_SECS;
-    let data = decode::<GatewayClaims>(
-        token,
-        &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
-        &validation,
-    )
-    .ok()?;
-    (data.claims.kind == kind && data.claims.aud == host).then_some(data.claims)
+fn verify(state: &ApiState, kind: &str, token: &str, host: &str) -> Option<Token<GatewayClaims>> {
+    verify_token::<GatewayClaims>(&state.jwt_secret, kind, token).filter(|t| t.body.host == host)
 }
 
 fn nonce_hash(nonce: &str) -> String {
@@ -317,8 +274,7 @@ async fn authz_handler(State(state): State<ApiState>, headers: HeaderMap) -> Res
 }
 
 async fn authz(state: &ApiState, headers: &HeaderMap) -> Result<Response, ApiError> {
-    // 403, never 401: behind ingress-nginx a 401 becomes a sign-in redirect and would hide
-    // a misconfigured proxy. The body says nothing about why.
+    // The body says nothing about why, so a misconfigured proxy is found in its own log.
     if !gateway_secret_ok(state, headers) {
         return Ok(plain(StatusCode::FORBIDDEN, "forbidden"));
     }
@@ -349,9 +305,7 @@ async fn authz(state: &ApiState, headers: &HeaderMap) -> Result<Response, ApiErr
             .and_then(|v| v.to_str().ok())
             .unwrap_or("GET")
             .to_ascii_uppercase();
-        if state.app_settings.gateway_unauthenticated == UnauthenticatedMode::Unauthorized
-            || (method != "GET" && method != "HEAD")
-        {
+        if method != "GET" && method != "HEAD" {
             return Ok(plain(StatusCode::UNAUTHORIZED, "sign-in required"));
         }
         let uri = headers
@@ -374,7 +328,11 @@ async fn authz(state: &ApiState, headers: &HeaderMap) -> Result<Response, ApiErr
     if target.app.state != AppState::Active {
         return Ok(denied());
     }
-    let person = match state.directory.lookup_by_principal_id(&session.sub).await {
+    let person = match state
+        .directory
+        .lookup_by_principal_id(&session.body.sub)
+        .await
+    {
         Ok(person) => person,
         Err(DirectoryError::NotFound(_)) => return Ok(denied()),
         Err(err) => return Err(err.into()),
@@ -387,8 +345,7 @@ async fn authz(state: &ApiState, headers: &HeaderMap) -> Result<Response, ApiErr
     let user = HeaderValue::from_str(&person.upn)
         .map_err(|_| ApiError::internal("user name is not a valid header value"))?;
     response.headers_mut().insert(USER_HEADER, user);
-    // Empty: the app never sees a browser cookie. ingress-nginx sets the upstream Cookie
-    // header from this value; the Traefik chart deletes the header itself.
+    // Empty: the proxy replaces the browser's `Cookie` with this, so the app never sees one.
     response
         .headers_mut()
         .insert(header::COOKIE, HeaderValue::from_static(""));
@@ -404,33 +361,9 @@ fn safe_relative(rd: &str) -> Option<&str> {
     ok.then_some(rd)
 }
 
-/// Where to go after sign-in on `host`: a path on this origin, or an absolute URL whose
-/// host (port dropped, case folded) is `host`, of which only the path and query are kept.
-/// ingress-nginx sends the latter, built from the raw `Host` header, so it may carry a port.
-/// Anything else is `/`.
-fn return_path(rd: Option<&str>, host: &str) -> String {
-    let Some(rd) = rd.map(str::trim).filter(|rd| !rd.is_empty()) else {
-        return "/".into();
-    };
-    if rd.starts_with('/') {
-        return safe_relative(rd).unwrap_or("/").to_string();
-    }
-    let Ok(url) = url::Url::parse(rd) else {
-        return "/".into();
-    };
-    let same_host = matches!(url.scheme(), "https" | "http")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().and_then(normalize_host).as_deref() == Some(host);
-    if !same_host {
-        return "/".into();
-    }
-    let mut path = url.path().to_string();
-    if let Some(q) = url.query() {
-        path.push('?');
-        path.push_str(q);
-    }
-    safe_relative(&path).unwrap_or("/").to_string()
+/// Where to go after sign-in: a path on this origin. Anything else is `/`.
+fn return_path(rd: Option<&str>) -> &str {
+    rd.map(str::trim).and_then(safe_relative).unwrap_or("/")
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -460,7 +393,7 @@ async fn app_login(
     let Some(host) = forwarded_host(headers, true).filter(|h| app_shaped(state, h)) else {
         return Ok(plain(StatusCode::BAD_REQUEST, "unknown host"));
     };
-    let path = return_path(rd, &host);
+    let path = return_path(rd);
     let nonce = random_hex(32);
     let nh = nonce_hash(&nonce);
     let exp = Utc::now().timestamp() + PRELOGIN_TTL_SECS;
@@ -469,7 +402,7 @@ async fn app_login(
         state.app_settings.portal_url,
         app_routes::GATEWAY_LOGIN,
         url_encode(&host),
-        url_encode(&path),
+        url_encode(path),
         url_encode(&make_state(state, &host, &nh, exp))
     );
     let mut response = redirect(&location, "sign in to continue")?;
@@ -523,21 +456,24 @@ fn login(
         .as_deref()
         .and_then(|raw| check_state(state, &host, raw))
         .ok_or_else(bad)?;
-    let path = return_path(query.rd.as_deref(), &host);
+    let path = return_path(query.rd.as_deref());
     let code = sign(
         state,
         CODE_KIND,
-        caller,
-        &host,
         Duration::seconds(CODE_TTL_SECS),
-        Some(nh),
+        GatewayClaims {
+            sub: caller.principal_id.clone(),
+            upn: caller.upn.clone(),
+            host: host.clone(),
+            nh: Some(nh),
+        },
     )?;
     redirect(
         &format!(
             "https://{host}{}?code={}&rd={}",
             app_routes::GATEWAY_CALLBACK,
             url_encode(&code),
-            url_encode(&path)
+            url_encode(path)
         ),
         "continue to the app",
     )
@@ -571,8 +507,8 @@ async fn callback(
     let Some(host) = forwarded_host(headers, true).filter(|h| app_shaped(state, h)) else {
         return Ok(plain(StatusCode::BAD_REQUEST, "unknown host"));
     };
-    let rd = query.rd.as_deref().and_then(safe_relative).unwrap_or("/");
-    let Some(claims) = query
+    let rd = return_path(query.rd.as_deref());
+    let Some(code) = query
         .code
         .as_deref()
         .and_then(|code| verify(state, CODE_KIND, code, &host))
@@ -584,7 +520,7 @@ async fn callback(
     };
     let started_here = cookie(headers, PRELOGIN_COOKIE)
         .map(|nonce| nonce_hash(&nonce))
-        .zip(claims.nh.as_deref())
+        .zip(code.body.nh.as_deref())
         .is_some_and(|(have, want)| constant_time_eq(have.as_bytes(), want.as_bytes()));
     if !started_here {
         return Ok(plain(
@@ -594,11 +530,13 @@ async fn callback(
     }
     // Kept until the code can no longer verify, leeway included, so it is never accepted
     // twice.
-    let expires = chrono::DateTime::from_timestamp(claims.exp + LEEWAY_SECS as i64 + 1, 0)
+    let expires = code
+        .exp
+        .and_then(|exp| chrono::DateTime::from_timestamp(exp + TOKEN_LEEWAY_SECS as i64 + 1, 0))
         .unwrap_or_else(Utc::now);
     let first_use = state
         .apps
-        .use_token_once(&format!("gateway-code:{}", claims.jti), expires, Utc::now())
+        .use_token_once(&format!("gateway-code:{}", code.jti), expires, Utc::now())
         .await
         .map_err(app_store_err)?;
     if !first_use {
@@ -607,21 +545,14 @@ async fn callback(
             "sign-in link was already used",
         ));
     }
-    let person = CallerIdentity {
-        principal_id: claims.sub,
-        upn: claims.upn,
-        display_name: String::new(),
-        directory: state.app_settings.audience_directory,
-        enabled: true,
-        groups: Vec::new(),
-    };
     let session = sign(
         state,
         SESSION_KIND,
-        &person,
-        &host,
         Duration::hours(SESSION_TTL_HOURS),
-        None,
+        GatewayClaims {
+            nh: None,
+            ..code.body
+        },
     )?;
     let mut response = redirect(rd, "signed in")?;
     set_cookie(
@@ -660,7 +591,8 @@ mod tests {
 
     #[test]
     fn redirects_stay_on_the_origin() {
-        assert_eq!(safe_relative("/a?b=c"), Some("/a?b=c"));
+        assert_eq!(return_path(Some("/a?b=c")), "/a?b=c");
+        assert_eq!(return_path(None), "/");
         for bad in [
             "//evil.example",
             "/\\evil.example",
@@ -668,27 +600,7 @@ mod tests {
             "a",
             "/a\nb",
         ] {
-            assert_eq!(safe_relative(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn return_paths_keep_only_this_host() {
-        let host = "notes.apps.example.com";
-        for (rd, want) in [
-            (None, "/"),
-            (Some("/a?b=c"), "/a?b=c"),
-            (Some("//evil.example/x"), "/"),
-            (Some("https://notes.apps.example.com/x?y=1"), "/x?y=1"),
-            // ingress-nginx: scheme://<raw Host><escaped URI>, so a port and any case.
-            (Some("https://Notes.Apps.Example.com:443/x%20y"), "/x%20y"),
-            (Some("http://notes.apps.example.com:8443/"), "/"),
-            (Some("https://other.apps.example.com/x"), "/"),
-            (Some("https://user@notes.apps.example.com/x"), "/"),
-            (Some("javascript:alert(1)"), "/"),
-            (Some("notes.apps.example.com/x"), "/"),
-        ] {
-            assert_eq!(return_path(rd, host), want, "{rd:?}");
+            assert_eq!(return_path(Some(bad)), "/", "{bad}");
         }
     }
 }

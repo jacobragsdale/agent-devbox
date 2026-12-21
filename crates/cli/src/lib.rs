@@ -12,6 +12,7 @@ pub mod explain;
 pub mod ids;
 pub mod lines;
 pub mod mcp;
+pub mod ops;
 pub mod output;
 pub mod proxy;
 pub mod session;

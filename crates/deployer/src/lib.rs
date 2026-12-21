@@ -10,9 +10,9 @@ pub mod cluster;
 pub mod config;
 pub mod converge;
 pub mod manifests;
-pub mod memory;
-pub mod oci;
+#[cfg(test)]
+mod memory;
 pub mod registry;
 pub mod runner;
 
-pub use runner::{run, Deployer, Parts, PassReport};
+pub use runner::run;

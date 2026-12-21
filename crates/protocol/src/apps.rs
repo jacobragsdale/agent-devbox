@@ -83,6 +83,8 @@ pub mod reasons {
     pub const READ_ONLY_PILOT: &str = "read_only_pilot";
     /// The database was restored from a backup and `admin reconcile` has not run yet.
     pub const RESTORE_PENDING: &str = "restore_pending";
+    /// A restore is reconciled only against what the deployers run now.
+    pub const DEPLOYER_NOT_REPORTED: &str = "deployer_not_reported";
     /// Another source read or save of the same app is in flight.
     pub const APP_BUSY: &str = "app_busy";
     /// The app's template version is not installed, so its frozen files are unknown.
@@ -398,16 +400,11 @@ pub struct SaveRequest {
     /// The draft commit this workspace was hydrated from or last saved as.
     pub expected_parent: String,
     pub files: Vec<SourceFile>,
-    /// Files on the disk that are not sent because they are over a size limit. The server
-    /// names each as rejected and keeps the previously saved version of that path.
+    /// Entries on the disk that are not sent, with why: a file over the size limit, a link,
+    /// a special file or a name that is not a project path. The server returns each as
+    /// rejected and keeps what the draft has at or below that path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<SkippedFile>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkippedFile {
-    pub path: String,
-    pub size_bytes: u64,
+    pub skipped: Vec<RejectedFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +494,12 @@ where
         hasher.update(format!("{mode} {sha} {path}\n").as_bytes());
     }
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// True when `path` is `entry` or lies below it.
+pub fn is_at_or_below(path: &str, entry: &str) -> bool {
+    path.strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// True for a relative, forward-slash project path with no `.`/`..`/empty segments, no
@@ -933,9 +936,8 @@ pub mod stamps {
     // Repository custom properties.
     pub const REPO_APP_ID: &str = "adb-app-id";
     pub const REPO_SLUG: &str = "adb-slug";
-    pub const REPO_LIVE_RELEASE: &str = "adb-live-release";
-    pub const REPO_LIVE_COMMIT: &str = "adb-live-commit";
-    pub const REPO_LIVE_DIGEST: &str = "adb-live-digest";
+    /// The app's environment: which network and access rule it gets back after a restore.
+    pub const REPO_ENV_ID: &str = "adb-env-id";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

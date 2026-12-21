@@ -1,7 +1,6 @@
-//! One conformance suite for the app records and the workspace disk rules, run against the
-//! memory stores always and against PostgreSQL when `TEST_DATABASE_URL` is set.
+//! The rules of the app records and the workspace disks, on PostgreSQL.
 
-use std::sync::Arc;
+mod common;
 
 use agent_devbox_protocol::{
     compute_initial_lease, AccessScope, AppRole, AppState, BuildStatus, ConfirmationKind,
@@ -13,14 +12,10 @@ use agent_devbox_server::apps::release_store::{
     DecideRequest, GrantRecord, NewRelease, ObservedOutcome, ObservedUpdate, PauseInfo,
     ReleaseRecord, TargetRecord,
 };
-use agent_devbox_server::apps::store::RollbackPrompt;
 use agent_devbox_server::apps::{
-    AppRecord, AppStore, DraftPointer, EditorSessionRecord, MemoryAppStore, NewOperation,
-    OperationState, PgAppStore,
+    AppRecord, AppStore, DraftPointer, EditorSessionRecord, NewOperation, OperationState,
 };
-use agent_devbox_server::store::{
-    generate_workspace_id, MemoryStore, NewWorkspaceInput, PgStore, Store, StoreError,
-};
+use agent_devbox_server::store::{generate_workspace_id, NewWorkspaceInput, Store, StoreError};
 use agent_devbox_source::BuildRunState;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::join_all;
@@ -103,7 +98,7 @@ fn workspace(owner: &str, slug: &str, app_id: Option<&str>) -> NewWorkspaceInput
     }
 }
 
-async fn app_store_conformance(apps: Arc<dyn AppStore>) {
+async fn app_store_conformance(apps: AppStore) {
     let owner = uuid::Uuid::new_v4().to_string();
     let other = uuid::Uuid::new_v4().to_string();
     let tag = &owner[..8];
@@ -350,7 +345,7 @@ async fn app_store_conformance(apps: Arc<dyn AppStore>) {
         .any(|a| a.id == app_id));
 }
 
-async fn disk_conformance(store: Arc<dyn Store>, apps: Arc<dyn AppStore>) {
+async fn disk_conformance(store: Store, apps: AppStore) {
     let owner = uuid::Uuid::new_v4().to_string();
     let tag = &owner[..8];
     let app_id = format!("d{tag}");
@@ -382,22 +377,27 @@ async fn disk_conformance(store: Arc<dyn Store>, apps: Arc<dyn AppStore>) {
         .set_disk_state(&ws.id, DiskState::Dirty)
         .await
         .unwrap();
-    let stopped = store.set_workspace_stopped(&ws.id).await.unwrap();
+    let stopped = store.set_workspace_stopped(&ws, None).await.unwrap();
     assert_eq!(stopped.disk_state, Some(DiskState::Dirty));
     // A helper report wins.
     let reported = store
-        .set_workspace_stopped_reported(&ws.id, DiskState::Clean)
+        .set_workspace_stopped(&ws, Some(DiskState::Clean))
         .await
         .unwrap();
     assert_eq!(reported.disk_state, Some(DiskState::Clean));
     // An unreported stop of a running clean workspace: unknown.
-    store
-        .set_workspace_running(&ws.id, &owner, compute_initial_lease(now(), 10, 480), 2)
+    let (woke, _) = store
+        .set_workspace_running(&ws, compute_initial_lease(now(), 10, 480), None, 2)
         .await
         .unwrap();
+    // A stop decided before the workspace was started again does not stop it.
+    assert!(matches!(
+        store.set_workspace_stopped(&ws, None).await,
+        Err(StoreError::Conflict(_))
+    ));
     assert_eq!(
         store
-            .set_workspace_stopped(&ws.id)
+            .set_workspace_stopped(&woke, None)
             .await
             .unwrap()
             .disk_state,
@@ -410,7 +410,7 @@ async fn disk_conformance(store: Arc<dyn Store>, apps: Arc<dyn AppStore>) {
         .unwrap();
     assert_eq!(
         store
-            .set_workspace_stopped(&plain.id)
+            .set_workspace_stopped(&plain, None)
             .await
             .unwrap()
             .disk_state,
@@ -432,7 +432,7 @@ async fn disk_conformance(store: Arc<dyn Store>, apps: Arc<dyn AppStore>) {
     assert!(store.get_app_workspace(&app_id).await.unwrap().is_none());
     assert!(matches!(
         store
-            .set_workspace_running(&ws.id, &owner, compute_initial_lease(now(), 10, 480), 2)
+            .set_workspace_running(&ws, compute_initial_lease(now(), 10, 480), None, 2)
             .await,
         Err(StoreError::Conflict(_))
     ));
@@ -617,16 +617,16 @@ fn digest(n: u8) -> String {
     format!("sha256:{}", format!("{n:02x}").repeat(32))
 }
 
-async fn get_app(apps: &Arc<dyn AppStore>, id: &str) -> AppRecord {
+async fn get_app(apps: &AppStore, id: &str) -> AppRecord {
     apps.get_app(id).await.unwrap().unwrap()
 }
 
-async fn release(apps: &Arc<dyn AppStore>, app_id: &str, n: u32) -> ReleaseRecord {
+async fn release(apps: &AppStore, app_id: &str, n: u32) -> ReleaseRecord {
     apps.get_release(app_id, n).await.unwrap().unwrap()
 }
 
 /// Releases, observed state, confirmations, grants, pause and recovery records.
-async fn release_store_conformance(apps: Arc<dyn AppStore>) {
+async fn release_store_conformance(apps: AppStore) {
     let owner = uuid::Uuid::new_v4().to_string();
     let tag = &owner[..8];
     let app_id = format!("r{tag}");
@@ -1298,24 +1298,6 @@ async fn release_store_conformance(apps: Arc<dyn AppStore>) {
             .state,
         ConfirmationState::Expired
     );
-    apps.insert_confirmations(vec![confirmation(
-        &format!("cf-p2-{tag}"),
-        &app_now,
-        ConfirmationKind::Grant,
-        AppRole::Owner,
-        None,
-        None,
-        15,
-    )])
-    .await
-    .unwrap();
-    assert_eq!(
-        apps.supersede_pending_confirmations(Some(&app_id), now())
-            .await
-            .unwrap(),
-        1
-    );
-
     // --- pause ---------------------------------------------------------------------------
     let before = get_app(&apps, &app_id).await;
     let pending = format!("cf-pp-{tag}");
@@ -1382,26 +1364,6 @@ async fn release_store_conformance(apps: Arc<dyn AppStore>) {
     assert_eq!(resumed.pause_reason, None);
     assert_eq!(resumed.prod_revision, paused.prod_revision + 1);
 
-    // --- rollback prompt -----------------------------------------------------------------
-    apps.set_rollback_prompt(
-        &app_id,
-        Some(RollbackPrompt {
-            release: 1,
-            draft_commit: "c9".into(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        get_app(&apps, &app_id).await.rollback_prompt,
-        Some(RollbackPrompt {
-            release: 1,
-            draft_commit: "c9".into()
-        })
-    );
-    apps.set_rollback_prompt(&app_id, None).await.unwrap();
-    assert_eq!(get_app(&apps, &app_id).await.rollback_prompt, None);
-
     // --- observed reports, rediscovery, adoption ------------------------------------------
     let report = ObservedReport {
         deployments: vec![ObservedDeployment {
@@ -1445,13 +1407,15 @@ async fn release_store_conformance(apps: Arc<dyn AppStore>) {
         .unwrap());
     assert!(!apps.insert_rediscovered_release(found).await.unwrap());
     assert!(release(&apps, &app_id, 9).await.rediscovered);
+    apps.adopt_prod_release(&app_id, 9, 40, &format!("{slug}.apps.example.net"))
+        .await
+        .unwrap();
     // Stopping release 1 is a change of request: it carries the new revision.
     let stopped1 = release(&apps, &app_id, 1).await;
     assert_eq!(
         (stopped1.prod.requested, stopped1.prod.revision),
         (RequestedState::Stopped, 40)
     );
-    assert!(get_app(&apps, &app_id).await.prod_revision >= 40);
     apps.adopt_prod_release(&app_id, 1, 41, &format!("{slug}.apps.example.net"))
         .await
         .unwrap();
@@ -1468,11 +1432,14 @@ async fn release_store_conformance(apps: Arc<dyn AppStore>) {
     assert!(get_app(&apps, &app_id).await.prod_revision >= 41);
     assert!(!adopted.prod_rollback);
     // Recovery raises the prod revision, never lowers it, and re-requests what serves.
-    let raised = apps.raise_prod_revision(&app_id, 60).await.unwrap();
-    assert_eq!(raised, 60);
+    apps.raise_revision(&app_id, Target::Prod, 60)
+        .await
+        .unwrap();
     assert_eq!(release(&apps, &app_id, 1).await.prod.revision, 60);
     assert_eq!(release(&apps, &app_id, 9).await.prod.revision, 41);
-    assert_eq!(apps.raise_prod_revision(&app_id, 10).await.unwrap(), 60);
+    apps.raise_revision(&app_id, Target::Prod, 10)
+        .await
+        .unwrap();
     assert_eq!(get_app(&apps, &app_id).await.prod_revision, 60);
 
     // --- control flags -------------------------------------------------------------------
@@ -1589,23 +1556,19 @@ fn recorded(outcome: ObservedOutcome) -> ReleaseRecord {
 }
 
 #[tokio::test]
-async fn memory_stores_conform() {
-    let apps: Arc<dyn AppStore> = Arc::new(MemoryAppStore::new());
-    app_store_conformance(apps.clone()).await;
-    release_store_conformance(apps.clone()).await;
-    disk_conformance(Arc::new(MemoryStore::new()), apps).await;
+async fn app_records() {
+    app_store_conformance(common::db().await.apps).await;
 }
 
 #[tokio::test]
-async fn postgres_stores_conform() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        return;
-    };
-    let store = PgStore::connect_and_migrate(&url).await.unwrap();
-    // Migrating twice, as every replica does at start, is a no-op.
-    let again = PgStore::connect_and_migrate(&url).await.unwrap();
-    let apps: Arc<dyn AppStore> = Arc::new(PgAppStore::from_pool(again.pool().clone()));
-    app_store_conformance(apps.clone()).await;
-    release_store_conformance(apps.clone()).await;
-    disk_conformance(Arc::new(store), apps).await;
+async fn release_records() {
+    release_store_conformance(common::db().await.apps).await;
+}
+
+#[tokio::test]
+async fn workspace_disks() {
+    let db = common::db().await;
+    // Migrating again changes nothing.
+    common::open(&db.url).await;
+    disk_conformance(db.store, db.apps).await;
 }

@@ -5,15 +5,13 @@
 //! of an imported image makes it `built`. Production only ever serves a digest that a
 //! review served first and that the owner confirmed in the browser.
 
-use std::collections::BTreeMap;
-
 use agent_devbox_protocol::{
-    app_routes, limits, reasons, stamps, BuildEvidence, BuildStatus, BuiltOutcome,
-    ConfirmationKind, ConfirmationRequired, ErrorCode, ReleaseCreateRequest, ReleaseListResponse,
+    app_routes, limits, reasons, BuildEvidence, BuildStatus, BuiltOutcome, ConfirmationKind,
+    ConfirmationRequired, ErrorCode, ReleaseCreateRequest, ReleaseListResponse,
     ReleasePromoteRequest, ReleaseView, RequestedState, RollbackRequest, TargetState,
     RELEASED_BRANCH,
 };
-use agent_devbox_source::{BuildDispatch, BuildRunState, RefAdvance, SourceError};
+use agent_devbox_source::{BuildDispatch, BuildRunState, RefAdvance};
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -366,8 +364,8 @@ pub async fn track_build(state: &ApiState, repo_id: u64, record: ReleaseRecord) 
         }
     };
     let (status, message) = match run.state {
-        BuildRunState::Queued => (BuildStatus::Dispatched, None),
-        BuildRunState::Running | BuildRunState::Succeeded => (BuildStatus::Running, None),
+        BuildRunState::Queued => (BuildStatus::Dispatched, Some(None)),
+        BuildRunState::Running | BuildRunState::Succeeded => (BuildStatus::Running, Some(None)),
         BuildRunState::Failed => (BuildStatus::Failed, Some(Some(build_failure_message(&run)))),
     };
     let unchanged = record.build == status
@@ -947,12 +945,12 @@ pub async fn rollback(
 }
 
 // ---------------------------------------------------------------------------------------
-// Publishing: `main` and the repository stamps follow production
+// Publishing: `main` follows production
 // ---------------------------------------------------------------------------------------
 
 /// Once prod serves `release` at its requested revision: fast-forwards `main` to its
-/// commit (never backwards) and stamps the repository. Source-host failures are retried on
-/// later reports and never block recording what was observed.
+/// commit, never backwards. Source-host failures are retried on later reports and never
+/// block recording what was observed.
 pub async fn publish_live(state: &ApiState, app: &AppRecord, release: &ReleaseRecord) {
     if release.prod.requested != RequestedState::Serve
         || release.prod_published_revision == Some(release.prod.revision)
@@ -983,31 +981,13 @@ pub async fn publish_live(state: &ApiState, app: &AppRecord, release: &ReleaseRe
                 tracing::warn!(app_id = %app.id, ?actual, "`main` moved while publishing; retried later");
                 return;
             }
-            // A rollback or an older release: `main` keeps the newest released commit.
-            Err(SourceError::Denied(msg)) => {
-                tracing::info!(app_id = %app.id, number = release.number, %msg, "left `main` where it is");
-            }
+            // An older release: `main` keeps the newest released commit.
+            Ok(RefAdvance::NotFastForward) => {}
             Err(err) => {
                 tracing::warn!(app_id = %app.id, error = %err, "could not move `main`; retried later");
                 return;
             }
         }
-    }
-    let mut properties = BTreeMap::new();
-    properties.insert(
-        stamps::REPO_LIVE_RELEASE.to_string(),
-        release.number.to_string(),
-    );
-    properties.insert(
-        stamps::REPO_LIVE_COMMIT.to_string(),
-        release.source_commit.clone(),
-    );
-    if let Some(digest) = &release.image_digest {
-        properties.insert(stamps::REPO_LIVE_DIGEST.to_string(), digest.clone());
-    }
-    if let Err(err) = state.source.stamp_repo(app.repo_id, &properties).await {
-        tracing::warn!(app_id = %app.id, error = %err, "could not stamp the repository; retried later");
-        return;
     }
     if let Err(err) = state
         .apps

@@ -91,6 +91,22 @@ def sign_skill(tmp):
     return "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
 
 
+def start_postgres(stack):
+    name = f"{NAME}-pg-{os.getpid()}"
+    run(
+        *("docker", "run", "-d", "--rm", "--name", name),
+        *("-e", "POSTGRES_PASSWORD=smoke", "-p", "127.0.0.1::5432"),
+        "postgres:16-alpine",
+        stdout=sp.DEVNULL,
+    )
+    stack.callback(run, "docker", "rm", "-f", name, stdout=sp.DEVNULL)
+    # Over TCP: the image's first start listens on its socket only, then restarts.
+    probe = ("docker", "exec", name, "pg_isready", "-q", "-h", "127.0.0.1")
+    wait_for(lambda: sp.run(probe, timeout=10).returncode == 0, timeout=30)
+    address = sp.check_output(["docker", "port", name, "5432/tcp"], text=True).strip()
+    return f"postgres://postgres:smoke@{address}/postgres"
+
+
 def exercise(tmp, stack):
     digest = sign_skill(tmp)
     gateway = sp.check_output(
@@ -112,11 +128,10 @@ def exercise(tmp, stack):
         (tmp / name).mkdir()
     env = dict(os.environ, NO_PROXY=f"{gateway},127.0.0.1", RUST_LOG="info")
     # Exercise only the fixture identity and its live group membership.
-    env.pop("AGENT_DEVBOX_TOKEN", None)
     env.pop("AGENT_DEVBOX_DEV_GROUPS", None)
     auth = dict(
         env,
-        ADB_JWT_SECRET=secrets.token_hex(32),
+        ADB_TICKET_SECRET=secrets.token_hex(32),
         ADB_INTERNAL_SECRET=secrets.token_hex(32),
     )
     stack.enter_context(
@@ -139,6 +154,8 @@ def exercise(tmp, stack):
             "--test-threads=2",
             env=dict(
                 auth,
+                ADB_JWT_SECRET=secrets.token_hex(32),
+                TEST_DATABASE_URL=start_postgres(stack),
                 ADB_FIXTURE_DIR=str(tmp),
                 ADB_FIXTURE_LISTEN=listen,
                 ADB_FIXTURE_SSH=f"127.0.0.1:{ssh_port}",

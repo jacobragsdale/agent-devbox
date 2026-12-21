@@ -1,6 +1,8 @@
 //! Test-only API process for scripts/container-smoke.py. Expose no fixture
 //! controls in the production HTTP surface. A private tempdir stands in for
 //! delivery of the Kubernetes Secret and the directory mutation.
+mod common;
+
 use agent_devbox_protocol::{sha256_prefixed, Catalog};
 use agent_devbox_server::{
     api_routes::{api_router, ApiState},
@@ -12,7 +14,6 @@ use agent_devbox_server::{
     runtime::MemoryRuntime,
     skills::SkillCache,
     ssh_ca::SshCa,
-    store::{MemoryStore, Store},
 };
 use std::{env, fs, path::PathBuf, sync::Arc, time::Duration};
 
@@ -33,7 +34,7 @@ async fn container_api() {
         .unwrap();
     let runtime = Arc::new(MemoryRuntime::new());
     let directory = Arc::new(StaticDevDirectory::seeded());
-    let store = Arc::new(MemoryStore::new());
+    let common::Db { store, apps, .. } = common::db().await;
     let tunnel = env::var("ADB_FIXTURE_TUNNEL").unwrap();
     let state = ApiState {
         store: store.clone(),
@@ -43,6 +44,7 @@ async fn container_api() {
         skills: cache,
         ssh_ca: Arc::new(SshCa::generate().unwrap()),
         jwt_secret: env::var("ADB_JWT_SECRET").unwrap(),
+        ticket_secret: env::var("ADB_TICKET_SECRET").unwrap(),
         internal_secret: env::var("ADB_INTERNAL_SECRET").unwrap(),
         dev_auth: true,
         tunnel_public_ws_url: format!("ws://{tunnel}/api/v1/tunnel/ws"),
@@ -50,11 +52,8 @@ async fn container_api() {
         max_running_per_user: 2,
         max_total_per_user: 5,
         heartbeat_extension_minutes: 30,
-        git_upstream_base_url: None,
-        git_upstream_token: None,
         http_client: reqwest::Client::new(),
-        in_process_tunnel: None,
-        apps: Arc::new(agent_devbox_server::apps::MemoryAppStore::new()),
+        apps,
         source: Arc::new(agent_devbox_source::MemoryHost::new()),
         templates: Arc::new(agent_devbox_server::apps::templates::TemplateSet::default()),
         app_settings: agent_devbox_server::apps::AppSettings::default(),

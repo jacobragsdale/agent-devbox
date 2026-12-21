@@ -41,8 +41,8 @@ use crate::error::ApiError;
 use crate::store::StoreError;
 
 pub use store::{
-    AppRecord, AppStore, DraftPointer, EditorSessionRecord, MemoryAppStore, NewOperation,
-    OperationRecord, OperationState, PgAppStore,
+    AppRecord, AppStore, DraftPointer, EditorSessionRecord, NewOperation, OperationRecord,
+    OperationState,
 };
 
 /// App settings that are not part of the store or the source host.
@@ -69,8 +69,6 @@ pub struct AppSettings {
     /// Secret the gateway proxy sends on every authorization request. `None`: refused
     /// unless `--dev-auth`.
     pub gateway_secret: Option<secrets::SecretSource>,
-    /// How the gateway authorization answers a request that is not signed in.
-    pub gateway_unauthenticated: gateway::UnauthenticatedMode,
 }
 
 impl Default for AppSettings {
@@ -85,7 +83,6 @@ impl Default for AppSettings {
             deployer_token_dev: None,
             deployer_token_prod: None,
             gateway_secret: None,
-            gateway_unauthenticated: gateway::UnauthenticatedMode::Redirect,
         }
     }
 }

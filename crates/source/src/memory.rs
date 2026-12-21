@@ -93,14 +93,9 @@ impl MemoryHost {
         self.with(|i| i.repos.get(&repo_id).map_or(0, |r| r.commits.len()))
     }
 
-    /// Forgets a repository's stamps and every other host-side record of the app, to
-    /// simulate a repository that was never stamped.
-    pub fn clear_properties(&self, repo_id: u64) {
-        self.with(|i| {
-            if let Some(meta) = i.repos.get_mut(&repo_id).and_then(|r| r.meta.as_mut()) {
-                meta.properties.clear();
-            }
-        });
+    /// Deletes a repository, as someone with rights on the host could.
+    pub fn delete_repo(&self, repo_id: u64) {
+        self.with(|i| i.repos.remove(&repo_id));
     }
 }
 
@@ -128,15 +123,12 @@ impl SourceHost for MemoryHost {
             }
             i.next_repo_id += 1;
             let id = 1000 + i.next_repo_id;
-            let mut properties = BTreeMap::new();
-            properties.insert(stamps::REPO_APP_ID.to_string(), req.app_id.clone());
-            properties.insert(stamps::REPO_SLUG.to_string(), req.slug.clone());
             let meta = RepoRef {
                 id,
                 full_name: format!("contoso-apps/app-{}", req.app_id),
                 private: true,
                 actions_enabled: false,
-                properties,
+                properties: req.stamps(),
             };
             i.repos.insert(
                 id,
@@ -151,22 +143,6 @@ impl SourceHost for MemoryHost {
 
     async fn get_repo(&self, repo_id: u64) -> Result<Option<RepoRef>, SourceError> {
         Ok(self.with(|i| i.repos.get(&repo_id).and_then(|r| r.meta.clone())))
-    }
-
-    async fn stamp_repo(
-        &self,
-        repo_id: u64,
-        properties: &BTreeMap<String, String>,
-    ) -> Result<(), SourceError> {
-        self.with(|i| {
-            let repo = repo_mut(i, repo_id)?;
-            if let Some(meta) = repo.meta.as_mut() {
-                for (k, v) in properties {
-                    meta.properties.insert(k.clone(), v.clone());
-                }
-            }
-            Ok(())
-        })
     }
 
     async fn list_app_repos(&self) -> Result<Vec<RepoRef>, SourceError> {
@@ -287,9 +263,7 @@ impl SourceHost for MemoryHost {
                     cursor = repo.commits.get(&id).and_then(|c| c.info.parent.clone());
                 }
                 if !descends {
-                    return Err(SourceError::Denied(format!(
-                        "moving `{branch}` to {new} is not a fast-forward"
-                    )));
+                    return Ok(RefAdvance::NotFastForward);
                 }
             }
             repo.refs.insert(branch.to_string(), new.to_string());
@@ -414,6 +388,7 @@ mod tests {
             .provision_repo(&ProvisionRepo {
                 app_id: "abc123abc123".into(),
                 slug: "milestones".into(),
+                env_id: "general-dev".into(),
                 description: String::new(),
             })
             .await
@@ -422,6 +397,7 @@ mod tests {
             .provision_repo(&ProvisionRepo {
                 app_id: "abc123abc123".into(),
                 slug: "other".into(),
+                env_id: "general-dev".into(),
                 description: String::new(),
             })
             .await
@@ -491,6 +467,7 @@ mod tests {
             .provision_repo(&ProvisionRepo {
                 app_id: "abc123abc124".into(),
                 slug: "builds".into(),
+                env_id: "general-dev".into(),
                 description: String::new(),
             })
             .await

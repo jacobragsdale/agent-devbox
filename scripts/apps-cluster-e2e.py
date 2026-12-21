@@ -22,8 +22,8 @@ What runs:
   the real pipeline/local-build.sh on the adb-apps-e2e-builder builder).
 - The real agent-devbox-deployer for dev and prod on the host, with the flags of the chart's
   Deployments, a kubeconfig made from each one's own ServiceAccount token, --artifact-source dir
-  and --skopeo-path pointing at bin/skopeo-<target>, which runs a pinned skopeo image as the
-  container adb-apps-e2e-skopeo-<target> and removes it after each call.
+  and --skopeo-path pointing at bin/skopeo-<target>, which runs a pinned skopeo image as a
+  container adb-apps-e2e-skopeo-<target>-<n> and removes it after each call.
 
 Everything lives under target-scratch/apps-e2e-vm/ and is deleted at the end (--keep leaves the
 directory, never the containers). Containers, volumes and the images this run pulled are removed
@@ -67,8 +67,8 @@ VM = "adb-apps-e2e-vm"
 REGISTRY = "adb-apps-e2e-registry"
 HELM = "adb-apps-e2e-helm"
 EXTRACT = "adb-apps-e2e-extract"
-SKOPEO = {"dev": "adb-apps-e2e-skopeo-dev", "prod": "adb-apps-e2e-skopeo-prod"}
-CONTAINERS = [VM, REGISTRY, HELM, EXTRACT, *SKOPEO.values()]
+SKOPEO = {target: [f"adb-apps-e2e-skopeo-{target}-{n}" for n in range(1, 5)] for target in ("dev", "prod")}
+CONTAINERS = [VM, REGISTRY, HELM, EXTRACT, *SKOPEO["dev"], *SKOPEO["prod"]]
 IMAGES = {
     "qemu": "tianon/qemu@sha256:38dc1896d4f04cf335f883d5c69e91b1c051a06b7c9be172e93228722ad5d4e3",
     "k3s": "rancher/k3s@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a",
@@ -137,11 +137,21 @@ print(json.dumps(out))
 '''
 
 SKOPEO_WRAPPER = r'''#!/usr/bin/env python3
-# --skopeo-path for the __TARGET__ deployer: the pinned skopeo image as one exactly named
-# container, removed after each call.
-import os, subprocess, sys, time
-NAME, IMAGE, LOG = __NAME__, __IMAGE__, __LOG__
+# --skopeo-path for the __TARGET__ deployer: the pinned skopeo image as a container removed
+# after each call. The deployer asks the registry while it copies, so each call takes the first
+# exact name that no other call holds.
+import fcntl, os, subprocess, sys, time
+NAMES, IMAGE, LOG = __NAMES__, __IMAGE__, __LOG__
 MOUNTS = __MOUNTS__
+for NAME in NAMES:
+    held = open("%s.%s.lock" % (LOG, NAME), "w")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        held.close()
+else:
+    sys.exit("every skopeo container name is in use")
 subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
 cmd = ["docker", "run", "--rm", "--name", NAME, "--network", "host", "--add-host", __ADD_HOST__,
        "--user", "%d:%d" % (os.getuid(), os.getgid()), "--memory", "512m", "--cap-drop", "ALL",
@@ -654,7 +664,7 @@ WantedBy=multi-user.target
             builds = self.lab.source / "builds"
             mounts.append(f"{builds}:{builds}:ro")
         path = self.bin / f"skopeo-{target}"
-        path.write_text(SKOPEO_WRAPPER.replace("__TARGET__", target).replace("__NAME__", repr(SKOPEO[target]))
+        path.write_text(SKOPEO_WRAPPER.replace("__TARGET__", target).replace("__NAMES__", repr(SKOPEO[target]))
                         .replace("__IMAGE__", repr(IMAGES["skopeo"]))
                         .replace("__LOG__", repr(str(self.logs / f"skopeo-{target}.log")))
                         .replace("__MOUNTS__", repr(mounts))
@@ -839,8 +849,7 @@ def build_release(cl, c, number, text):
 def c1_release_on_cluster(c, cl):
     lab = cl.lab
     app = E.create_app(lab, "cl", "Cluster check", SLUG)["app"]
-    ws, _ = E.open_cli(lab, "cl", SLUG)
-    E.hydrate(lab, ws)
+    ws = E.open_app(lab, "cl", SLUG)
     S.update(app=app, ws=ws, repo=lab.repo_id(SLUG))
     main_py = lab.project(ws) / "backend/app/main.py"
     text = main_py.read_text()
@@ -1227,12 +1236,21 @@ def c6_admission(c, cl):
     no_auth["spec"].pop("tls", None)
     no_auth["metadata"]["annotations"] = {k: v for k, v in no_auth["metadata"]["annotations"].items()
                                           if "traefik" not in k}
+    # One annotation more could turn forward auth off or add a route, on either kind of Ingress.
+    extra = []
+    for ing in (app_ing, next(i for i in ing_real if i["metadata"]["name"].endswith("-adb"))):
+        copy = clean(ing, f"e2e-adm-extra-{len(extra)}")
+        copy["spec"]["rules"][0]["host"] = f"{copy['metadata']['name']}.{DEV_DOMAIN}"
+        copy["spec"].pop("tls", None)
+        copy["metadata"]["annotations"]["traefik.ingress.kubernetes.io/router.priority"] = "9999"
+        extra.append(copy)
     ing_control = clean(app_ing, "e2e-adm-ingress-control")
     ing_control["spec"]["rules"][0]["host"] = f"e2e-adm-control.{DEV_DOMAIN}"
     ing_control["spec"].pop("tls", None)
     cases = [("Deployment mounting a Secret", secret_vol), ("Deployment with envFrom", env_from),
              ("Ingress for a host outside the apps domain", other_host),
-             ("Ingress for an app route without the forward-auth annotations", no_auth)]
+             ("Ingress for an app route without the forward-auth annotations", no_auth),
+             ("app Ingress with a foreign annotation", extra[0]), ("/_adb/ Ingress with a foreign annotation", extra[1])]
     for label, obj in cases:
         out = cl.kubectl("create", "-f", "-", kubeconfig=kc, check=False, input=json.dumps(obj))
         msg = (out.stderr or out.stdout).strip().splitlines()[-1] if (out.stderr or out.stdout).strip() else ""

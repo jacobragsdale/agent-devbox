@@ -1,5 +1,5 @@
 //! The periodic pass for apps, run with the workspace reconciler: build tracking, review
-//! expiry, confirmation expiry, and retrying `main` and the repository stamps.
+//! expiry, confirmation expiry, and retrying `main`.
 
 use std::collections::HashMap;
 

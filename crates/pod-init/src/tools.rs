@@ -12,8 +12,8 @@ use agent_devbox_protocol::{
     CheckResult, ToolError, ToolOp, ToolOutcome, ToolReply, ToolRequest, ToolResult,
     TOOL_PROTOCOL_VERSION,
 };
-use regex::Regex;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use serde::Deserialize;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 
@@ -27,8 +27,7 @@ use crate::project::{self, AppWorkspace, HydrateOutcome};
 use crate::screenshot;
 use crate::util::{internal, reason, tool_err, with_hint};
 
-/// A request line larger than this is refused (a write carries at most 2 MiB of text,
-/// which JSON escaping can roughly triple).
+/// A larger request line ends the server. The adapter sends at most 4 MiB.
 pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 /// On end of input, in-flight requests get this long to finish before they are dropped.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -174,15 +173,12 @@ impl ToolServer {
 
     async fn hello(&self) -> ToolResult {
         let base = self.ws.load_base().ok().flatten();
-        let preview_port = config::load(&self.ws.project_root)
-            .map(|c| c.preview_port())
-            .unwrap_or(agent_devbox_protocol::PREVIEW_PORT);
         ToolResult::Hello {
             protocol: TOOL_PROTOCOL_VERSION,
             app_id: self.ws.app_id().await,
             base_commit: base.map(|b| b.commit).unwrap_or_default(),
             project_root: self.ws.project_root.display().to_string(),
-            preview_port,
+            preview_port: self.ws.preview_port,
         }
     }
 }
@@ -341,59 +337,23 @@ async fn dependencies_check(ws: &AppWorkspace) -> CheckResult {
     ))
 }
 
-enum Line {
-    Complete(Vec<u8>),
-    /// Longer than the limit; the first bytes are kept to recover the request ID.
-    TooLong(Vec<u8>),
-}
-
-async fn read_line_bounded<R: AsyncBufRead + Unpin>(
-    input: &mut R,
-    max: usize,
-) -> std::io::Result<Option<Line>> {
+/// The next line, `None` at the end of input.
+async fn read_line<R: AsyncBufRead + Unpin>(input: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
-    let mut overflow = false;
-    loop {
-        let buf = input.fill_buf().await?;
-        if buf.is_empty() {
-            if line.is_empty() && !overflow {
-                return Ok(None);
-            }
-            break;
-        }
-        let (chunk, found) = match buf.iter().position(|&b| b == b'\n') {
-            Some(pos) => (&buf[..pos], Some(pos)),
-            None => (buf, None),
-        };
-        if !overflow {
-            if line.len() + chunk.len() > max {
-                overflow = true;
-                let keep = 256usize.saturating_sub(line.len()).min(chunk.len());
-                line.extend_from_slice(&chunk[..keep]);
-            } else {
-                line.extend_from_slice(chunk);
-            }
-        }
-        let consumed = found.map_or(buf.len(), |pos| pos + 1);
-        input.consume(consumed);
-        if found.is_some() {
-            break;
-        }
+    let mut bounded = input.take(MAX_REQUEST_BYTES as u64 + 1);
+    let read = bounded.read_until(b'\n', &mut line).await?;
+    if line.len() > MAX_REQUEST_BYTES {
+        return Err(std::io::Error::other(format!(
+            "a request is larger than {MAX_REQUEST_BYTES} bytes"
+        )));
     }
-    Ok(Some(if overflow {
-        Line::TooLong(line)
-    } else {
-        Line::Complete(line)
-    }))
+    Ok((read > 0).then_some(line))
 }
 
-/// The request ID from a line that did not parse, so the caller still gets its reply.
-fn salvage_id(prefix: &[u8]) -> u64 {
-    let text = String::from_utf8_lossy(&prefix[..prefix.len().min(256)]);
-    Regex::new(r#""id"\s*:\s*(\d+)"#)
-        .ok()
-        .and_then(|re| re.captures(&text).and_then(|c| c[1].parse().ok()))
-        .unwrap_or(0)
+/// What a request this version cannot read still has.
+#[derive(Deserialize)]
+struct RequestId {
+    id: u64,
 }
 
 fn reply(id: u64, outcome: Outcome) -> ToolReply {
@@ -463,7 +423,7 @@ where
 
     let mut tasks = JoinSet::new();
     loop {
-        let line = match read_line_bounded(&mut input, MAX_REQUEST_BYTES).await {
+        let line = match read_line(&mut input).await {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(e) => {
@@ -472,27 +432,14 @@ where
             }
         };
         while tasks.try_join_next().is_some() {}
-        let bytes = match line {
-            Line::Complete(bytes) => bytes,
-            Line::TooLong(prefix) => {
-                let _ = tx.send(reply(
-                    salvage_id(&prefix),
-                    Err(tool_err(
-                        reason::INVALID_INPUT,
-                        format!("the request is larger than {MAX_REQUEST_BYTES} bytes"),
-                    )),
-                ));
-                continue;
-            }
-        };
-        if bytes.iter().all(u8::is_ascii_whitespace) {
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        let request: ToolRequest = match serde_json::from_slice(&bytes) {
+        let request: ToolRequest = match serde_json::from_slice(&line) {
             Ok(request) => request,
             Err(e) => {
                 let _ = tx.send(reply(
-                    salvage_id(&bytes),
+                    serde_json::from_slice(&line).map_or(0, |RequestId { id }| id),
                     Err(tool_err(
                         reason::INVALID_INPUT,
                         format!("the request is not a valid tool request: {e}"),
@@ -1143,16 +1090,16 @@ mod tests {
         }
         let fx = Fixture::new(None);
         let port = free_port();
+        // A port in the file, as older projects have, changes nothing.
         fx.write(
             "devbox.toml",
-            format!(
-                "[preview]\ncommand = \"exec python3 -m http.server $PORT --bind 127.0.0.1\"\nport = {port}\n"
-            )
-            .as_bytes(),
+            b"[preview]\ncommand = \"exec python3 -m http.server $PORT --bind 127.0.0.1\"\nport = 1\n",
         );
         fx.write("index.html", b"<h1>hi</h1>");
         let _guard = PreviewGuard(fx.ws.state_path("preview.json"));
-        let ws = fx.ws.clone().with_preview_wait(Duration::from_secs(30));
+        let mut ws = fx.ws.clone();
+        ws.preview_wait = Duration::from_secs(30);
+        ws.preview_port = port;
 
         let mut h = Harness::start(ws.clone());
         let started = h
@@ -1246,12 +1193,14 @@ mod tests {
     #[tokio::test]
     async fn preview_failures_are_reported_with_the_log() {
         let fx = Fixture::new(None);
-        let port = free_port();
         fx.write(
             "devbox.toml",
-            format!("[preview]\ncommand = \"echo boom >&2; exit 2\"\nport = {port}\n").as_bytes(),
+            b"[preview]\ncommand = \"echo boom >&2; exit 2\"\n",
         );
-        let mut h = Harness::start(fx.ws.clone().with_preview_wait(Duration::from_secs(10)));
+        let mut ws = fx.ws.clone();
+        ws.preview_wait = Duration::from_secs(10);
+        ws.preview_port = free_port();
+        let mut h = Harness::start(ws);
         let err = h
             .call(ToolOp::Preview {
                 action: PreviewAction::Start,
@@ -1290,11 +1239,6 @@ mod tests {
     #[tokio::test]
     async fn oversize_screenshots_are_retried_smaller() {
         let fx = Fixture::new(None);
-        let port = page_server().await;
-        fx.write(
-            "devbox.toml",
-            format!("[preview]\ncommand = \"true\"\nport = {port}\n").as_bytes(),
-        );
         let bin = fx.tmp.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let fake = bin.join("fake-chromium");
@@ -1316,10 +1260,11 @@ if [ "${size%,*}" -gt 1000 ]; then head -c 1000000 /dev/zero >> "$out"; else hea
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         let home = fx.tmp.path().join("home");
-        let ws = fx
+        let mut ws = fx
             .ws
             .clone()
             .with_child_env(test_env(&home, &[("ADB_CHROMIUM", fake.to_str().unwrap())]));
+        ws.preview_port = page_server().await;
 
         let mut h = Harness::start(ws);
         let shot = h
@@ -1364,11 +1309,6 @@ if [ "${size%,*}" -gt 1000 ]; then head -c 1000000 /dev/zero >> "$out"; else hea
     #[tokio::test]
     async fn screenshot_uses_chromium_when_present_or_says_setup_required() {
         let fx = Fixture::new(None);
-        let port = page_server().await;
-        fx.write(
-            "devbox.toml",
-            format!("[preview]\ncommand = \"true\"\nport = {port}\n").as_bytes(),
-        );
         let home = fx.tmp.path().join("home");
         // ADB_CHROMIUM from the test's own environment points at a browser outside PATH.
         let explicit = std::env::var("ADB_CHROMIUM").ok().filter(|v| !v.is_empty());
@@ -1376,7 +1316,8 @@ if [ "${size%,*}" -gt 1000 ]; then head -c 1000000 /dev/zero >> "$out"; else hea
             .as_deref()
             .map(|b| vec![("ADB_CHROMIUM", b)])
             .unwrap_or_default();
-        let ws = fx.ws.clone().with_child_env(test_env(&home, &extra));
+        let mut ws = fx.ws.clone().with_child_env(test_env(&home, &extra));
+        ws.preview_port = page_server().await;
         let browser = screenshot::find_browser(&ws.child_env);
 
         let mut h = Harness::start(ws);

@@ -11,11 +11,11 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 
 use crate::api_routes::{map_store_err, ApiState};
-use crate::apps::app_store_err;
 use crate::apps::save::recover_app_operations;
+use crate::apps::{app_store_err, ensure_no_restore_pending};
 use crate::auth::CallerIdentity;
 use crate::error::ApiError;
-use crate::store::{disk_state_after_unreported_stop, AuditEventRecord, WorkspaceRecord};
+use crate::store::WorkspaceRecord;
 
 pub const HOLD_REASON_DELETED: &str = "deleted while the disk may hold unsaved work";
 pub const HOLD_REASON_REVOKED: &str = "access revoked";
@@ -38,29 +38,60 @@ pub fn held_view(ws: &WorkspaceRecord) -> Option<HeldVolumeView> {
     })
 }
 
-async fn audit(
+/// Stops a workspace: the pod, then the record, then its open tunnels. When the pod cannot
+/// be scaled down the record stays `running`, so the caller sees the error and the lease
+/// reaper or the revocation sweep tries again; the tunnels are cut either way. Without a
+/// reported `disk` state, a running app's disk is no longer known clean.
+pub async fn stop_workspace(
     state: &ApiState,
-    actor_id: &str,
-    actor_upn: &str,
-    ws_id: &str,
-    action: &str,
-    ok: bool,
-    detail: serde_json::Value,
-) {
-    if let Err(err) = state
+    ws: &WorkspaceRecord,
+    why: &str,
+    disk: Option<DiskState>,
+) -> Result<WorkspaceRecord, ApiError> {
+    let stopped = match state.runtime.scale_to_zero(ws).await {
+        Ok(()) => state
+            .store
+            .set_workspace_stopped(ws, disk)
+            .await
+            .map_err(map_store_err),
+        Err(err) => Err(ApiError::runtime(format!(
+            "could not stop workspace `{}`: {err}",
+            ws.slug
+        ))
+        .with_hint("Try again.")),
+    };
+    state.notify_tunnel_revoke(&ws.id, why).await;
+    stopped
+}
+
+/// Holds a stopped app disk that is not known clean, and records who caused it.
+async fn hold(
+    state: &ApiState,
+    ws: &WorkspaceRecord,
+    reason: &str,
+    now: DateTime<Utc>,
+    (actor_id, actor_upn): (&str, &str),
+) -> Result<WorkspaceRecord, ApiError> {
+    let held = state
         .store
-        .record_audit(AuditEventRecord::new(
+        .hold_workspace(&ws.id, hold_deadline(now), reason, now)
+        .await
+        .map_err(map_store_err)?;
+    state
+        .record_audit(
             actor_id,
             actor_upn,
-            Some(ws_id.to_string()),
-            action,
-            ok,
-            detail,
-        ))
-        .await
-    {
-        tracing::warn!(error = %err, action = %action, "failed to record audit event");
-    }
+            Some(&ws.id),
+            "ws.held",
+            true,
+            json!({ "name": ws.slug, "reason": reason, "disk_state": held.disk_state, "held_until": held.held_until }),
+        )
+        .await;
+    Ok(held)
+}
+
+fn may_hold_unsaved_work(ws: &WorkspaceRecord) -> bool {
+    ws.app_id.is_some() && ws.disk_state != Some(DiskState::Clean)
 }
 
 /// `DELETE /api/v1/workspaces/{id}` (and `ws rm`). A standalone workspace or a `clean`
@@ -84,34 +115,20 @@ pub async fn delete_workspace(
             "held_until": ws.held_until,
         })));
     }
-    state
-        .notify_tunnel_revoke(&ws.id, "workspace deleted")
-        .await;
     if let Some(app_id) = ws.app_id.as_deref() {
         crate::apps::session::clear_writer_session(state, app_id).await?;
     }
-
-    // Deleting a running workspace stops it with no report, so its disk is not known clean.
-    if ws.app_id.is_some() && disk_state_after_unreported_stop(ws) != Some(DiskState::Clean) {
-        let now = Utc::now();
-        if let Err(err) = state.runtime.scale_to_zero(ws).await {
-            tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero failed while holding a disk");
-        }
-        let held = state
-            .store
-            .hold_workspace(&ws.id, hold_deadline(now), HOLD_REASON_DELETED, now)
-            .await
-            .map_err(map_store_err)?;
-        audit(
+    // Stopped first, with no report, so the disk of a running app is not known clean.
+    let ws = stop_workspace(state, ws, "workspace deleted", None).await?;
+    if may_hold_unsaved_work(&ws) {
+        let held = hold(
             state,
-            actor_id,
-            actor_upn,
-            &ws.id,
-            "ws.held",
-            true,
-            json!({ "name": ws.slug, "reason": HOLD_REASON_DELETED, "disk_state": held.disk_state, "held_until": held.held_until }),
+            &ws,
+            HOLD_REASON_DELETED,
+            Utc::now(),
+            (actor_id, actor_upn),
         )
-        .await;
+        .await?;
         return Ok(WorkspaceDeleteResponse {
             id: held.id,
             name: held.slug,
@@ -121,61 +138,51 @@ pub async fn delete_workspace(
         });
     }
 
-    if let Err(err) = state.runtime.delete_workspace(ws).await {
-        // The claim may still exist, so the row must too: otherwise nothing ever retries
-        // the delete and the disk is orphaned.
-        tracing::warn!(workspace_id = %ws.id, error = %err, "delete_workspace failed");
-        let _ = state.store.set_workspace_stopped(&ws.id).await;
-        audit(
-            state,
+    // While the claim may still exist the record must too: otherwise nothing ever retries
+    // the delete and the disk is orphaned.
+    let deleted = state.runtime.delete_workspace(&ws).await;
+    if deleted.is_ok() {
+        state
+            .store
+            .set_workspace_deleted(&ws.id)
+            .await
+            .map_err(map_store_err)?;
+    }
+    state
+        .record_audit(
             actor_id,
             actor_upn,
-            &ws.id,
+            Some(&ws.id),
             "ws.rm",
-            false,
-            json!({ "name": ws.slug, "error": err.to_string() }),
+            deleted.is_ok(),
+            json!({ "name": ws.slug, "error": deleted.as_ref().err().map(ToString::to_string) }),
         )
         .await;
+    if let Err(err) = deleted {
         return Err(ApiError::runtime(format!(
             "deleting workspace `{}` failed; it is stopped and still present: {err}",
             ws.slug
         ))
         .with_hint("Retry the delete."));
     }
-    state
-        .store
-        .set_workspace_deleted(&ws.id)
-        .await
-        .map_err(map_store_err)?;
-    audit(
-        state,
-        actor_id,
-        actor_upn,
-        &ws.id,
-        "ws.rm",
-        true,
-        json!({ "name": ws.slug }),
-    )
-    .await;
     Ok(WorkspaceDeleteResponse {
-        id: ws.id.clone(),
-        name: ws.slug.clone(),
+        id: ws.id,
+        name: ws.slug,
         deleted: true,
         held_until: None,
         held_reason: None,
     })
 }
 
-/// Records the disk state of a helper-initiated stop. A tree digest equal to the saved
-/// draft's makes the disk `clean`, any other digest `dirty`. Without a digest the stop is
-/// unreported and follows [`disk_state_after_unreported_stop`].
+/// Stops a workspace whose helper may have reported its tree digest. A digest equal to the
+/// saved draft's makes the disk `clean`, any other digest `dirty`.
 pub async fn stop_from_pod(
     state: &ApiState,
     ws: &WorkspaceRecord,
-    report: Option<PodStopRequest>,
+    why: &str,
+    report: PodStopRequest,
 ) -> Result<WorkspaceRecord, ApiError> {
-    let digest = report.and_then(|r| r.tree_digest);
-    match (ws.app_id.as_deref(), digest) {
+    let disk = match (ws.app_id.as_deref(), report.tree_digest) {
         (Some(app_id), Some(digest)) => {
             let app = state
                 .apps
@@ -185,23 +192,15 @@ pub async fn stop_from_pod(
                 .ok_or_else(|| ApiError::not_found("app not found"))?;
             // A save whose commit landed but whose bookkeeping did not still counts.
             let app = recover_app_operations(state, app).await?;
-            let disk = if digest == app.draft.tree_digest {
+            Some(if digest == app.draft.tree_digest {
                 DiskState::Clean
             } else {
                 DiskState::Dirty
-            };
-            state
-                .store
-                .set_workspace_stopped_reported(&ws.id, disk)
-                .await
-                .map_err(map_store_err)
+            })
         }
-        _ => state
-            .store
-            .set_workspace_stopped(&ws.id)
-            .await
-            .map_err(map_store_err),
-    }
+        _ => None,
+    };
+    stop_workspace(state, ws, why, disk).await
 }
 
 /// Stops a workspace whose owner lost access. An app disk that is not known clean is
@@ -210,38 +209,31 @@ pub async fn stop_from_pod(
 pub async fn stop_revoked(
     state: &ApiState,
     ws: &WorkspaceRecord,
+    why: &str,
     now: DateTime<Utc>,
 ) -> Result<WorkspaceRecord, ApiError> {
-    let stopped = state
-        .store
-        .set_workspace_stopped(&ws.id)
-        .await
-        .map_err(map_store_err)?;
-    if stopped.app_id.is_none() || stopped.is_held() || stopped.disk_state == Some(DiskState::Clean)
-    {
+    let stopped = stop_workspace(state, ws, why, None).await?;
+    if stopped.is_held() || !may_hold_unsaved_work(&stopped) {
         return Ok(stopped);
     }
-    let held = state
-        .store
-        .hold_workspace(&ws.id, hold_deadline(now), HOLD_REASON_REVOKED, now)
-        .await
-        .map_err(map_store_err)?;
-    audit(
+    hold(
         state,
-        "system:revocation",
-        "system",
-        &ws.id,
-        "ws.held",
-        true,
-        json!({ "reason": HOLD_REASON_REVOKED, "disk_state": held.disk_state, "held_until": held.held_until }),
+        &stopped,
+        HOLD_REASON_REVOKED,
+        now,
+        ("system:revocation", "system"),
     )
-    .await;
-    Ok(held)
+    .await
 }
 
 /// Deletes held disks whose `held_until` has passed. A disk whose runtime delete fails
-/// stays held and is retried on the next pass.
+/// stays held and is retried on the next pass. Nothing is deleted while a restored
+/// database waits for `admin reconcile`: its holds may predate a return.
 pub async fn dispose_expired_holds(state: &ApiState, now: DateTime<Utc>) -> usize {
+    if let Err(err) = ensure_no_restore_pending(state).await {
+        tracing::warn!(error = %err.message, "held disks are kept");
+        return 0;
+    }
     let held = match state.store.list_held_workspaces(None).await {
         Ok(list) => list,
         Err(err) => {
@@ -262,16 +254,16 @@ pub async fn dispose_expired_holds(state: &ApiState, now: DateTime<Utc>) -> usiz
             tracing::warn!(workspace_id = %ws.id, error = %err, "marking an expired held disk deleted failed");
             continue;
         }
-        audit(
-            state,
-            "system:reconciler",
-            "system",
-            &ws.id,
-            "ws.held_expired",
-            true,
-            json!({ "app_id": ws.app_id, "held_until": ws.held_until, "reason": ws.held_reason, "disk_state": ws.disk_state }),
-        )
-        .await;
+        state
+            .record_audit(
+                "system:reconciler",
+                "system",
+                Some(&ws.id),
+                "ws.held_expired",
+                true,
+                json!({ "app_id": ws.app_id, "held_until": ws.held_until, "reason": ws.held_reason, "disk_state": ws.disk_state }),
+            )
+            .await;
         disposed += 1;
     }
     disposed
@@ -331,15 +323,15 @@ pub async fn release_held(
             ("ws.held_returned", returned)
         }
     };
-    audit(
-        state,
-        &actor.principal_id,
-        &actor.upn,
-        &ws.id,
-        action,
-        true,
-        json!({ "reason": req.reason, "days": req.days, "held_until": updated.held_until, "name": updated.slug }),
-    )
-    .await;
+    state
+        .record_audit(
+            &actor.principal_id,
+            &actor.upn,
+            Some(&ws.id),
+            action,
+            true,
+            json!({ "reason": req.reason, "days": req.days, "held_until": updated.held_until, "name": updated.slug }),
+        )
+        .await;
     Ok(updated)
 }

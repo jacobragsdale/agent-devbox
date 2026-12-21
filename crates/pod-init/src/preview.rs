@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::process::Stdio;
 use std::time::Duration;
 
-use agent_devbox_protocol::{PreviewAction, ToolError, ToolResult, PREVIEW_PORT};
+use agent_devbox_protocol::{PreviewAction, ToolError, ToolResult};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, PreviewConfig};
@@ -27,7 +27,6 @@ struct PreviewRecord {
     /// Also the process group ID: the preview leads its own group.
     pid: u32,
     starttime: u64,
-    port: u16,
     health_path: String,
 }
 
@@ -64,8 +63,8 @@ fn log_tail(ws: &AppWorkspace) -> String {
     file_tail(&ws.state_path(LOG_FILE), LOG_TAIL_BYTES)
 }
 
-/// True when `http://127.0.0.1:<port><path>` answers with a success or a redirect.
-pub async fn healthy(port: u16, path: &str) -> bool {
+/// True when the preview port answers `path` with a success or a redirect.
+pub async fn healthy(ws: &AppWorkspace, path: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -75,7 +74,7 @@ pub async fn healthy(port: u16, path: &str) -> bool {
         return false;
     };
     match client
-        .get(format!("http://127.0.0.1:{port}{path}"))
+        .get(format!("http://127.0.0.1:{}{path}", ws.preview_port))
         .send()
         .await
     {
@@ -84,11 +83,11 @@ pub async fn healthy(port: u16, path: &str) -> bool {
     }
 }
 
-fn view(ws: &AppWorkspace, running: bool, healthy: bool, port: u16) -> ToolResult {
+fn view(ws: &AppWorkspace, running: bool, healthy: bool) -> ToolResult {
     ToolResult::Preview {
         running,
         healthy,
-        port,
+        port: ws.preview_port,
         log_tail: log_tail(ws),
     }
 }
@@ -101,15 +100,15 @@ pub async fn handle(ws: &AppWorkspace, action: PreviewAction) -> Result<ToolResu
     }
 }
 
-/// Port and health path of the running preview, else of the configured one.
-pub(crate) fn target(ws: &AppWorkspace) -> (u16, String) {
+/// Health path of the running preview, else of the configured one.
+pub(crate) fn health_path(ws: &AppWorkspace) -> String {
     if let Some(record) = live_record(ws) {
-        return (record.port, record.health_path);
+        return record.health_path;
     }
     let cfg = config::load(&ws.project_root).ok();
     match cfg.as_ref().and_then(|c| c.preview().ok().flatten()) {
-        Some(p) => (p.port, p.health_path.clone()),
-        None => (PREVIEW_PORT, "/".to_string()),
+        Some(p) => p.health_path.clone(),
+        None => "/".to_string(),
     }
 }
 
@@ -121,18 +120,15 @@ async fn start(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
                 reason::INVALID_INPUT,
                 "devbox.toml has no [preview] section, so there is no preview command",
             ),
-            "Add [preview] with command (and port if it is not 5173) to devbox.toml.",
+            "Add [preview] with a command that serves port 5173 to devbox.toml.",
         ));
     };
     if let Some(record) = live_record(ws) {
-        if healthy(record.port, &record.health_path).await {
-            return Ok(view(ws, true, true, record.port));
-        }
         return wait_healthy(ws, &record).await;
     }
-    if healthy(preview.port, &preview.health_path).await {
+    if healthy(ws, &preview.health_path).await {
         // Something else already serves the port; starting another would fail to bind.
-        return Ok(view(ws, false, true, preview.port));
+        return Ok(view(ws, false, true));
     }
     let record = launch(ws, &preview)?;
     wait_healthy(ws, &record).await
@@ -145,7 +141,7 @@ fn launch(ws: &AppWorkspace, preview: &PreviewConfig) -> Result<PreviewRecord, T
     let log_err = log
         .try_clone()
         .map_err(|e| internal("cannot create the preview log", e))?;
-    let port = preview.port.to_string();
+    let port = ws.preview_port.to_string();
     let mut cmd = shell_command(&preview.command, &ws.project_root, &ws.child_env);
     cmd.env("PORT", &port)
         .env("ADB_PREVIEW_PORT", &port)
@@ -168,7 +164,6 @@ fn launch(ws: &AppWorkspace, preview: &PreviewConfig) -> Result<PreviewRecord, T
     let record = PreviewRecord {
         pid,
         starttime,
-        port: preview.port,
         health_path: preview.health_path.clone(),
     };
     store_record(ws, &record)?;
@@ -177,10 +172,10 @@ fn launch(ws: &AppWorkspace, preview: &PreviewConfig) -> Result<PreviewRecord, T
 
 async fn wait_healthy(ws: &AppWorkspace, record: &PreviewRecord) -> Result<ToolResult, ToolError> {
     let deadline = tokio::time::Instant::now() + ws.preview_wait;
-    let url = format!("http://127.0.0.1:{}{}", record.port, record.health_path);
+    let url = format!("http://127.0.0.1:{}{}", ws.preview_port, record.health_path);
     loop {
-        if healthy(record.port, &record.health_path).await {
-            return Ok(view(ws, true, true, record.port));
+        if healthy(ws, &record.health_path).await {
+            return Ok(view(ws, true, true));
         }
         if !record.alive() {
             clear_record(ws);
@@ -202,7 +197,7 @@ async fn wait_healthy(ws: &AppWorkspace, record: &PreviewRecord) -> Result<ToolR
                         log_tail(ws)
                     ),
                 ),
-                "Check the log tail and the port in devbox.toml, then stop and start the preview.",
+                "Check the log tail and that the command listens on port $PORT, then stop and start the preview.",
             ));
         }
         tokio::time::sleep(POLL).await;
@@ -210,10 +205,9 @@ async fn wait_healthy(ws: &AppWorkspace, record: &PreviewRecord) -> Result<ToolR
 }
 
 async fn status(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
-    let record = live_record(ws);
-    let (port, path) = target(ws);
-    let healthy = healthy(port, &path).await;
-    Ok(view(ws, record.is_some(), healthy, port))
+    let running = live_record(ws).is_some();
+    let healthy = healthy(ws, &health_path(ws)).await;
+    Ok(view(ws, running, healthy))
 }
 
 async fn stop(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
@@ -231,7 +225,6 @@ async fn stop(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
         }
     }
     clear_record(ws);
-    let (port, path) = target(ws);
-    let healthy = healthy(port, &path).await;
-    Ok(view(ws, false, healthy, port))
+    let healthy = healthy(ws, &health_path(ws)).await;
+    Ok(view(ws, false, healthy))
 }

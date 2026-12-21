@@ -20,12 +20,7 @@ Needs admissionregistration.k8s.io/v1 (Kubernetes 1.30+). docs/apps-operations.m
 {{- /* Exactly one DNS label under the target's domain, as the deployer requires. */}}
 {{- $hostRegex := include "agent-devbox.cel.string" (printf "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\.%s$" (regexQuoteMeta $domain)) }}
 {{- $annotations := include "agent-devbox.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
-{{- $annKeys := list }}
-{{- $annChecks := list }}
-{{- range $k, $v := $annotations }}
-{{- $annKeys = append $annKeys (include "agent-devbox.cel.string" $k) }}
-{{- $annChecks = append $annChecks (printf "object.metadata.annotations[%s] == %s" (include "agent-devbox.cel.string" $k) (include "agent-devbox.cel.string" $v)) }}
-{{- end }}
+{{- $authAnnotations := include "agent-devbox.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
 {{- $managed := printf "'agent-devbox.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/managed-app'] == 'true' && 'agent-devbox.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/target'] == %s" (include "agent-devbox.cel.string" $target) }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -57,6 +52,16 @@ spec:
   matchConditions:
     - name: deployer-service-account
       expression: {{ printf "request.userInfo.username == %s" (include "agent-devbox.cel.string" (printf "system:serviceaccount:%s:%s" $ns $d.serviceAccountName)) | quote }}
+  variables:
+    # The annotations of this Ingress: routing alone when every path is /_adb/ to the auth
+    # Service, and otherwise forward auth as well.
+    - name: gateway
+      expression: |-
+        object.spec.rules.all(r, has(r.http) && r.http.paths.all(p,
+          has(p.path) && p.path == '/_adb/' && has(p.backend.service) &&
+          p.backend.service.name == {{ include "agent-devbox.cel.string" $apps.authService.name }}))
+        ? {{ include "agent-devbox.cel.map" $authAnnotations }}
+        : {{ include "agent-devbox.cel.map" $annotations }}
   validations:
     # Chart objects (default-deny-all, the auth Service, quota, gateway objects) carry no
     # deployer label, so the deployer can neither change nor delete them.
@@ -136,20 +141,15 @@ spec:
            t.hosts.all(h, h.matches({{ $hostRegex }})))))
       message: {{ printf "app Ingresses must use class %s and hosts exactly one label under %s" ($g.ingressClass | default "(any)") $domain | quote }}
       reason: Forbidden
-    # Every route but /_adb/ (to the auth Service) goes through forward auth.
+    # Every route but /_adb/ (to the auth Service) goes through forward auth. Any other
+    # annotation could switch it off or add a route, so none but the deployer's stamps passes.
     - expression: |-
         request.kind.kind != 'Ingress' || request.operation == 'DELETE' ||
-        (has(object.spec.rules) && object.spec.rules.all(r, has(r.http) && r.http.paths.all(p,
-          has(p.path) && p.path == '/_adb/' && has(p.backend.service) &&
-          p.backend.service.name == {{ include "agent-devbox.cel.string" $apps.authService.name }}))) ||
-        {{- if $annChecks }}
         (has(object.metadata.annotations) &&
-         [{{ join ", " $annKeys }}].all(k, k in object.metadata.annotations) &&
-         {{ join " &&\n         " $annChecks }})
-        {{- else }}
-        false
-        {{- end }}
-      message: app Ingresses other than /_adb/ must carry the gateway annotations the chart passes to the deployer
+         variables.gateway.all(k, k in object.metadata.annotations) &&
+         object.metadata.annotations.all(k, k.startsWith('agent-devbox.io/') ||
+           (k in variables.gateway && object.metadata.annotations[k] == variables.gateway[k])))
+      message: app Ingresses must carry the gateway annotations the chart passes to the deployer and, apart from agent-devbox.io/ stamps, no others
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

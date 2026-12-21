@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 
-use crate::lines::{leading_id, read_bounded_line, LineRead};
+use crate::lines::{read_bounded_line, LineRead};
 
 /// Path of the SSH client used for sessions. Defaults to `ssh` on PATH.
 pub const SSH_ENV: &str = "AGENT_DEVBOX_SSH";
@@ -34,7 +34,8 @@ pub const IDLE_SHUTDOWN: Duration = Duration::from_secs(600);
 /// A screenshot reply is about 1.2 MB of base64; anything far larger is a broken helper.
 const MAX_REPLY_LINE: usize = 4 * 1024 * 1024;
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
-const RUN_MAX_SECS: u32 = 1800;
+/// The helper's own limit for one command, and as long as the adapter waits for all checks.
+const RUN_MAX_SECS: u32 = 900;
 
 /// Lab finding (docs/phase0-report.md): inbox Windows OpenSSH stalled on piped stdin while
 /// Git for Windows OpenSSH worked.
@@ -87,8 +88,9 @@ pub struct SessionTimeouts {
     /// SSH login, certificate refresh, tunnel and the `Hello` exchange.
     pub connect: Duration,
     pub request: Duration,
-    /// `Save`, `Screenshot` and `Check`.
+    /// `Save` and `Screenshot`.
     pub long: Duration,
+    pub check: Duration,
     /// Added to a `Run`'s own timeout so the helper's answer arrives first.
     pub run_margin: Duration,
     /// Sent as `timeout_secs` when a `Run` names none, so both sides agree.
@@ -103,6 +105,7 @@ impl Default for SessionTimeouts {
             connect: Duration::from_secs(60),
             request: Duration::from_secs(60),
             long: Duration::from_secs(180),
+            check: Duration::from_secs(u64::from(RUN_MAX_SECS)),
             run_margin: Duration::from_secs(15),
             run_default_secs: 120,
             close_grace: Duration::from_secs(3),
@@ -116,13 +119,9 @@ pub struct SessionConfig {
     pub ssh_config: PathBuf,
     pub host_alias: String,
     pub remote_command: Vec<String>,
-    /// Extra environment for the SSH child (and so for `ssh-proxy` and `ssh-cert`).
-    pub env: Vec<(String, String)>,
     /// `None` keeps the connection until the session closes.
     pub idle_timeout: Option<Duration>,
     pub timeouts: SessionTimeouts,
-    /// Values redacted from SSH stderr before it appears in an error.
-    pub secrets: Vec<String>,
 }
 
 impl SessionConfig {
@@ -132,10 +131,8 @@ impl SessionConfig {
             ssh_config,
             host_alias,
             remote_command: vec!["workspace-ctl".into(), "tool-server".into()],
-            env: Vec::new(),
             idle_timeout: Some(IDLE_SHUTDOWN),
             timeouts: SessionTimeouts::default(),
-            secrets: Vec::new(),
         }
     }
 }
@@ -146,7 +143,6 @@ pub struct HelloInfo {
     pub app_id: String,
     pub base_commit: String,
     pub project_root: String,
-    pub preview_port: u16,
 }
 
 /// A renewed writer session, and the workspace alias it now applies to.
@@ -212,6 +208,15 @@ pub fn is_mutating(op: &ToolOp) -> bool {
     )
 }
 
+/// Requests that run project commands. The helper stops those when it gets a `Cancel` and
+/// then answers the request itself.
+fn is_cancellable(op: &ToolOp) -> bool {
+    matches!(
+        op,
+        ToolOp::Run { .. } | ToolOp::Check | ToolOp::Screenshot { .. }
+    )
+}
+
 fn op_name(op: &ToolOp) -> &'static str {
     match op {
         ToolOp::Hello => "hello",
@@ -232,6 +237,7 @@ fn op_name(op: &ToolOp) -> &'static str {
     }
 }
 
+/// This chat does not, or no longer, hold the app.
 fn is_writer_session_reason(reason: &str) -> bool {
     reason == reasons::WRITER_SESSION_ACTIVE || reason == reasons::WRITER_SESSION_REPLACED
 }
@@ -334,7 +340,8 @@ struct Connection {
     stderr: Arc<Mutex<Tail>>,
     tasks: Vec<JoinHandle<()>>,
     hello: Mutex<Option<HelloInfo>>,
-    secrets: Vec<String>,
+    /// Redacted from SSH stderr before it appears in an error.
+    session_id: String,
 }
 
 impl Connection {
@@ -364,9 +371,6 @@ impl Connection {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-        for (k, v) in &cfg.env {
-            cmd.env(k, v);
-        }
         // A console program started from a windowless MCP host would otherwise open a window.
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
@@ -404,8 +408,6 @@ impl Connection {
             tokio::spawn(read_replies(stdout, shared.clone(), tail.clone())),
             tokio::spawn(read_stderr(stderr, tail.clone())),
         ];
-        let mut secrets = cfg.secrets.clone();
-        secrets.push(session_id.to_string());
         let conn = Self {
             pid,
             local_port,
@@ -415,7 +417,7 @@ impl Connection {
             stderr: tail,
             tasks,
             hello: Mutex::new(None),
-            secrets,
+            session_id: session_id.to_string(),
         };
 
         match conn.handshake(hello_id, cfg.timeouts.connect).await {
@@ -474,13 +476,12 @@ impl Connection {
                     app_id,
                     base_commit,
                     project_root,
-                    preview_port,
+                    ..
                 } if protocol == TOOL_PROTOCOL_VERSION => Ok(HelloInfo {
                     protocol,
                     app_id,
                     base_commit,
                     project_root,
-                    preview_port,
                 }),
                 ToolResult::Hello { protocol, .. } => Err(tool_error(
                     sr::PROTOCOL_MISMATCH,
@@ -589,8 +590,7 @@ impl Connection {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let tail = String::from_utf8_lossy(&lock(&self.stderr).buf).to_string();
-        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        let tail = redact_text(tail.trim(), &secrets);
+        let tail = redact_text(tail.trim(), &[&self.session_id]);
         let mut out = String::new();
         if let Some(status) = status {
             out.push_str(&format!(" (ssh exited: {status})"));
@@ -626,32 +626,26 @@ async fn read_replies(stdout: ChildStdout, shared: Arc<Shared>, diag: Arc<Mutex<
                 if buf.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                match serde_json::from_slice::<ToolReply>(&buf) {
-                    Ok(reply) => shared.deliver(reply),
-                    Err(_) => match leading_id(&buf[..buf.len().min(128)]) {
-                        Some(id) => shared.deliver(ToolReply {
-                            id,
-                            outcome: ToolOutcome::err(
-                                "internal",
-                                "the workspace helper sent a reply this agent-devbox cannot read",
-                            ),
-                        }),
-                        None => lock(&diag).push(
-                            b"[agent-devbox] ignored a non-protocol line from the tool server\n",
-                        ),
-                    },
+                /// A reply of a kind this version does not know still has its `id`.
+                #[derive(serde::Deserialize)]
+                struct ReplyId {
+                    id: u64,
+                }
+                if let Ok(reply) = serde_json::from_slice::<ToolReply>(&buf) {
+                    shared.deliver(reply);
+                } else if let Ok(ReplyId { id }) = serde_json::from_slice(&buf) {
+                    let message = "the workspace helper sent a reply this agent-devbox cannot read";
+                    let outcome = ToolOutcome::err("internal", message);
+                    shared.deliver(ToolReply { id, outcome });
+                } else {
+                    // Such as a banner from a login shell.
+                    lock(&diag).push(b"[agent-devbox] ignored a non-protocol line\n");
                 }
             }
+            // The helper bounds every reply well below this, so the stream is broken.
             Ok(LineRead::TooLong) => {
-                if let Some(id) = leading_id(&buf) {
-                    shared.deliver(ToolReply {
-                        id,
-                        outcome: ToolOutcome::err(
-                            "reply_too_large",
-                            "the workspace helper's reply exceeded the size limit",
-                        ),
-                    });
-                }
+                lock(&diag).push(b"[agent-devbox] the tool server sent an oversized line\n");
+                break;
             }
             Ok(LineRead::Eof) | Err(_) => break,
         }
@@ -746,7 +740,8 @@ impl Inner {
                 Duration::from_secs(u64::from(timeout_secs.unwrap_or(t.run_default_secs)))
                     + t.run_margin
             }
-            ToolOp::Save { .. } | ToolOp::Screenshot { .. } | ToolOp::Check => t.long,
+            ToolOp::Save { .. } | ToolOp::Screenshot { .. } => t.long,
+            ToolOp::Check => t.check,
             _ => t.request,
         }
     }
@@ -814,7 +809,7 @@ impl Inner {
         deadline: TokioInstant,
         cancel: Option<&Cancel>,
     ) -> Waited {
-        let is_run = matches!(op, ToolOp::Run { .. });
+        let cancellable = is_cancellable(op);
         let mut cancel_sent = false;
         tokio::pin!(rx);
         loop {
@@ -833,14 +828,14 @@ impl Inner {
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     conn.shared.forget(id);
-                    if is_run {
+                    if cancellable {
                         self.send_cancel(conn, id).await;
                     }
                     return Waited::Timeout;
                 }
                 _ = cancelled => {
-                    if is_run {
-                        // Keep waiting: the helper answers the `Run` once the command stops.
+                    if cancellable {
+                        // Keep waiting: the helper answers once its commands have stopped.
                         cancel_sent = true;
                         self.send_cancel(conn, id).await;
                     } else {
@@ -886,7 +881,6 @@ impl Inner {
         };
         let mutating = is_mutating(&op);
         let timeout = self.timeout_for(&op);
-        let deadline = TokioInstant::now() + timeout;
         let mut attempts = 0;
         loop {
             attempts += 1;
@@ -896,6 +890,8 @@ impl Inner {
                 }
             }
             let conn = self.ensure_connected().await?;
+            // From here: renewing and waking the workspace has its own time limits.
+            let deadline = TokioInstant::now() + timeout;
             let id = self.next_id();
             let rx = match conn.send(id, &op, deadline).await {
                 Ok(rx) => rx,
@@ -1008,7 +1004,8 @@ impl WorkspaceSession {
     }
 
     /// Sends one request and waits for its reply. Helper errors come back as `Err` with the
-    /// helper's `reason`. Raising `cancel` on a `Run` sends `Cancel` and keeps waiting.
+    /// helper's `reason`. Raising `cancel` on a request that runs commands sends
+    /// `Cancel` and keeps waiting for the helper to stop them.
     pub async fn request(
         &self,
         op: ToolOp,

@@ -37,7 +37,8 @@ pub struct DoctorReport {
 
 pub async fn run_doctor(client: &ApiClient, state_dir: &Path) -> DoctorReport {
     let mut checks = Vec::new();
-    let proxy = ProxyEnv::from_env();
+    // Redacted before anything reads it: proxy URLs may hold a password.
+    let proxy = ProxyEnv::from_env().redacted();
 
     // 1. Config / URL
     checks.push(DoctorCheck {
@@ -66,13 +67,14 @@ pub async fn run_doctor(client: &ApiClient, state_dir: &Path) -> DoctorReport {
 
     // 3. Auth mode
     let auth_status = match client.auth() {
-        AuthMode::Bearer(_) | AuthMode::DevHeader { .. } => CheckStatus::Ok,
+        AuthMode::DevHeader { .. } => CheckStatus::Ok,
         AuthMode::Negotiate if cfg!(windows) => CheckStatus::Ok,
         AuthMode::Negotiate => CheckStatus::Warn,
     };
     let auth_hint = match client.auth() {
         AuthMode::Negotiate if !cfg!(windows) => Some(
-            "SSPI requires Windows; set AGENT_DEVBOX_TOKEN or AGENT_DEVBOX_DEV_USER.".to_string(),
+            "Windows sign-in needs Windows; against a development server, set AGENT_DEVBOX_DEV_USER."
+                .to_string(),
         ),
         _ => None,
     };
@@ -272,7 +274,7 @@ fn session_stdin_guidance() -> DoctorCheck {
         } else {
             CheckStatus::Ok
         },
-        detail: "unknown until an app session connects (app_open in a chat, or `agent-devbox app check <app>`)".to_string(),
+        detail: "unknown until an app session connects (app_open in a chat)".to_string(),
         hint: Some(if cfg!(windows) {
             format!(
                 "In the lab, inbox Windows OpenSSH stalled on piped stdin and Git for Windows OpenSSH worked. If sessions time out while connecting, set {}=C:\\Program Files\\Git\\usr\\bin\\ssh.exe.",

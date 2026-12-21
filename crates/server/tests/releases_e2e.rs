@@ -1,14 +1,16 @@
 //! Releases, access, confirmations, the deployer API, the gateway, the portal, pause and
-//! reconcile, end to end in process: memory stores, memory runtime, memory source host,
-//! the dev directory, and a fake deployer that keeps its own stamped revisions.
+//! reconcile, end to end in process: a PostgreSQL database per test, memory runtime,
+//! memory source host, the dev directory, and a fake deployer that keeps its own stamped
+//! revisions.
+
+mod common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use agent_devbox_protocol::{
-    reasons, stamps, AccessChangeResponse, AccessCheckResponse, AdminAppRow, AppCreateResponse,
+    reasons, AccessChangeResponse, AccessCheckResponse, AdminAppRow, AppCreateResponse,
     AppHistoryResponse, AppListResponse, AppOpenResponse, AppStatus, BuildStatus, Catalog,
     ConfirmationRequired, ConfirmationState, ConfirmationView, DesiredResponse, DesiredState,
     DirectoryKind, DiskState, Envelope, ObservedAck, ObservedDeployment, ObservedState,
@@ -16,24 +18,19 @@ use agent_devbox_protocol::{
     SourceFile, SourceSnapshot, Target, DRAFT_BRANCH, RELEASED_BRANCH,
 };
 use agent_devbox_server::api_routes::{api_router, ApiState};
-use agent_devbox_server::apps::gateway::UnauthenticatedMode;
 use agent_devbox_server::apps::maintenance::apps_tick;
-use agent_devbox_server::apps::release_store::{
-    ObservedOutcome, ObservedUpdate, ReleaseStore, RESTORE_PENDING,
-};
+use agent_devbox_server::apps::release_store::{ObservedOutcome, ObservedUpdate, RESTORE_PENDING};
 use agent_devbox_server::apps::secrets::SecretSource;
 use agent_devbox_server::apps::templates::TemplateSet;
-use agent_devbox_server::apps::{AppSettings, AppStore, MemoryAppStore};
+use agent_devbox_server::apps::{AppSettings, AppStore};
 use agent_devbox_server::auth::{
-    sign_user_jwt, CachedDirectoryClient, CallerIdentity, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID,
-    DEV_BOB_UPN, DEV_CAROL_PRINCIPAL_ID, DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID,
-    DEV_GROUP_FI_ID,
+    CachedDirectoryClient, CallerIdentity, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
+    DEV_CAROL_PRINCIPAL_ID, DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID,
 };
 use agent_devbox_server::runtime::MemoryRuntime;
 use agent_devbox_server::skills::SkillCache;
 use agent_devbox_server::ssh_ca::SshCa;
-use agent_devbox_server::store::{MemoryStore, Store};
-use agent_devbox_server::tunnel::TunnelState;
+use agent_devbox_server::store::Store;
 use agent_devbox_source::{BuildRunState, MemoryHost, SourceHost};
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -45,6 +42,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const JWT: &str = "test-jwt-secret-0123456789abcdef";
+const TICKET: &str = "test-ticket-secret-0123456789abcdef";
 const INTERNAL: &str = "test-internal-secret-abcdef0123456789";
 const ENV: &str = "fi/python-data";
 const PORTAL: &str = "https://devbox.example.com";
@@ -143,8 +141,9 @@ async fn directory() -> Arc<StaticDevDirectory> {
 
 #[derive(Clone)]
 struct Parts {
-    store: Arc<MemoryStore>,
-    apps: Arc<MemoryAppStore>,
+    db: common::Db,
+    store: Store,
+    apps: AppStore,
     host: MemoryHost,
     runtime: Arc<MemoryRuntime>,
     dev_dir: Arc<StaticDevDirectory>,
@@ -200,9 +199,11 @@ impl Lab {
 
     async fn with(adjust: impl FnOnce(&mut AppSettings)) -> Self {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/templates");
+        let db = common::db().await;
         let parts = Parts {
-            store: Arc::new(MemoryStore::new()),
-            apps: Arc::new(MemoryAppStore::new()),
+            store: db.store.clone(),
+            apps: db.apps.clone(),
+            db,
             host: MemoryHost::new(),
             runtime: Arc::new(MemoryRuntime::new()),
             dev_dir: directory().await,
@@ -227,7 +228,7 @@ impl Lab {
         let cache = Arc::new(CachedDirectoryClient::with_default_ttl(
             parts.dev_dir.clone(),
         ));
-        let mut state = ApiState {
+        let state = ApiState {
             catalog: Arc::new(catalog()),
             store: parts.store.clone(),
             directory: cache.clone(),
@@ -235,6 +236,7 @@ impl Lab {
             ssh_ca: Arc::new(SshCa::generate().unwrap()),
             skills: Arc::new(SkillCache::new(None)),
             jwt_secret: JWT.into(),
+            ticket_secret: TICKET.into(),
             internal_secret: INTERNAL.into(),
             dev_auth: true,
             tunnel_public_ws_url: "ws://127.0.0.1:9/api/v1/tunnel/ws".into(),
@@ -242,21 +244,12 @@ impl Lab {
             max_running_per_user: 2,
             max_total_per_user: 5,
             heartbeat_extension_minutes: 30,
-            git_upstream_base_url: None,
-            git_upstream_token: None,
             http_client: reqwest::Client::new(),
-            in_process_tunnel: None,
             apps: parts.apps.clone(),
             source: Arc::new(parts.host.clone()),
             templates: parts.templates.clone(),
             app_settings: settings,
         };
-        state.in_process_tunnel = Some(TunnelState::new(
-            JWT.into(),
-            INTERNAL.into(),
-            "http://127.0.0.1:9".into(),
-            Duration::from_secs(60),
-        ));
         let router = api_router(state.clone());
         Self {
             parts,
@@ -1148,18 +1141,6 @@ async fn a_release_goes_from_a_save_to_review_to_production() {
             .unwrap(),
         Some(s1.clone())
     );
-    let repo = lab.parts.host.get_repo(repo_id).await.unwrap().unwrap();
-    assert_eq!(
-        repo.properties
-            .get(stamps::REPO_LIVE_RELEASE)
-            .map(String::as_str),
-        Some("1")
-    );
-    assert_eq!(repo.properties.get(stamps::REPO_LIVE_COMMIT), Some(&s1));
-    assert_eq!(
-        repo.properties.get(stamps::REPO_LIVE_DIGEST),
-        Some(&digest(1))
-    );
     let status = lab.status(&slug).await;
     assert_eq!(status.live.as_ref().map(|l| l.number), Some(1));
     assert!(
@@ -1549,10 +1530,11 @@ async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
     let id = conf_id(&resp.pending.unwrap().confirmation);
     let (_, token) = lab.confirm_page(DEV_BOB_UPN, &id).await;
     let token = token.unwrap();
-    lab.parts
-        .apps
-        .set_confirmation_expiry(&id, Utc::now() - chrono::Duration::minutes(1))
-        .await;
+    sqlx::query("UPDATE confirmations SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(&id)
+        .execute(lab.parts.store.pool())
+        .await
+        .unwrap();
     let reply = lab
         .post_decision(
             DEV_BOB_UPN,
@@ -1869,13 +1851,6 @@ async fn rollback_switches_production_and_restores_no_access() {
             .unwrap(),
         Some(s2.clone())
     );
-    let repo = lab.parts.host.get_repo(repo_id).await.unwrap().unwrap();
-    assert_eq!(
-        repo.properties
-            .get(stamps::REPO_LIVE_RELEASE)
-            .map(String::as_str),
-        Some("1")
-    );
     // No later work: the draft gains a checkpoint with release 1's tree.
     let draft = lab
         .parts
@@ -1904,9 +1879,7 @@ async fn rollback_switches_production_and_restores_no_access() {
     // The open workspace is behind the checkpoint: status says to sync it.
     let status = lab.status(&slug).await;
     assert!(
-        status
-            .next_action
-            .contains(&format!("agent-devbox app sync {slug}")),
+        status.next_action.contains("`sync`"),
         "{}",
         status.next_action
     );
@@ -1964,6 +1937,31 @@ async fn rollback_switches_production_and_restores_no_access() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.text);
+}
+
+#[tokio::test]
+async fn a_rollback_checkpoint_that_fails_leaves_the_question() {
+    let lab = Lab::new().await;
+    let mut cluster = Cluster::default();
+    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Unlucky").await;
+    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.deploy_ok(&slug, "d2").await;
+    lab.build_and_serve(&mut cluster, &slug, 2).await;
+    go_live(&lab, &mut cluster, &slug, 2).await;
+    let reply = lab
+        .json(
+            "POST",
+            &format!("/api/v1/apps/{slug}/rollback"),
+            DEV_BOB_UPN,
+            Some(json!({ "request_id": "rb1", "to": 1 })),
+        )
+        .await;
+    let pending: ConfirmationRequired = data(reply.json());
+    lab.parts.host.delete_repo(lab.repo_id(&app_id).await);
+    lab.confirm(DEV_BOB_UPN, &conf_id(&pending.confirmation))
+        .await;
+    let app = lab.parts.apps.get_app(&app_id).await.unwrap().unwrap();
+    assert_eq!(app.rollback_prompt.map(|p| p.release), Some(1));
 }
 
 #[tokio::test]
@@ -2756,13 +2754,9 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
     assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
     let session = session_from(&first).unwrap();
 
-    // ingress-nginx sends rd as scheme://<raw Host><URI>: a port and any case are fine,
-    // only the path and query are kept; another host's URL, or an off-origin path, is `/`.
+    // Only a path on this host is kept.
     for (rd, want) in [
-        (
-            format!("https://{}:443/a?b=1", prod.to_uppercase()),
-            "/a?b=1",
-        ),
+        ("/a?b=1".to_string(), "/a?b=1"),
         (format!("https://{other_prod}/a"), "/"),
         ("//evil.example.org/".to_string(), "/"),
     ] {
@@ -2871,19 +2865,6 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
         .await;
     assert!(out.header("set-cookie").unwrap().contains("Max-Age=0"));
 
-    // Behind ingress-nginx: always 401, nginx sends the browser to /_adb/login.
-    let nginx = Lab::with(|s| s.gateway_unauthenticated = UnauthenticatedMode::Unauthorized).await;
-    let mut cluster = Cluster::default();
-    let (_, slug, _) = live_app(&nginx, &mut cluster, "Nginx Gate").await;
-    let prod = prod_host(&slug);
-    for method in ["GET", "HEAD", "POST"] {
-        let reply = nginx.authz(&prod, None, method).await;
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method}");
-        assert!(reply.header("location").is_none());
-        assert!(reply.header("set-cookie").is_none());
-    }
-    assert_eq!(nginx.view(DEV_BOB_UPN, &prod).await, StatusCode::OK);
-
     // No secret configured: refused, unless dev auth.
     let strict = Lab::with(|s| s.gateway_secret = None).await;
     let mut state = strict.state.clone();
@@ -2935,8 +2916,7 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
     let quiet_owner = lab.gateway_session(DEV_BOB_UPN, &quiet_prod).await;
 
     // The backup.
-    let store_backup = lab.parts.store.snapshot().await;
-    let apps_backup = lab.parts.apps.snapshot().await;
+    let backup = lab.parts.db.copy().await;
 
     // After the backup: release 2 goes live, Carol is removed, a new app is made.
     let s2 = lab.save(&token, "s2", "TITLE = 'two'\n").await;
@@ -2973,15 +2953,16 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
     // Restore the database, as restore.sh does: the dump, then the restore marker. The
     // source host and the cluster carry on. This server lacks the template of the app made
     // after the backup.
-    lab.parts.store.restore(store_backup).await;
-    lab.parts.apps.restore(apps_backup).await;
-    lab.parts
+    backup
         .apps
         .set_control_flag(RESTORE_PENDING, Utc::now())
         .await
         .unwrap();
     let restored = Lab::over(
         Parts {
+            store: backup.store.clone(),
+            apps: backup.apps.clone(),
+            db: backup,
             templates: Arc::new(TemplateSet::empty("no templates on the restored server")),
             ..lab.parts.clone()
         },
@@ -3056,6 +3037,13 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    // What runs is known only from reports newer than the restore.
+    let reply = restored
+        .json("POST", "/api/v1/admin/reconcile", DEV_DANA_UPN, None)
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.reason().as_deref(), Some("deployer_not_reported"));
+    cluster.converge(&restored, Target::Dev).await;
     // The marker makes any reconcile an after-restore one, and is cleared by it.
     let report: ReconcileReport = restored
         .ok("POST", "/api/v1/admin/reconcile", DEV_DANA_UPN, None)
@@ -3214,6 +3202,168 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
 }
 
 #[tokio::test]
+async fn a_restore_adopts_the_orders_given_after_the_backup() {
+    let lab = Lab::new().await;
+    let mut cluster = Cluster::default();
+    // In the backup: one app live at release 1, and one repository that breaks later.
+    let (moved_id, moved, token) = live_app(&lab, &mut cluster, "Moved On").await;
+    let broken = lab.create("Broken Repo").await;
+    let backup = lab.parts.db.copy().await;
+
+    // After it: release 2 goes live and the app is paused, so production last reported a
+    // stopped release the backup never saw; a review runs; a new app is live.
+    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.deploy_ok(&moved, "d2").await;
+    lab.build_and_serve(&mut cluster, &moved, 2).await;
+    go_live(&lab, &mut cluster, &moved, 2).await;
+    let _: AdminAppRow = lab
+        .ok(
+            "POST",
+            &format!("/api/v1/admin/apps/{moved}/pause"),
+            DEV_DANA_UPN,
+            Some(json!({ "reason": "data review" })),
+        )
+        .await;
+    cluster.converge(&lab, Target::Prod).await;
+    let (fresh_id, fresh, _) = live_app(&lab, &mut cluster, "Fresh").await;
+    cluster.converge(&lab, Target::Dev).await;
+    lab.parts
+        .host
+        .delete_repo(lab.repo_id(&broken.app.id).await);
+
+    backup
+        .apps
+        .set_control_flag(RESTORE_PENDING, Utc::now())
+        .await
+        .unwrap();
+    let restored = Lab::over(
+        Parts {
+            store: backup.store.clone(),
+            apps: backup.apps.clone(),
+            db: backup,
+            ..lab.parts.clone()
+        },
+        lab.state.app_settings.clone(),
+    );
+    cluster.converge(&restored, Target::Dev).await;
+    cluster.converge(&restored, Target::Prod).await;
+    let report: ReconcileReport = restored
+        .ok("POST", "/api/v1/admin/reconcile", DEV_DANA_UPN, None)
+        .await;
+
+    // The repository that is gone is a note, not the end of the pass.
+    assert!(
+        report.notes.iter().any(|n| n.contains(&broken.app.slug)),
+        "{report:?}"
+    );
+    let app = |id: String| {
+        let apps = restored.parts.apps.clone();
+        async move { apps.get_app(&id).await.unwrap().unwrap() }
+    };
+    // The pause survives, on the release production was last told to run.
+    let moved_app = app(moved_id.clone()).await;
+    assert_eq!(moved_app.state, agent_devbox_protocol::AppState::Paused);
+    let desired = restored.desired(Target::Prod).await;
+    let entry = desired
+        .deployments
+        .iter()
+        .find(|d| d.app_id == moved_id && d.state == DesiredState::Paused)
+        .unwrap();
+    assert_eq!(entry.release_number, 2);
+    // Every later request is above every stamp, on both targets.
+    for target in [Target::Dev, Target::Prod] {
+        let stamped = cluster.stamped(target, &moved_id);
+        let revision = match target {
+            Target::Dev => moved_app.dev_revision,
+            Target::Prod => moved_app.prod_revision,
+        };
+        assert!(revision >= stamped, "{target:?}: {revision} < {stamped}");
+    }
+    // The new app is back where it belongs, live and not paused.
+    let fresh_app = app(fresh_id.clone()).await;
+    assert_eq!(
+        (fresh_app.env_id.as_str(), fresh_app.sbu.as_str()),
+        (ENV, "fi")
+    );
+    assert_eq!(fresh_app.state, agent_devbox_protocol::AppState::Active);
+    assert_eq!(fresh_app.owner_id, DEV_BOB_PRINCIPAL_ID);
+    assert_eq!(
+        restored.status(&fresh).await.live.map(|l| l.number),
+        Some(1)
+    );
+    cluster.converge(&restored, Target::Prod).await;
+    assert!(cluster
+        .deployments(Target::Prod)
+        .iter()
+        .any(|d| d.app_id == fresh_id && d.state == ObservedState::Serving));
+}
+
+#[tokio::test]
+async fn a_release_number_used_twice_is_not_adopted() {
+    let lab = Lab::new().await;
+    let mut cluster = Cluster::default();
+    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Twice").await;
+    let one = cluster.deployments(Target::Prod);
+    let backup = lab.parts.db.copy().await;
+    let release_two = async |lab: &Lab, title: &str| {
+        lab.save(&token, title, &format!("TITLE = '{title}'\n"))
+            .await;
+        lab.deploy_ok(&slug, title).await;
+    };
+    release_two(&lab, "ours").await;
+    lab.build_and_serve(&mut cluster, &slug, 2).await;
+    go_live(&lab, &mut cluster, &slug, 2).await;
+
+    // The restored database gave the number 2 to another release before it was reconciled.
+    let restored = Lab::over(
+        Parts {
+            store: backup.store.clone(),
+            apps: backup.apps.clone(),
+            db: backup,
+            ..lab.parts.clone()
+        },
+        lab.state.app_settings.clone(),
+    );
+    let head = lab.parts.apps.get_app(&app_id).await.unwrap().unwrap();
+    let old = restored.parts.apps.get_app(&app_id).await.unwrap().unwrap();
+    restored
+        .parts
+        .apps
+        .advance_draft(&app_id, &old.draft.commit, head.draft, None)
+        .await
+        .unwrap();
+    restored.deploy_ok(&slug, "theirs").await;
+    // Production is in the middle of the switch: release 1 has not been removed yet.
+    let both = [one, cluster.deployments(Target::Prod)].concat();
+    report(&restored, Target::Dev, cluster.deployments(Target::Dev)).await;
+    report(&restored, Target::Prod, both).await;
+    let result: ReconcileReport = restored
+        .ok("POST", "/api/v1/admin/reconcile", DEV_DANA_UPN, None)
+        .await;
+    assert!(
+        result
+            .notes
+            .iter()
+            .any(|n| n.contains("release 2 on prod has a different release ID")),
+        "{result:?}"
+    );
+    // Release 1 stays the one to serve, by an order the deployer will obey.
+    let desired = restored.desired(Target::Prod).await;
+    let serving: Vec<_> = desired
+        .deployments
+        .iter()
+        .filter(|d| d.app_id == app_id && d.state == DesiredState::Serve)
+        .map(|d| {
+            (
+                d.release_number,
+                d.revision > cluster.stamped(Target::Prod, &app_id),
+            )
+        })
+        .collect();
+    assert_eq!(serving, [(1, true)]);
+}
+
+#[tokio::test]
 async fn portal_pages_escape_names_and_send_security_headers() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
@@ -3352,35 +3502,6 @@ async fn the_portal_takes_only_browser_navigations_from_its_own_origin() {
         .await;
     let b = conf_id(&grant.pending.unwrap().confirmation);
 
-    // The JSON API's bearer token opens no portal page and decides nothing.
-    let bearer = format!(
-        "Bearer {}",
-        sign_user_jwt(JWT, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN, 600).unwrap()
-    );
-    let api: ReleaseListResponse = {
-        let reply = lab
-            .raw(
-                "GET",
-                &format!("/api/v1/apps/{slug}/releases"),
-                &[("authorization", &bearer)],
-                Body::empty(),
-            )
-            .await;
-        assert_eq!(reply.status, StatusCode::OK, "the token itself is valid");
-        data(reply.json())
-    };
-    assert_eq!(api.releases.len(), 1);
-    for path in [format!("/portal/confirm/{a}"), "/portal/admin".to_string()] {
-        let reply = lab
-            .raw("GET", &path, &[("authorization", &bearer)], Body::empty())
-            .await;
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
-        assert_eq!(
-            reply.header("referrer-policy").as_deref(),
-            Some("same-origin")
-        );
-    }
-
     // Both pages open at once: each has its own cookie.
     let (page_a, token_a) = lab.confirm_page(DEV_BOB_UPN, &a).await;
     let (_, token_b) = lab.confirm_page(DEV_BOB_UPN, &b).await;
@@ -3465,11 +3586,6 @@ async fn the_portal_takes_only_browser_navigations_from_its_own_origin() {
             "{k}: {v}"
         );
     }
-    // A bearer token with otherwise perfect browser headers is still refused.
-    let mut with_bearer = base("", None);
-    with_bearer.retain(|(k, _)| *k != "x-dev-user");
-    with_bearer.push(("authorization", bearer.clone()));
-    assert_eq!(post(with_bearer).await.status, StatusCode::FORBIDDEN);
     assert_eq!(
         lab.confirmation(DEV_BOB_UPN, &a).await.state,
         ConfirmationState::Pending
@@ -3567,13 +3683,6 @@ async fn rollback_goes_only_to_a_release_that_served_production() {
     // The draft checkpoint moves `draft`, never `main`.
     let main_advances = lab.parts.host.call_counts().1 - advances;
     assert!(main_advances <= 1, "{main_advances}");
-    let repo = lab.parts.host.get_repo(repo_id).await.unwrap().unwrap();
-    assert_eq!(
-        repo.properties
-            .get(stamps::REPO_LIVE_RELEASE)
-            .map(String::as_str),
-        Some("1")
-    );
     let r1 = lab
         .parts
         .apps

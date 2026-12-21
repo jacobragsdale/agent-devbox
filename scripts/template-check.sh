@@ -25,6 +25,7 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo" # buildx bake asks before it reads outside the current directory
 keep=0
 [ "${1:-}" = "--keep" ] && keep=1
 

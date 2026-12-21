@@ -35,7 +35,8 @@ api:
   skillAudience: ""
   tunnelInternalUrl: http://agent-devbox-tunnel.adb-system.svc.cluster.local:8081
   tunnelPublicWsUrl: wss://tunnel.agent-devbox.contoso.internal/api/v1/tunnel/ws
-  # Secret holding ADB_DATABASE_URL, SSH_USER_CA_KEY, ADB_JWT_SECRET and ADB_INTERNAL_SECRET.
+  # Secret holding ADB_DATABASE_URL, SSH_USER_CA_KEY, ADB_JWT_SECRET, ADB_TICKET_SECRET and
+  # ADB_INTERNAL_SECRET. ADB_TICKET_SECRET and ADB_INTERNAL_SECRET equal the tunnel's.
   # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
   existingSecret: agent-devbox-api-secrets
   resources:
@@ -57,7 +58,8 @@ tunnel:
   # Dedicated SA with ZERO Kubernetes RBAC and automountServiceAccountToken=false.
   serviceAccountName: agent-devbox-tunnel
   apiHeartbeatUrl: http://agent-devbox-api.adb-system.svc.cluster.local:8080
-  # Secret holding ONLY ADB_JWT_SECRET and ADB_INTERNAL_SECRET (no CA privkeys, no DB creds).
+  # Secret holding ONLY ADB_TICKET_SECRET and ADB_INTERNAL_SECRET (no CA privkeys, no DB creds).
+  # The tunnel refuses to start with ADB_JWT_SECRET, which signs sessions and is the API's alone.
   # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
   existingSecret: agent-devbox-tunnel-secrets
   resources:
@@ -94,7 +96,6 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-buffer-size: "64k"
     nginx.ingress.kubernetes.io/proxy-buffers-number: "8"
     nginx.ingress.kubernetes.io/large-client-header-buffers: "4 64k"
-    nginx.ingress.kubernetes.io/upstream-hash-by: "$arg_ws"
 
 network:
   # PORT: Replace with real internal PyPI / package mirror CIDR(s).
@@ -256,14 +257,12 @@ apps:
       # auth, so leave this set outside dev-auth labs (see apps.gateway below).
       gatewaySecret: gateway-secret
 
-  # The stock forward-auth proxy in front of every app origin.
+  # Traefik 3.8 or later in front of every app origin. PORT: work must run one for app
+  # origins, whatever serves the management site (docs/porting.md).
   gateway:
-    # traefik (home lab, K3s) or nginx (ingress-nginx). PORT: the work ingress controller.
-    kind: traefik
     # Namespace and key=value pod label of the proxy pods. App pods accept connections
     # from these pods only. The label is required: without it every pod in the namespace
-    # could reach app pods and skip forward auth. PORT: ingress-nginx and
-    # app.kubernetes.io/name=ingress-nginx.
+    # could reach app pods and skip forward auth. PORT: where work runs Traefik.
     namespace: kube-system
     podLabel: app.kubernetes.io/name=traefik
     # ingressClassName of app Ingresses. PORT: the work class.
@@ -271,7 +270,8 @@ apps:
     # URL the proxy calls for every request. Empty means the in-cluster API Service.
     # Required when api.enabled is false (the API runs in another cluster).
     authzUrl: ""
-    # Extra annotations merged into the app Ingress and the /_adb/ Ingress.
+    # Extra annotations merged into the app Ingress and the /_adb/ Ingress. Any other
+    # annotation on them, but for the deployer's own stamps, is refused at admission.
     extraIngressAnnotations: {}
     extraAuthIngressAnnotations: {}
     traefik:
@@ -289,23 +289,6 @@ apps:
       # True when Traefik runs its CRD provider with safeNaming, which changes references
       # from <namespace>-<name>@kubernetescrd to <namespace>_<name>@kubernetescrd.
       safeNaming: false
-    # Sign-in starts on the app origin at /_adb/login. With kind nginx the chart sets
-    # auth-signin to https://$host/_adb/login and ADB_GATEWAY_UNAUTHENTICATED=unauthorized,
-    # because nginx treats any authz status other than 2xx, 401 and 403 as an error.
-    nginx:
-      # Existing ConfigMap in each app namespace holding the headers nginx adds to the
-      # authz request, including X-Adb-Gateway-Secret (deploy/gateway/nginx-auth-headers.yaml).
-      # Until it exists nginx refuses the app locations (fails closed). Empty: the chart
-      # renders adb-gateway-forwarded-headers without the secret; only for dev-auth labs,
-      # with apps.api.secretKeys.gatewaySecret also "".
-      authHeadersConfigMap: adb-gateway-auth-headers
-      # Drop Set-Cookie from app responses with the custom-headers annotation. The
-      # controller ConfigMap must list Set-Cookie in global-allowed-response-headers.
-      stripSetCookie: true
-      proxyBodySize: 1m
-      # proxy-read-timeout and proxy-send-timeout. These are idle timeouts between two
-      # reads or writes, not a cap on the whole response.
-      proxyTimeoutSeconds: 60
 
   # Service in each app namespace that the /_adb/ Ingress routes to; it reaches the API.
   authService:
@@ -324,7 +307,7 @@ apps:
     addresses: []
     # Annotations on the Service. Traefik reads backend settings here, for example
     # traefik.ingress.kubernetes.io/service.serversscheme: https when the API is reached
-    # over HTTPS in another cluster (ingress-nginx: apps.gateway.extraAuthIngressAnnotations).
+    # over HTTPS in another cluster.
     annotations: {}
 
   # Per-target deployers. Each enabled target also gets its app namespace, the gateway
@@ -348,9 +331,9 @@ apps:
       cidrs: []
       ports: [443, 6443]
     intervalSecs: 15
-    # Most running Deployments one pass may remove (explicit absent entries and expired dev
-    # reviews; a production release replaced by a newer serving one does not count). Above
-    # it the pass deletes nothing and fails. The deployer's own default is 5.
+    # Most running Deployments one pass removes (explicit absent entries and expired dev
+    # reviews; a production release replaced by a newer serving one does not count). The
+    # rest wait for later passes, and the pass logs an error.
     maxRemovalsPerPass: 5
     # Scratch for downloads and skopeo. The volume is mounted at its parent directory so
     # the deployer can create the directory and restrict it to 0700.
@@ -494,7 +477,7 @@ apps:
         maxEphemeralStorage: 1Gi
 
   # Nightly pg_dump of the control-plane database to its own volume. Independent of
-  # apps.enabled. The same script is deploy/backup/backup.sh.
+  # apps.enabled. files/restore.sh restores one.
   backup:
     enabled: false
     # PORT: pin by digest, from the internal registry.

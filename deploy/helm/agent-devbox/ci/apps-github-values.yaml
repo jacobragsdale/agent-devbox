@@ -1,4 +1,4 @@
-# Work shape, API cluster: ingress-nginx, GitHub source, dev deployer reading workflow artifacts.
+# Work shape, API cluster: GitHub source, dev deployer reading workflow artifacts.
 apps:
   enabled: true
   managementHost: devbox.contoso.internal
@@ -16,10 +16,7 @@ apps:
     audienceDirectory: entra
     approverGroup: 22222222-2222-2222-2222-222222222222
   gateway:
-    kind: nginx
-    namespace: ingress-nginx
-    podLabel: app.kubernetes.io/name=ingress-nginx
-    ingressClass: nginx
+    namespace: traefik
   deployer:
     kubeApiEgress:
       cidrs: ["10.0.0.1/32"]

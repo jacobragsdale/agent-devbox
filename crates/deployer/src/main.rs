@@ -12,7 +12,6 @@ use agent_devbox_deployer::config::Args;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Logs go to stderr so `--dry-run` output on stdout stays machine-readable.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -30,12 +29,10 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match agent_devbox_deployer::run(settings).await {
-        Ok(0) => ExitCode::SUCCESS,
-        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
-        Err(e) => {
+    agent_devbox_deployer::run(settings)
+        .await
+        .unwrap_or_else(|e| {
             tracing::error!(error = %format!("{e:#}"), "deployer failed");
-            ExitCode::from(1)
-        }
-    }
+            ExitCode::FAILURE
+        })
 }

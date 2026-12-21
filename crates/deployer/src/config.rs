@@ -137,29 +137,15 @@ pub struct Args {
     #[arg(long, env = "ADB_DEPLOYER_INTERVAL_SECS", default_value_t = 15)]
     pub interval_secs: u64,
 
-    /// Most running Deployments (replicas at least 1, ready or not) one pass may remove for
-    /// explicit `absent` entries and expired dev reviews. Above it the pass deletes nothing
-    /// and fails. A prod release replaced by the app's newer serving release does not count.
+    /// Most running Deployments (replicas at least 1, ready or not) one pass removes for
+    /// explicit `absent` entries and expired dev reviews. The rest wait for later passes. A
+    /// prod release replaced by the app's newer serving release does not count.
     #[arg(long, env = "ADB_DEPLOYER_MAX_REMOVALS_PER_PASS", default_value_t = DEFAULT_MAX_REMOVALS_PER_PASS)]
     pub max_removals_per_pass: usize,
 
-    /// Run one pass and exit non-zero if any step failed.
+    /// Converge once and exit, non-zero if any step failed. Moves no images.
     #[arg(long, env = "ADB_DEPLOYER_ONCE", default_value_t = false)]
     pub once: bool,
-
-    /// Print manifests and planned actions as JSON on stdout and change nothing.
-    #[arg(long, env = "ADB_DEPLOYER_DRY_RUN", default_value_t = false)]
-    pub dry_run: bool,
-
-    /// With `--dry-run` only: plan against an empty in-memory cluster and registry instead
-    /// of reading the cluster, so no kubeconfig or registry access is needed. Every image
-    /// is assumed present.
-    #[arg(
-        long,
-        env = "ADB_DEPLOYER_DRY_RUN_EMPTY_CLUSTER",
-        default_value_t = false
-    )]
-    pub dry_run_empty_cluster: bool,
 
     /// Scratch space for downloads and `skopeo` temporary files. Never the RAM-backed `/tmp`.
     #[arg(long, env = "ADB_DEPLOYER_WORK_DIR", default_value = DEFAULT_WORK_DIR)]
@@ -269,8 +255,6 @@ pub struct Settings {
     pub interval_secs: u64,
     pub max_removals_per_pass: usize,
     pub once: bool,
-    pub dry_run: bool,
-    pub dry_run_empty_cluster: bool,
     pub work_dir: PathBuf,
 }
 
@@ -295,9 +279,6 @@ impl Args {
         }
         if !self.work_dir.is_absolute() {
             bail!("--work-dir must be an absolute path");
-        }
-        if self.dry_run_empty_cluster && !self.dry_run {
-            bail!("--dry-run-empty-cluster is only valid with --dry-run");
         }
         if self.max_artifact_bytes == 0 || self.max_artifact_bytes >= MAX_ARTIFACT_BYTES_LIMIT {
             bail!(
@@ -446,8 +427,6 @@ impl Args {
             interval_secs: self.interval_secs,
             max_removals_per_pass: self.max_removals_per_pass,
             once: self.once,
-            dry_run: self.dry_run,
-            dry_run_empty_cluster: self.dry_run_empty_cluster,
             work_dir: self.work_dir,
         })
     }
@@ -633,7 +612,6 @@ mod tests {
         assert!(s.manifests.ingress_annotations.is_empty());
         assert!(s.manifests.auth_ingress_annotations.is_empty());
         assert_eq!(s.manifests.apps_domain, "apps.example.com");
-        assert!(!s.dry_run_empty_cluster);
 
         let mut argv = base_args();
         argv.extend([
@@ -728,19 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_cluster_dry_run_needs_dry_run() {
-        let mut argv = base_args();
-        argv.push("--dry-run-empty-cluster");
-        assert!(Args::try_parse_from(argv.clone())
-            .unwrap()
-            .into_settings()
-            .is_err());
-        argv.push("--dry-run");
-        let s = Args::try_parse_from(argv).unwrap().into_settings().unwrap();
-        assert!(s.dry_run && s.dry_run_empty_cluster);
-    }
-
-    #[test]
     fn rejects_unsafe_or_incomplete_settings() {
         let cases: Vec<Vec<&str>> = vec![
             vec!["--work-dir", "/tmp/deployer"],
@@ -789,7 +754,7 @@ mod tests {
         let mut argv = base_args();
         argv.extend([
             "--ingress-annotation",
-            "nginx.ingress.kubernetes.io/auth-url=https://devbox.example.com/gateway/v1/authz?a=b",
+            "example.com/auth-url=https://devbox.example.com/gateway/v1/authz?a=b",
             "--ingress-annotation",
             "traefik.ingress.kubernetes.io/router.middlewares=adb-forward-auth@kubernetescrd",
             "--auth-ingress-annotation",
@@ -799,7 +764,7 @@ mod tests {
         ]);
         let s = Args::try_parse_from(argv).unwrap().into_settings().unwrap();
         assert_eq!(
-            s.manifests.ingress_annotations["nginx.ingress.kubernetes.io/auth-url"],
+            s.manifests.ingress_annotations["example.com/auth-url"],
             "https://devbox.example.com/gateway/v1/authz?a=b"
         );
         // The two annotation flags never mix.

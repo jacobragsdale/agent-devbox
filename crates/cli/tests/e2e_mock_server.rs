@@ -521,6 +521,9 @@ async fn e2e_env_ws_open_cert_and_ws_proxy_relay() {
     let cfg_text = std::fs::read_to_string(cfg_path).unwrap();
     assert!(cfg_text.contains(&format!("Match host adb-{WS_ID} exec")));
     assert!(cfg_text.contains("StrictHostKeyChecking yes"));
+    // SSH runs both hidden commands against the server that `open` was given.
+    assert!(cfg_text.contains(&format!("--url {base_url} ssh-cert adb-{WS_ID}")));
+    assert!(cfg_text.contains(&format!("--url {base_url} ssh-proxy adb-{WS_ID}")));
     assert_eq!(state.cert_calls.load(Ordering::SeqCst), 1);
 
     // 6. ssh-cert skips refresh when cached cert has >60s remaining (silent exit 0)
@@ -649,7 +652,8 @@ async fn e2e_env_ws_open_cert_and_ws_proxy_relay() {
         }
         let req_text = String::from_utf8_lossy(&req_bytes);
         assert!(req_text.starts_with(&format!("CONNECT {target_addr} HTTP/1.1")));
-        if req_text.contains("Proxy-Authorization: Basic ") {
+        // The URL's `p%40ss` is the password `p@ss`.
+        if req_text.contains("Proxy-Authorization: Basic dXNlcjpwQHNz\r\n") {
             saw_connect_auth_srv.store(true, Ordering::SeqCst);
         }
         let mut upstream = tokio::net::TcpStream::connect(target_addr).await.unwrap();
@@ -660,7 +664,7 @@ async fn e2e_env_ws_open_cert_and_ws_proxy_relay() {
         let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
     });
 
-    let proxy_url_str = format!("http://user:pass@{proxy_addr}");
+    let proxy_url_str = format!("http://user:p%40ss@{proxy_addr}");
     let ws_stream = agent_devbox_cli::proxy::connect_ws(
         &ws_url,
         req,

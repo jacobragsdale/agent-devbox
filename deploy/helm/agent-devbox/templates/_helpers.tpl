@@ -76,9 +76,6 @@
 {{/* Validations that hold for every install with apps enabled. */}}
 {{- define "agent-devbox.apps.checks" -}}
 {{- $v := .Values.apps -}}
-{{- if not (has $v.gateway.kind (list "traefik" "nginx")) -}}
-  {{- fail "apps.gateway.kind must be traefik or nginx" -}}
-{{- end -}}
 {{- if not (has $v.authService.type (list "ExternalName" "EndpointSlice")) -}}
   {{- fail "apps.authService.type must be ExternalName or EndpointSlice" -}}
 {{- end -}}
@@ -90,9 +87,6 @@
 {{- end -}}
 {{- if lt (int $v.siteLabels) 2 -}}
   {{- fail "apps.siteLabels must be at least 2" -}}
-{{- end -}}
-{{- if $v.gateway.nginx.signinUrl -}}
-  {{- fail "apps.gateway.nginx.signinUrl was removed: sign-in starts at https://<app host>/_adb/login, which the chart sets itself" -}}
 {{- end -}}
 {{- /* App pods admit only the proxy pods: an empty or malformed label would admit every
 pod in the gateway namespace and skip forward auth. */ -}}
@@ -115,13 +109,8 @@ pod in the gateway namespace and skip forward auth. */ -}}
   {{- end -}}
 {{- end -}}
 {{- /* The API checks X-Adb-Gateway-Secret when it has one, so the proxy must send it. */ -}}
-{{- if and .Values.api.enabled $v.api.secretKeys.gatewaySecret -}}
-  {{- if and (eq $v.gateway.kind "traefik") (not $v.gateway.traefik.secretMiddleware) -}}
-    {{- fail "apps.api.secretKeys.gatewaySecret is set but apps.gateway.traefik.secretMiddleware is empty: Traefik would not send the secret. Set both or neither." -}}
-  {{- end -}}
-  {{- if and (eq $v.gateway.kind "nginx") (not $v.gateway.nginx.authHeadersConfigMap) -}}
-    {{- fail "apps.api.secretKeys.gatewaySecret is set but apps.gateway.nginx.authHeadersConfigMap is empty: nginx would not send the secret. Set both or neither." -}}
-  {{- end -}}
+{{- if and .Values.api.enabled $v.api.secretKeys.gatewaySecret (not $v.gateway.traefik.secretMiddleware) -}}
+  {{- fail "apps.api.secretKeys.gatewaySecret is set but apps.gateway.traefik.secretMiddleware is empty: Traefik would not send the secret. Set both or neither." -}}
 {{- end -}}
 {{- end -}}
 
@@ -144,46 +133,22 @@ pod in the gateway namespace and skip forward auth. */ -}}
 {{- printf "%s%s%s@kubernetescrd" .ns (ternary "_" "-" (.root.Values.apps.gateway.traefik.safeNaming | default false)) .name -}}
 {{- end -}}
 
-{{/* Annotations of every app Ingress (path /), as a YAML map. Input: root, appNamespace. */}}
+{{/* Annotations of every app Ingress (path /), as a YAML map: those of the /_adb/ Ingress and
+the gateway rules. Input: root, appNamespace. */}}
 {{- define "agent-devbox.apps.ingressAnnotations" -}}
 {{- $root := .root -}}
-{{- $g := $root.Values.apps.gateway -}}
 {{- $ns := .appNamespace -}}
-{{- $a := dict -}}
-{{- if eq $g.kind "traefik" -}}
-  {{- $chain := list -}}
-  {{- with $g.traefik.secretMiddleware -}}
-    {{- $chain = append $chain (include "agent-devbox.apps.traefikRef" (dict "root" $root "ns" $ns "name" .)) -}}
-  {{- end -}}
-  {{- $chain = append $chain (include "agent-devbox.apps.traefikRef" (dict "root" $root "ns" $ns "name" "adb-forward-auth")) -}}
-  {{- $chain = append $chain (include "agent-devbox.apps.traefikRef" (dict "root" $root "ns" $ns "name" "adb-app-headers")) -}}
-  {{- $_ := set $a "traefik.ingress.kubernetes.io/router.middlewares" (join "," $chain) -}}
-  {{- $_ := set $a "traefik.ingress.kubernetes.io/router.tls" "true" -}}
-  {{- with $g.traefik.entryPoint -}}
-    {{- $_ := set $a "traefik.ingress.kubernetes.io/router.entrypoints" . -}}
-  {{- end -}}
-  {{- with $g.traefik.routerWriteTimeout -}}
-    {{- $_ := set $a "traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout" (toString .) -}}
-  {{- end -}}
-{{- else -}}
-  {{- $p := "nginx.ingress.kubernetes.io/" -}}
-  {{- $_ := set $a (print $p "auth-url") (include "agent-devbox.apps.authzUrl" $root) -}}
-  {{- $_ := set $a (print $p "auth-method") "GET" -}}
-  {{- /* Sign-in starts on the app origin; nginx appends rd=<scheme>://<Host><escaped URI>. */ -}}
-  {{- $_ := set $a (print $p "auth-signin") "https://$host/_adb/login" -}}
-  {{- /* Cookie stays listed although the API returns it empty: the proxy_set_header line it
-  produces is what keeps the browser's Cookie header from reaching the app. */ -}}
-  {{- $_ := set $a (print $p "auth-response-headers") "Cookie,X-Adb-User" -}}
-  {{- $_ := set $a (print $p "auth-proxy-set-headers") (printf "%s/%s" $ns (default "adb-gateway-forwarded-headers" $g.nginx.authHeadersConfigMap)) -}}
-  {{- if $g.nginx.stripSetCookie -}}
-    {{- $_ := set $a (print $p "custom-headers") (printf "%s/adb-gateway-response-headers" $ns) -}}
-  {{- end -}}
-  {{- $_ := set $a (print $p "proxy-buffering") "on" -}}
-  {{- $_ := set $a (print $p "proxy-read-timeout") (toString $g.nginx.proxyTimeoutSeconds) -}}
-  {{- $_ := set $a (print $p "proxy-send-timeout") (toString $g.nginx.proxyTimeoutSeconds) -}}
-  {{- $_ := set $a (print $p "proxy-body-size") (toString $g.nginx.proxyBodySize) -}}
+{{- $t := $root.Values.apps.gateway.traefik -}}
+{{- $chain := list -}}
+{{- range $name := compact (list $t.secretMiddleware "adb-forward-auth" "adb-app-headers") -}}
+  {{- $chain = append $chain (include "agent-devbox.apps.traefikRef" (dict "root" $root "ns" $ns "name" $name)) -}}
 {{- end -}}
-{{- range $k, $v := $g.extraIngressAnnotations -}}
+{{- $a := include "agent-devbox.apps.routerAnnotations" $root | fromYaml -}}
+{{- $_ := set $a "traefik.ingress.kubernetes.io/router.middlewares" (join "," $chain) -}}
+{{- with $t.routerWriteTimeout -}}
+  {{- $_ := set $a "traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout" (toString .) -}}
+{{- end -}}
+{{- range $k, $v := $root.Values.apps.gateway.extraIngressAnnotations -}}
   {{- $_ := set $a $k (toString $v) -}}
 {{- end -}}
 {{- toYaml $a -}}
@@ -191,18 +156,18 @@ pod in the gateway namespace and skip forward auth. */ -}}
 
 {{/* Annotations of every /_adb/ Ingress: routing only, none of the gateway rules. */}}
 {{- define "agent-devbox.apps.authIngressAnnotations" -}}
-{{- $g := .root.Values.apps.gateway -}}
-{{- $a := dict -}}
-{{- if eq $g.kind "traefik" -}}
-  {{- $_ := set $a "traefik.ingress.kubernetes.io/router.tls" "true" -}}
-  {{- with $g.traefik.entryPoint -}}
-    {{- $_ := set $a "traefik.ingress.kubernetes.io/router.entrypoints" . -}}
-  {{- end -}}
-{{- end -}}
-{{- range $k, $v := $g.extraAuthIngressAnnotations -}}
+{{- $a := include "agent-devbox.apps.routerAnnotations" .root | fromYaml -}}
+{{- range $k, $v := .root.Values.apps.gateway.extraAuthIngressAnnotations -}}
   {{- $_ := set $a $k (toString $v) -}}
 {{- end -}}
 {{- toYaml $a -}}
+{{- end -}}
+
+{{- define "agent-devbox.apps.routerAnnotations" -}}
+traefik.ingress.kubernetes.io/router.tls: "true"
+{{- with .Values.apps.gateway.traefik.entryPoint }}
+traefik.ingress.kubernetes.io/router.entrypoints: {{ . | quote }}
+{{- end }}
 {{- end -}}
 
 {{/* NetworkPolicy egress rules for a list of CIDRs on TCP ports. Input: cidrs, ports. */}}
@@ -239,4 +204,13 @@ pod in the gateway namespace and skip forward auth. */ -}}
 {{/* A CEL string literal: single-quoted, with backslash and quote escaped. */}}
 {{- define "agent-devbox.cel.string" -}}
 '{{ toString . | replace "\\" "\\\\" | replace "'" "\\'" }}'
+{{- end -}}
+
+{{/* A CEL map literal of strings. */}}
+{{- define "agent-devbox.cel.map" -}}
+{{- $pairs := list -}}
+{{- range $k, $v := . -}}
+  {{- $pairs = append $pairs (printf "%s: %s" (include "agent-devbox.cel.string" $k) (include "agent-devbox.cel.string" $v)) -}}
+{{- end -}}
+{ {{- join ", " $pairs -}} }
 {{- end -}}

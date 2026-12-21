@@ -5,11 +5,12 @@ set -euo pipefail
 # Starts agent-devbox-server (--role api and --role tunnel), runs CLI checks
 # for Bob (allowed) and Carol (denied), exercises ws lifecycle + ssh-proxy
 # stopped fast-fail, and cleans up only its own background PIDs (never pkill -f).
+# Uses the empty PostgreSQL database ADB_DATABASE_URL names, or starts one in Docker.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-unset AGENT_DEVBOX_TOKEN AGENT_DEVBOX_DEV_GROUPS
+unset AGENT_DEVBOX_DEV_GROUPS
 API_PORT="${API_PORT:-28080}"
 TUNNEL_PORT="${TUNNEL_PORT:-28081}"
 CATALOG_PATH="${CATALOG_PATH:-$REPO_ROOT/catalog/envs.toml}"
@@ -27,6 +28,7 @@ AGENT_DEVBOX_SERVER_BIN="${AGENT_DEVBOX_SERVER_BIN:-$REPO_ROOT/target/debug/agen
 API_PID=""
 TUNNEL_PID=""
 SMOKE_DIR=""
+POSTGRES=""
 
 cleanup() {
   local rc=$?
@@ -37,6 +39,9 @@ cleanup() {
   if [[ -n "$API_PID" ]] && kill -0 "$API_PID" 2>/dev/null; then
     kill "$API_PID" 2>/dev/null || true
     wait "$API_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$POSTGRES" ]]; then
+    docker rm -f "$POSTGRES" >/dev/null 2>&1 || true
   fi
   if [[ -n "$SMOKE_DIR" ]] && [[ -d "$SMOKE_DIR" ]]; then
     rm -rf "${SMOKE_DIR:?}"
@@ -66,6 +71,20 @@ mkdir -p "$AGENT_DEVBOX_STATE_DIR"
 
 INTERNAL_SECRET="smoke-internal-$(date +%s)-$$"
 JWT_SECRET="smoke-jwt-secret-must-be-at-least-32-bytes-long"
+TICKET_SECRET="smoke-ticket-secret-at-least-32-bytes-long"
+
+if [[ -z "${ADB_DATABASE_URL:-}" ]]; then
+  echo "==> Starting a disposable PostgreSQL"
+  POSTGRES="adb-smoke-pg-$$"
+  docker run -d --rm --name "$POSTGRES" -e POSTGRES_PASSWORD=smoke -p 127.0.0.1::5432 \
+    postgres:16-alpine >/dev/null
+  ADB_DATABASE_URL="postgres://postgres:smoke@$(docker port "$POSTGRES" 5432/tcp)/postgres"
+  # Over TCP: the image's first start listens on its socket only, then restarts.
+  for ((i = 1; i <= 60; i++)); do
+    docker exec "$POSTGRES" pg_isready -q -h 127.0.0.1 -U postgres && break
+    sleep 0.5
+  done
+fi
 
 api_args=(
   --role api
@@ -76,6 +95,7 @@ api_args=(
   --tunnel-internal-url "http://127.0.0.1:${TUNNEL_PORT}"
   --internal-secret "$INTERNAL_SECRET"
   --jwt-secret "$JWT_SECRET"
+  --ticket-secret "$TICKET_SECRET"
   --dev-auth
 )
 if [[ -n "${API_EXTRA_ARGS:-}" ]]; then
@@ -88,7 +108,7 @@ tunnel_args=(
   --listen "127.0.0.1:${TUNNEL_PORT}"
   --api-internal-url "$API_URL"
   --internal-secret "$INTERNAL_SECRET"
-  --jwt-secret "$JWT_SECRET"
+  --ticket-secret "$TICKET_SECRET"
 )
 if [[ -n "${TUNNEL_EXTRA_ARGS:-}" ]]; then
   read -r -a extra_tunnel <<< "$TUNNEL_EXTRA_ARGS"
@@ -96,11 +116,11 @@ if [[ -n "${TUNNEL_EXTRA_ARGS:-}" ]]; then
 fi
 
 echo "==> Starting agent-devbox-server --role api on ${API_URL}"
-"$AGENT_DEVBOX_SERVER_BIN" "${api_args[@]}" >"$SMOKE_DIR/api.log" 2>&1 &
+ADB_DATABASE_URL="$ADB_DATABASE_URL" "$AGENT_DEVBOX_SERVER_BIN" "${api_args[@]}" >"$SMOKE_DIR/api.log" 2>&1 &
 API_PID=$!
 
 echo "==> Starting agent-devbox-server --role tunnel on http://127.0.0.1:${TUNNEL_PORT}"
-"$AGENT_DEVBOX_SERVER_BIN" "${tunnel_args[@]}" >"$SMOKE_DIR/tunnel.log" 2>&1 &
+env -u ADB_DATABASE_URL "$AGENT_DEVBOX_SERVER_BIN" "${tunnel_args[@]}" >"$SMOKE_DIR/tunnel.log" 2>&1 &
 TUNNEL_PID=$!
 
 wait_for_health() {

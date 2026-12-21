@@ -77,6 +77,19 @@ pub fn is_valid_editor_session_id(id: &str) -> bool {
     is_token(id, 1, 128, b"-_.")
 }
 
+/// A workspace name or ID; both are one URL path segment.
+pub fn validate_workspace_ref(name_or_id: &str) -> CliResult<()> {
+    if agent_devbox_protocol::is_valid_workspace_name(name_or_id) {
+        Ok(())
+    } else {
+        Err(CliError::with_hint(
+            ErrorCode::InvalidInput,
+            format!("invalid workspace `{name_or_id}` (expected a name or an ID)"),
+            "Run `agent-devbox ws list` to see workspace names and IDs.",
+        ))
+    }
+}
+
 pub fn validate_workspace_id(id: &str) -> CliResult<()> {
     if agent_devbox_protocol::is_valid_workspace_id(id) {
         Ok(())

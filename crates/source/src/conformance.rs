@@ -1,7 +1,5 @@
 //! One behavioural test that every [`SourceHost`] must pass.
 
-use std::collections::BTreeMap;
-
 use agent_devbox_protocol::stamps;
 use chrono::TimeZone;
 
@@ -47,6 +45,7 @@ pub(crate) async fn run(host: &dyn SourceHost) {
         .provision_repo(&ProvisionRepo {
             app_id: APP.into(),
             slug: "conformance".into(),
+            env_id: "general-dev".into(),
             description: "conformance test".into(),
         })
         .await
@@ -57,14 +56,17 @@ pub(crate) async fn run(host: &dyn SourceHost) {
         "{}: workflows must be off",
         host.kind()
     );
-    assert_eq!(
-        repo.properties.get(stamps::REPO_APP_ID).map(String::as_str),
-        Some(APP)
-    );
+    for (stamp, value) in [
+        (stamps::REPO_APP_ID, APP),
+        (stamps::REPO_ENV_ID, "general-dev"),
+    ] {
+        assert_eq!(repo.properties.get(stamp).map(String::as_str), Some(value));
+    }
     let again = host
         .provision_repo(&ProvisionRepo {
             app_id: APP.into(),
             slug: "renamed".into(),
+            env_id: "general-dev".into(),
             description: String::new(),
         })
         .await
@@ -80,24 +82,6 @@ pub(crate) async fn run(host: &dyn SourceHost) {
     );
     assert_eq!(host.get_repo(987_654_321).await.unwrap(), None);
 
-    let mut live = BTreeMap::new();
-    live.insert(stamps::REPO_LIVE_RELEASE.to_string(), "3".to_string());
-    host.stamp_repo(repo.id, &live).await.unwrap();
-    let stamped = host.get_repo(repo.id).await.unwrap().unwrap();
-    assert_eq!(
-        stamped
-            .properties
-            .get(stamps::REPO_LIVE_RELEASE)
-            .map(String::as_str),
-        Some("3")
-    );
-    assert_eq!(
-        stamped
-            .properties
-            .get(stamps::REPO_APP_ID)
-            .map(String::as_str),
-        Some(APP)
-    );
     let listed = host.list_app_repos().await.unwrap();
     assert!(
         listed.iter().any(|r| r.id == repo.id),
@@ -262,16 +246,20 @@ pub(crate) async fn run(host: &dyn SourceHost) {
 
     // A branch only fast-forwards. `stray` does not descend from `c3`: with the right
     // expectation the host refuses the move, with a stale one it reports the conflict.
-    let backwards = host.advance_ref(repo.id, "draft", Some(&c3), &stray).await;
-    assert!(
-        matches!(backwards, Err(SourceError::Denied(_))),
-        "{}: a non-fast-forward move must be Denied, got {backwards:?}",
+    assert_eq!(
+        host.advance_ref(repo.id, "draft", Some(&c3), &stray)
+            .await
+            .unwrap(),
+        RefAdvance::NotFastForward,
+        "{}",
         host.kind()
     );
-    let backwards = host.advance_ref(repo.id, "draft", Some(&c3), &c1).await;
-    assert!(
-        matches!(backwards, Err(SourceError::Denied(_))),
-        "{}: moving back to an ancestor must be Denied, got {backwards:?}",
+    assert_eq!(
+        host.advance_ref(repo.id, "draft", Some(&c3), &c1)
+            .await
+            .unwrap(),
+        RefAdvance::NotFastForward,
+        "{}",
         host.kind()
     );
     assert_eq!(

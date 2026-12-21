@@ -1,5 +1,5 @@
 //! The MCP server loop driven in-process over in-memory pipes, against the mock API and
-//! (on Unix) the fake SSH client.
+//! (on Unix) the real workspace helper.
 
 mod common;
 
@@ -282,6 +282,11 @@ async fn release_and_grant_return_a_browser_confirmation_never_a_change() {
         .await;
     assert_eq!(failed["isError"], true);
     assert!(text(&failed).contains("build_not_ready"));
+    // The generated ID is in the error, so a retry cannot apply the change twice.
+    let sent = mock.state.promote_requests.lock().unwrap()[1]
+        .request_id
+        .clone();
+    assert!(text(&failed).contains(&format!("request_id: {sent}")));
 
     let invalid = c.call("app_status", json!({ "app": "../admin" })).await;
     assert_eq!(invalid["isError"], true);
@@ -343,10 +348,10 @@ async fn env_tools_cover_choosing_an_environment_without_a_shell() {
     assert!(t.len() <= MAX_TOOL_TEXT_BYTES, "{} bytes", t.len());
     let v: Value = serde_json::from_str(&t).unwrap();
     assert_eq!(v["count"], 402);
-    let listed = v["envs"].as_array().unwrap().len() as u64;
-    let missing = v["envs_not_listed"].as_u64().unwrap_or(0);
-    assert_eq!(listed + missing, 402);
-    assert!(v["envs_note"].is_string());
+    let listed = v["envs"].as_array().unwrap().len();
+    assert!(listed > 100, "{listed}");
+    let note = v["note"].as_str().unwrap();
+    assert!(note.contains(&format!("first {listed} of 402")), "{note}");
 }
 
 #[tokio::test]
@@ -412,182 +417,289 @@ fn chat_keys_come_from_meta_and_stay_opaque() {
 }
 
 #[cfg(unix)]
-mod with_fake_ssh {
+mod with_a_workspace {
     use super::*;
     use common::{
-        fake_ssh, fake_ssh_with, pid_alive, ssh_log, wait_gone, APP_ID, SESSION_ID,
+        canned_ssh, helper_ssh, kill, pid_alive, pid_from, starts, wait_gone, APP_ID, SESSION_ID,
         TAKE_OVER_SESSION_ID,
     };
-
-    fn starts(dir: &Path) -> usize {
-        ssh_log(dir)
-            .lines()
-            .filter(|l| l.starts_with("start "))
-            .count()
-    }
 
     fn reason(result: &Value) -> String {
         assert_eq!(result["isError"], true, "{}", text(result));
         text(result)
     }
 
+    /// The real adapter, the real tool server and the pipes between them, from open to stop.
     #[tokio::test]
-    async fn writer_session_ids_never_reach_the_model() {
+    async fn a_chat_opens_edits_checks_saves_and_stops_an_app() {
         let mock = start_mock().await;
         let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
-        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
+        let repo = dir.path().join("repo");
+        let ssh = helper_ssh(dir.path(), &mock);
+        let (mut c, _server, adapter) = start(dir.path(), &mock, ssh);
 
         let open = c.call("app_open", json!({ "app": "tracker" })).await;
+        assert_eq!(open["isError"], false, "{}", text(&open));
         let v = json_text(&open);
+        assert_eq!(v["base_commit"], "c0ffee1");
         assert_eq!(v["writer_session"]["holder_upn"], "alice@contoso.com");
-        assert!(v["writer_session"]["expires_at"].is_string());
         assert!(v["writer_session"].get("id").is_none());
         assert!(!text(&open).contains(SESSION_ID));
-
-        // The fake helper echoes the session from its environment into this file.
-        let leak = c
-            .call("read_file", json!({ "app": "tracker", "path": "env.txt" }))
-            .await;
-        assert!(!text(&leak).contains(SESSION_ID), "{}", text(&leak));
-        assert!(text(&leak).contains("[REDACTED]"));
-    }
-
-    #[tokio::test]
-    async fn save_names_refused_files_and_explains_conflicts() {
-        let mock = start_mock().await;
-        let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
-        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
-        c.call("app_open", json!({ "app": "tracker" })).await;
-
-        let two = c
-            .call("save", json!({ "app": "tracker", "message": "reject-two" }))
-            .await;
-        assert_eq!(two["isError"], false, "{}", text(&two));
-        let v = json_text(&two);
-        assert_eq!(v["status"], "saved_partial");
-        assert_eq!(v["rejected_count"], 2);
-        assert_eq!(v["rejected"][0]["path"], ".env");
-        assert_eq!(v["rejected"][0]["reason"], "secret_detected");
-        assert_eq!(v["rejected"][0]["line"], 3);
-        assert_eq!(v["rejected"][1]["detail"], "2 MB is over the 512 KB limit");
-        assert!(v["next"].as_str().unwrap().contains("refused"));
-        assert!(v["request_id"].is_string());
-
-        let many = c
-            .call(
-                "save",
-                json!({ "app": "tracker", "message": "reject-many" }),
-            )
-            .await;
-        let t = text(&many);
-        assert!(t.len() <= MAX_TOOL_TEXT_BYTES, "{} bytes", t.len());
-        let v: Value = serde_json::from_str(&t).unwrap();
-        assert_eq!(v["rejected_count"], 600);
-        let listed = v["rejected"].as_array().unwrap();
-        assert!(listed.len() > 100, "only {} listed", listed.len());
-        assert!(listed
-            .iter()
-            .all(|r| r["path"].is_string() && r["reason"].is_string()));
         assert_eq!(
-            listed.len() as u64 + v["rejected_not_listed"].as_u64().unwrap(),
-            600
+            mock.state.cert_session_headers.lock().unwrap().as_slice(),
+            &[Some(SESSION_ID.to_string())]
         );
-        let by_reason = v["rejected_by_reason"].as_object().unwrap();
-        assert_eq!(by_reason["secret_detected"], 200);
-        assert_eq!(by_reason["file_too_large"], 400);
+        let pid = adapter.session_pid("tracker").await.unwrap();
 
-        let frozen = c
-            .call("save", json!({ "app": "tracker", "message": "frozen" }))
-            .await;
-        assert_eq!(frozen["isError"], true);
-        assert!(text(&frozen).contains("dependencies_frozen"));
-        assert!(text(&frozen).contains("lockfiles cannot change"));
-        let parent = c
-            .call("save", json!({ "app": "tracker", "message": "parent" }))
-            .await;
-        assert!(text(&parent).contains("save_parent_mismatch"));
-        assert!(text(&parent).contains("call sync"));
-    }
-
-    #[tokio::test]
-    async fn a_save_with_nothing_to_save_syncs_and_status_shows_behind() {
-        let mock = start_mock().await;
-        let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
-        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
-        c.call("app_open", json!({ "app": "tracker" })).await;
-
-        std::fs::write(dir.path().join("behind"), "").unwrap();
-        let behind = c
-            .call("workspace_status", json!({ "app": "tracker" }))
-            .await;
-        assert_eq!(behind["isError"], false, "{}", text(&behind));
-        let v = json_text(&behind);
-        assert_eq!(v["behind"], true);
-        assert_eq!(v["draft_commit"], "fedcba9876");
-        assert!(v["next"].as_str().unwrap().contains("Call sync"));
-        std::fs::write(dir.path().join("dirty"), "").unwrap();
-        let both = json_text(
-            &c.call("workspace_status", json!({ "app": "tracker" }))
+        // The app's slug and its ID name the same open app.
+        let read = json_text(
+            &c.call("read_file", json!({ "app": APP_ID, "path": "README.md" }))
                 .await,
         );
-        assert!(both["next"]
+        assert_eq!(read["content"], "hello\n");
+        let edit = |revision: &Value| {
+            json!({
+                "app": "tracker",
+                "path": "README.md",
+                "expected_revision": revision,
+                "edits": [{ "old": "hello", "new": "hi" }],
+            })
+        };
+        let edited = json_text(&c.call("edit_file", edit(&read["revision"])).await);
+        assert_eq!(edited["replacements"], 1);
+        let stale = c.call("edit_file", edit(&read["revision"])).await;
+        assert!(reason(&stale).contains("revision_mismatch"));
+        for (path, why) in [
+            ("../etc/passwd", "path_outside_project"),
+            ("dist/index.html", "never saved"),
+        ] {
+            let args = json!({ "app": "tracker", "path": path, "content": "x" });
+            assert!(reason(&c.call("write_file", args).await).contains(why));
+        }
+
+        // The SSH client's environment names the session; no answer repeats it.
+        let leak = c
+            .call(
+                "run_command",
+                json!({ "app": "tracker", "command": "echo \"<$AGENT_DEVBOX_EDITOR_SESSION>\"" }),
+            )
+            .await;
+        assert!(json_text(&leak)["stdout"]
             .as_str()
             .unwrap()
-            .contains("Ask the person which to keep"));
-        std::fs::remove_file(dir.path().join("behind")).unwrap();
-        std::fs::remove_file(dir.path().join("dirty")).unwrap();
-        let clean = json_text(
+            .starts_with("<[REDACTED]>"));
+        std::fs::write(repo.join("big.txt"), "a".repeat(100_000)).unwrap();
+        let big = c
+            .call("read_file", json!({ "app": "tracker", "path": "big.txt" }))
+            .await;
+        assert!(text(&big).len() <= MAX_TOOL_TEXT_BYTES);
+        assert_eq!(json_text(&big)["truncated"], true);
+        let check = json_text(&c.call("check", json!({ "app": "tracker" })).await);
+        assert_eq!(check["passed"], true);
+
+        // A link cannot be saved: the rest is, and the person is told.
+        std::os::unix::fs::symlink("README.md", repo.join("link")).unwrap();
+        let saved = c.call("save", json!({ "app": "tracker" })).await;
+        assert_eq!(saved["isError"], false, "{}", text(&saved));
+        let v = json_text(&saved);
+        assert_eq!(v["status"], "saved_partial");
+        assert_eq!(v["rejected"][0]["path"], "link");
+        assert!(v["next"].as_str().unwrap().contains("refused"));
+        assert_eq!(v["request_id"].as_str().unwrap().len(), 32);
+        assert_eq!(mock.state.draft_file("README.md").unwrap(), "hi\n");
+        let status = json_text(
             &c.call("workspace_status", json!({ "app": "tracker" }))
                 .await,
         );
-        assert_eq!(clean["behind"], false);
-        assert!(clean.get("draft_commit").is_none());
+        assert_eq!(status["dirty"], true);
 
-        let nothing = c
-            .call("save", json!({ "app": "tracker", "message": "nothing" }))
-            .await;
-        assert_eq!(nothing["isError"], false, "{}", text(&nothing));
-        let v = json_text(&nothing);
-        assert_eq!(v["status"], "synced");
-        assert_eq!(v["commit"], "fedcba9876");
-        assert!(v["next"].as_str().unwrap().starts_with("Nothing to save"));
-
-        let overflow = c
-            .call(
-                "save",
-                json!({ "app": "tracker", "message": "reject-overflow" }),
-            )
-            .await;
-        let v = json_text(&overflow);
-        assert_eq!(v["rejected_count"], 1402);
-        assert_eq!(v["rejected_unlisted_by_workspace"], 1400);
-        let listed = v["rejected"].as_array().unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed.iter().all(|r| r["reason"] != "not_listed"));
-
-        let stop = c
-            .call(
-                "app_stop",
-                json!({ "app": "tracker", "message": "nothing" }),
-            )
-            .await;
+        std::fs::remove_file(repo.join("link")).unwrap();
+        let stop = c.call("app_stop", json!({ "app": "tracker" })).await;
         assert_eq!(stop["isError"], false, "{}", text(&stop));
         let v = json_text(&stop);
-        assert_eq!(v["saved"]["status"], "synced");
-        assert_eq!(v["unsaved_work"], false);
-        assert!(v["save_error"].is_null());
-        let stops = mock.state.stop_requests.lock().unwrap().clone();
-        assert_eq!(stops[0].tree_digest.as_deref(), Some("sha256:t1"));
+        assert_eq!(v["unsaved_work"], false, "{v}");
+        assert_eq!(v["saved"]["status"], "saved");
+        let (request, session) = mock.state.stop_requests.lock().unwrap()[0].clone();
+        assert_eq!(
+            request.tree_digest.as_deref(),
+            v["saved"]["tree_digest"].as_str()
+        );
+        assert_eq!(session.as_deref(), Some(SESSION_ID));
+        assert!(wait_gone(pid).await);
+        let after = c.call("check", json!({ "app": "tracker" })).await;
+        assert!(reason(&after).contains("app_not_open"));
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_lost_the_app_stops_nothing() {
+        let mock = start_mock().await;
+        let dir = TempDir::new().unwrap();
+        let ssh = helper_ssh(dir.path(), &mock);
+        let (mut c, _server, adapter) = start(dir.path(), &mock, ssh);
+        c.call("app_open", json!({ "app": "tracker" })).await;
+        mock.state.replaced.store(true, Ordering::SeqCst);
+
+        // The connection still answers, so only the server can tell from the session header.
+        let refused = c.call("app_stop", json!({ "app": "tracker" })).await;
+        assert!(reason(&refused).contains("writer_session_replaced"));
+        assert!(
+            text(&refused).contains("Ask the person"),
+            "{}",
+            text(&refused)
+        );
+
+        // The take-over cut the connection too: the save fails first, and the stop is refused.
+        kill(adapter.session_pid("tracker").await.unwrap()).await;
+        let refused = c.call("app_stop", json!({ "app": "tracker" })).await;
+        assert!(reason(&refused).contains("writer_session_replaced"));
+        assert!(mock.state.stop_requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_moved_on_is_shown_and_taken_over_a_clean_disk() {
+        let mock = start_mock().await;
+        let dir = TempDir::new().unwrap();
+        let readme = dir.path().join("repo/README.md");
+        let ssh = helper_ssh(dir.path(), &mock);
+        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
+        c.call("app_open", json!({ "app": "tracker" })).await;
+        let args = json!({ "app": "tracker" });
+
+        mock.state
+            .set_draft("fedcba9", &[("README.md", "theirs\n")]);
+        let clean = json_text(&c.call("workspace_status", args.clone()).await);
+        assert_eq!(clean["behind"], true, "{clean}");
+        assert_eq!(clean["draft_commit"], "fedcba9");
+        assert!(clean["next"].as_str().unwrap().contains("Call sync"));
+
+        std::fs::write(&readme, "mine\n").unwrap();
+        let both = json_text(&c.call("workspace_status", args.clone()).await);
+        let next = both["next"].as_str().unwrap();
+        assert!(next.contains("Ask the person which to keep"), "{next}");
+        let refused = c
+            .call(
+                "save",
+                json!({ "app": "tracker", "request_id": "save-key-1" }),
+            )
+            .await;
+        let t = reason(&refused);
+        assert!(t.contains("save_parent_mismatch"), "{t}");
+        assert!(
+            t.contains("discards this unsaved edit") || t.contains("M README.md"),
+            "{t}"
+        );
+        assert!(t.contains("request_id: save-key-1"), "{t}");
+
+        std::fs::write(&readme, "hello\n").unwrap();
+        let synced = json_text(&c.call("save", args).await);
+        assert_eq!(synced["status"], "synced");
+        assert!(synced["next"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing to save"));
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), "theirs\n");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_stops_its_commands_in_the_workspace() {
+        let mock = start_mock().await;
+        let dir = TempDir::new().unwrap();
+        let ssh = helper_ssh(dir.path(), &mock);
+        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
+        c.call("app_open", json!({ "app": "tracker" })).await;
+        let slow = |name: &str| format!("echo $$ > ../{name}.pid; exec sleep 60");
+        std::fs::write(
+            dir.path().join("repo/devbox.toml"),
+            format!(
+                "[[check]]\nname = \"slow\"\ncommand = \"{}\"\n",
+                slow("check")
+            ),
+        )
+        .unwrap();
+
+        for (tool, args) in [
+            (
+                "run_command",
+                json!({ "app": "tracker", "command": slow("run_command") }),
+            ),
+            ("check", json!({ "app": "tracker" })),
+        ] {
+            c.send(json!({
+                "jsonrpc": "2.0", "id": tool, "method": "tools/call",
+                "params": { "name": tool, "arguments": args },
+            }))
+            .await;
+            let pid = pid_from(&dir.path().join(format!("{tool}.pid"))).await;
+            c.send(json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": tool, "reason": "user stopped it" },
+            }))
+            .await;
+            assert!(wait_gone(pid).await, "{tool} still runs");
+        }
+        // No answer for a cancelled request: the next message is the ping's.
+        let ping = c.request("ping", json!({})).await;
+        assert_eq!(ping["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn one_slow_app_does_not_hold_up_another() {
+        let mock = start_mock().await;
+        let dir = TempDir::new().unwrap();
+        let ssh = helper_ssh(dir.path(), &mock);
+        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
+        for app in ["slow", "tracker"] {
+            c.send(json!({
+                "jsonrpc": "2.0", "id": app, "method": "tools/call",
+                "params": { "name": "app_open", "arguments": { "app": app } },
+            }))
+            .await;
+        }
+        assert_eq!(c.next_message().await["id"], "tracker");
+        assert_eq!(c.next_message().await["id"], "slow");
+    }
+
+    #[tokio::test]
+    async fn previews_get_a_local_url_and_screenshots_an_image() {
+        let mock = start_mock().await;
+        for (tool, args, result) in [
+            (
+                "preview",
+                json!({ "app": "tracker", "action": "start" }),
+                json!({ "kind": "preview", "running": true, "healthy": true, "port": 5173 }),
+            ),
+            (
+                "screenshot",
+                json!({ "app": "tracker" }),
+                json!({
+                    "kind": "screenshot", "mime": "image/png", "data_b64": "iVBORw0KGgo=",
+                    "width": 800, "height": 600, "page_errors": ["GET /api/items 500"],
+                }),
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let ssh = canned_ssh(dir.path(), 1, result);
+            let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
+            c.call("app_open", json!({ "app": "tracker" })).await;
+            let r = c.call(tool, args).await;
+            assert_eq!(r["isError"], false, "{}", text(&r));
+            if tool == "preview" {
+                let url = json_text(&r)["url"].as_str().unwrap().to_string();
+                assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+            } else {
+                assert_eq!(r["content"][0]["type"], "image");
+                assert_eq!(r["content"][0]["mimeType"], "image/png");
+                assert_eq!(r["content"][0]["data"], "iVBORw0KGgo=");
+                assert!(text(&r).contains("GET /api/items 500"));
+            }
+        }
     }
 
     #[tokio::test]
     async fn chats_sharing_one_process_never_share_an_open_app() {
         let mock = start_mock().await;
         let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
+        let ssh = helper_ssh(dir.path(), &mock);
         let (mut c, _server, adapter) = start(dir.path(), &mock, ssh);
         let (chat_a, chat_b) = ("ses_chat_a", "ses_chat_b");
 
@@ -673,7 +785,6 @@ mod with_fake_ssh {
             .await
             .unwrap();
         assert_ne!(pid_b, pid_a);
-        assert!(ssh_log(dir.path()).contains(&format!("session={TAKE_OVER_SESSION_ID} ")));
         assert_eq!(
             adapter
                 .session_pid_in(&opencode_chat(chat_a), "tracker")
@@ -691,13 +802,13 @@ mod with_fake_ssh {
             .await;
         assert!(reason(&write_a).contains("writer_session_replaced"));
         assert_eq!(starts(dir.path()), 2, "only B's child started since");
-        assert!(!ssh_log(dir.path()).contains(r#""op":"write""#));
+        assert!(!dir.path().join("repo/a.txt").exists());
 
         let read_b = c
             .call_in(
                 chat_b,
                 "read_file",
-                json!({ "app": "tracker", "path": "b.txt" }),
+                json!({ "app": "tracker", "path": "README.md" }),
             )
             .await;
         assert_eq!(read_b["isError"], false, "{}", text(&read_b));
@@ -738,7 +849,7 @@ mod with_fake_ssh {
     async fn a_workspace_tool_for_an_unopened_app_fails_and_starts_nothing() {
         let mock = start_mock().await;
         let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
+        let ssh = helper_ssh(dir.path(), &mock);
         let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
 
         // Known to the adapter through app_status, but still not opened.
@@ -754,149 +865,8 @@ mod with_fake_ssh {
             assert_eq!(r["isError"], true, "{tool}");
             assert!(text(&r).contains("app_open"), "{}", text(&r));
         }
-        assert!(ssh_log(dir.path()).is_empty(), "no SSH child may start");
+        assert_eq!(starts(dir.path()), 0, "no SSH child may start");
         assert!(mock.state.open_requests.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn open_then_read_edit_preview_screenshot_and_bounded_text() {
-        let mock = start_mock().await;
-        let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
-        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
-
-        let open = c.call("app_open", json!({ "app": "tracker" })).await;
-        assert_eq!(open["isError"], false, "{}", text(&open));
-        let v = json_text(&open);
-        assert_eq!(v["base_commit"], "c0ffee1");
-        assert!(
-            !text(&open).contains(SESSION_ID),
-            "session ID stays private"
-        );
-        assert_eq!(
-            mock.state.cert_session_headers.lock().unwrap().as_slice(),
-            &[Some(SESSION_ID.to_string())]
-        );
-        assert!(ssh_log(dir.path()).contains(&format!("session={SESSION_ID} url={}", mock.url)));
-
-        let read = c
-            .call(
-                "read_file",
-                json!({ "app": "tracker", "path": "src/App.tsx" }),
-            )
-            .await;
-        let v = json_text(&read);
-        assert_eq!(v["revision"], "sha256:r1");
-        assert_eq!(v["content"], "hello from src/App.tsx");
-
-        // The app ID resolves to the same open app.
-        let by_id = c
-            .call("read_file", json!({ "app": APP_ID, "path": "b.txt" }))
-            .await;
-        assert_eq!(by_id["isError"], false);
-
-        let edit = c
-            .call(
-                "edit_file",
-                json!({
-                    "app": "tracker",
-                    "path": "src/App.tsx",
-                    "expected_revision": "sha256:r1",
-                    "edits": [{ "old": "hello", "new": "hi" }],
-                }),
-            )
-            .await;
-        let v = json_text(&edit);
-        assert_eq!(v["revision"], "sha256:r2");
-        assert_eq!(v["replacements"], 1);
-        assert!(ssh_log(dir.path())
-            .contains(r#""edits":[{"old":"hello","new":"hi","replace_all":false}]"#));
-
-        let stale = c
-            .call(
-                "edit_file",
-                json!({
-                    "app": "tracker",
-                    "path": "src/App.tsx",
-                    "expected_revision": "sha256:old",
-                    "edits": [{ "old": "a", "new": "b" }],
-                }),
-            )
-            .await;
-        assert_eq!(stale["isError"], true);
-        assert!(text(&stale).contains("revision_mismatch"));
-
-        let outside = c
-            .call(
-                "read_file",
-                json!({ "app": "tracker", "path": "../etc/passwd" }),
-            )
-            .await;
-        assert_eq!(outside["isError"], true);
-        assert!(text(&outside).contains("path_outside_project"));
-
-        let preview = c
-            .call("preview", json!({ "app": "tracker", "action": "start" }))
-            .await;
-        let v = json_text(&preview);
-        assert!(v["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
-
-        let shot = c.call("screenshot", json!({ "app": "tracker" })).await;
-        assert_eq!(shot["isError"], false);
-        let content = shot["content"].as_array().unwrap();
-        assert_eq!(content[0]["type"], "image");
-        assert_eq!(content[0]["mimeType"], "image/png");
-        assert_eq!(content[0]["data"], "iVBORw0KGgo=");
-        assert!(text(&shot).contains("GET /api/items 500"));
-
-        let big = c
-            .call("read_file", json!({ "app": "tracker", "path": "big.txt" }))
-            .await;
-        let t = text(&big);
-        assert!(t.len() <= MAX_TOOL_TEXT_BYTES, "{} bytes", t.len());
-        let v: Value = serde_json::from_str(&t).unwrap();
-        assert_eq!(v["truncated"], true);
-    }
-
-    #[tokio::test]
-    async fn cancelled_notification_sends_cancel_for_an_in_flight_run() {
-        let mock = start_mock().await;
-        let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh_with(dir.path(), &[("FAKE_RUN_SECS", "5")]);
-        let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
-        let open = c.call("app_open", json!({ "app": "tracker" })).await;
-        assert_eq!(open["isError"], false, "{}", text(&open));
-
-        c.send(json!({
-            "jsonrpc": "2.0", "id": "run-1", "method": "tools/call",
-            "params": { "name": "run_command", "arguments": { "app": "tracker", "command": "npm test" } },
-        }))
-        .await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        c.send(json!({
-            "jsonrpc": "2.0", "method": "notifications/cancelled",
-            "params": { "requestId": "run-1", "reason": "user stopped it" },
-        }))
-        .await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-
-        let log = ssh_log(dir.path());
-        let run_line = log.lines().find(|l| l.contains(r#""op":"run""#)).unwrap();
-        let run_id: String = run_line
-            .split(r#""id":"#)
-            .nth(1)
-            .unwrap()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        assert!(
-            log.contains(&format!(r#""op":"cancel","target":{run_id}"#)),
-            "{log}"
-        );
-
-        // No answer for the cancelled request: the next message is the ping's.
-        let ping = c.request("ping", json!({})).await;
-        assert_eq!(ping["result"], json!({}));
     }
 
     #[tokio::test]
@@ -904,14 +874,14 @@ mod with_fake_ssh {
         let mock = start_mock().await;
         mock.state.writer_active.store(true, Ordering::SeqCst);
         let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
+        let ssh = helper_ssh(dir.path(), &mock);
         let (mut c, _server, _adapter) = start(dir.path(), &mock, ssh);
 
         let refused = c.call("app_open", json!({ "app": "tracker" })).await;
         assert_eq!(refused["isError"], true);
         assert!(text(&refused).contains("writer_session_active"));
         assert!(text(&refused).contains("take_over"));
-        assert!(ssh_log(dir.path()).is_empty());
+        assert_eq!(starts(dir.path()), 0);
 
         let taken = c
             .call("app_open", json!({ "app": "tracker", "take_over": true }))
@@ -928,34 +898,10 @@ mod with_fake_ssh {
     }
 
     #[tokio::test]
-    async fn app_stop_saves_stops_with_the_tree_digest_and_forgets_the_app() {
-        let mock = start_mock().await;
-        let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
-        let (mut c, _server, adapter) = start(dir.path(), &mock, ssh);
-        c.call("app_open", json!({ "app": "tracker" })).await;
-        let pid = adapter.session_pid("tracker").await.unwrap();
-
-        let stop = c.call("app_stop", json!({ "app": "tracker" })).await;
-        assert_eq!(stop["isError"], false, "{}", text(&stop));
-        let v = json_text(&stop);
-        assert_eq!(v["unsaved_work"], false);
-        assert_eq!(v["saved"]["commit"], "abc1234def");
-        let stops = mock.state.stop_requests.lock().unwrap().clone();
-        assert_eq!(stops[0].tree_digest.as_deref(), Some("sha256:t1"));
-        assert!(wait_gone(pid).await);
-
-        let after = c
-            .call("read_file", json!({ "app": "tracker", "path": "a.txt" }))
-            .await;
-        assert_eq!(after["isError"], true);
-    }
-
-    #[tokio::test]
     async fn stdin_eof_closes_every_session() {
         let mock = start_mock().await;
         let dir = TempDir::new().unwrap();
-        let ssh = fake_ssh(dir.path());
+        let ssh = helper_ssh(dir.path(), &mock);
         let (mut c, server, adapter) = start(dir.path(), &mock, ssh);
         let open = c.call("app_open", json!({ "app": "tracker" })).await;
         assert_eq!(open["isError"], false, "{}", text(&open));

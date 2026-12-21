@@ -3,7 +3,6 @@
 //! ```toml
 //! [preview]
 //! command = "pnpm --dir frontend dev --host 127.0.0.1 --port 5173 --strictPort"
-//! port = 5173          # default 5173
 //! health_path = "/"    # default "/"
 //!
 //! [screenshot]
@@ -15,13 +14,14 @@
 //! timeout_secs = 300   # optional, default 120, at most 900
 //! ```
 //!
-//! Unknown keys are ignored so templates can add settings before the helper reads them.
+//! The preview must listen on port 5173 (`$PORT`): the tunnel to the person's browser goes
+//! there. Unknown keys are ignored so templates can add settings before the helper reads them.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use agent_devbox_protocol::{ToolError, PREVIEW_PORT, PROJECT_CONFIG_PATH};
+use agent_devbox_protocol::{ToolError, PROJECT_CONFIG_PATH};
 use serde::Deserialize;
 
 use crate::files::resolve;
@@ -47,8 +47,6 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PreviewConfig {
     pub command: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
     #[serde(default = "default_health_path")]
     pub health_path: String,
 }
@@ -65,10 +63,6 @@ pub struct CheckConfig {
     pub command: String,
     #[serde(default)]
     pub timeout_secs: Option<u32>,
-}
-
-fn default_port() -> u16 {
-    PREVIEW_PORT
 }
 
 fn default_health_path() -> String {
@@ -88,9 +82,6 @@ impl ProjectConfig {
         };
         if preview.command.trim().is_empty() {
             return Err("[preview] command is empty".into());
-        }
-        if preview.port == 0 {
-            return Err("[preview] port must be between 1 and 65535".into());
         }
         if !preview.health_path.starts_with('/')
             || preview
@@ -148,14 +139,6 @@ impl ProjectConfig {
         }
         Ok(&self.checks)
     }
-
-    /// The configured preview port, or the default when the section is absent or invalid.
-    pub fn preview_port(&self) -> u16 {
-        self.preview()
-            .ok()
-            .flatten()
-            .map_or(PREVIEW_PORT, |p| p.port)
-    }
 }
 
 /// The error for a `devbox.toml` problem.
@@ -208,7 +191,6 @@ mod tests {
         )
         .unwrap();
         let preview = cfg.preview.as_ref().unwrap();
-        assert_eq!(preview.port, PREVIEW_PORT);
         assert_eq!(preview.health_path, "/");
         assert_eq!(cfg.checks.len(), 2);
         assert_eq!(cfg.checks[0].timeout_secs, Some(300));
@@ -218,8 +200,7 @@ mod tests {
     #[test]
     fn malformed_files_name_the_problem() {
         for (raw, needle) in [
-            ("[preview]\nport = 3000\n", "command"),
-            ("[preview]\ncommand = \"x\"\nport = 70000\n", "port"),
+            ("[preview]\nhealth_path = \"/\"\n", "command"),
             ("[preview]\ncommand = \"x\"\nhealth_path = \"health\"\n", "health_path"),
             ("[[check]]\nname = \"a\"\ncommand = \"\"\n", "command is empty"),
             ("[[check]]\nname = \"dependencies\"\ncommand = \"x\"\n", "reserved"),
@@ -258,7 +239,7 @@ mod tests {
     fn load_reports_invalid_input_and_tolerates_absence() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(load(tmp.path()).unwrap(), ProjectConfig::default());
-        fs::write(tmp.path().join("devbox.toml"), "[preview]\nport = \"x\"\n").unwrap();
+        fs::write(tmp.path().join("devbox.toml"), "[preview]\ncommand = 1\n").unwrap();
         let err = load(tmp.path()).unwrap_err();
         assert_eq!(err.reason, "invalid_input");
         assert!(err.message.starts_with("devbox.toml:"));

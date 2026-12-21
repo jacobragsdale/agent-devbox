@@ -24,15 +24,15 @@ use serde_json::json;
 use crate::api_routes::{
     bring_up_workspace, check_env_access_or_err, map_store_err, require_pod_workspace, ApiState,
 };
-use crate::apps::disks::{held_view, release_held};
+use crate::apps::disks::{held_view, release_held, stop_from_pod};
 use crate::apps::overview::{app_summary, build_app_status, release_overview};
 use crate::apps::save::{
     digest_of_files, frozen_files_for_app, in_draft_history, process_failpoint, read_commit_files,
     recover_app_operations, restore_app, save_for_workspace,
 };
 use crate::apps::session::{
-    clear_writer_session, extend_for_activity, issued_for, new_session_id, same_session,
-    session_expiry,
+    clear_writer_session, extend_for_activity, issued_for, new_session_id, presented_session,
+    require_live_session, same_session, session_expiry,
 };
 use crate::apps::store::{
     op_kinds, slug_reservation_key, AppRecord, EditorSessionRecord, NewOperation, OperationRecord,
@@ -363,6 +363,7 @@ async fn resume_create(
         .provision_repo(&ProvisionRepo {
             app_id: input.app_id.clone(),
             slug: input.slug.clone(),
+            env_id: input.env_id.clone(),
             description: input.name.clone(),
         })
         .await
@@ -431,12 +432,12 @@ async fn resume_create(
         .map_err(source_err)?
     {
         RefAdvance::Advanced | RefAdvance::AlreadyAt => {}
-        RefAdvance::Conflict { actual } => {
+        moved @ (RefAdvance::Conflict { .. } | RefAdvance::NotFastForward) => {
             return Err(ApiError::internal(format!(
                 "the new repository {} already has a different `{DRAFT_BRANCH}` branch",
                 repo.full_name
             ))
-            .with_details(json!({ "actual": actual, "expected": commit })));
+            .with_details(json!({ "actual": format!("{moved:?}"), "expected": commit })));
         }
     }
 
@@ -770,41 +771,31 @@ pub async fn open_app(
     })
 }
 
-/// `POST /api/v1/apps/{app}/stop`, with an optional `PodStopRequest`: while the workspace
-/// runs, a tree digest equal to the saved draft's marks the disk clean, any other digest
-/// dirty, as a pod stop does. Once it is stopped a digest is ignored: nothing can then have
-/// read the disk, and a clean mark lets the disk be disposed of.
+/// `POST /api/v1/apps/{app}/stop`: while the workspace runs, a tree digest equal to the
+/// saved draft's marks the disk clean, any other digest dirty, as a pod stop does. Once it
+/// is stopped a digest is ignored: nothing can then have read the disk, and a clean mark
+/// lets the disk be disposed of. A chat that names its writer session may stop the app only
+/// while that session is the live one; a stop that names none is the owner's own.
 async fn app_stop_handler(
     State(state): State<ApiState>,
     axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(key): Path<String>,
-    body: bytes::Bytes,
+    headers: HeaderMap,
+    stop: Option<Json<PodStopRequest>>,
 ) -> ApiResult<AppStatus> {
-    let stop: PodStopRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        PodStopRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::invalid_input(format!("invalid stop request: {e}")))?
-    };
     let app = load_owned_app(&state, &caller, &key).await?;
+    if presented_session(&headers).is_some() {
+        require_live_session(&state, &app, &headers)?;
+    }
     if let Some(ws) = state
         .store
         .get_app_workspace(&app.id)
         .await
         .map_err(map_store_err)?
+        .filter(|ws| ws.desired_state == WorkspaceDesiredState::Running)
     {
-        let running = ws.desired_state == WorkspaceDesiredState::Running;
-        if running {
-            crate::apps::disks::stop_from_pod(&state, &ws, Some(stop)).await?;
-        } else if stop.tree_digest.is_some() {
-            tracing::info!(workspace_id = %ws.id, "tree digest for a stopped app workspace ignored");
-        }
-        if running {
-            state.notify_tunnel_revoke(&ws.id, "app stopped").await;
-            if let Err(err) = state.runtime.scale_to_zero(&ws).await {
-                tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero returned error");
-            }
-        }
+        let report = stop.map(|Json(r)| r).unwrap_or_default();
+        stop_from_pod(&state, &ws, "app stopped", report).await?;
     }
     clear_writer_session(&state, &app.id).await?;
     state

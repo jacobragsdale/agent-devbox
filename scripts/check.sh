@@ -1,89 +1,95 @@
 #!/usr/bin/env bash
+# Every check a change must pass; CI runs this script. A check whose tool is missing on this
+# machine is reported and skipped, except in CI, where it fails.
 set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$REPO_ROOT"
+missing() {
+  if [[ -n "${CI:-}" ]]; then
+    echo "ERROR: $1 missing; CI must run every check" >&2
+    exit 1
+  fi
+  echo "    SKIPPED: $1 missing."
+}
 
-echo "==> cargo fmt --all --check"
-cargo fmt --all --check
-
-echo "==> cargo clippy (workspace, -D warnings)"
-CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
-
-echo "==> cargo test (workspace)"
-CARGO_BUILD_JOBS=2 cargo test --locked --workspace -- --test-threads=4
-
-echo "==> public-repo hygiene check"
-HYGIENE_HITS=0
-# Scan non-target, non-.git text files for real secret formats.
-SECRET_REGEX='(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{32,}|ap_(pub|read)_[A-Za-z0-9]{16,})'
-if git grep --untracked -IlE -e "$SECRET_REGEX" --; then
-  echo "ERROR: Potential secret token found in repository files." >&2
-  HYGIENE_HITS=1
-fi
-
-# Check for PEM/OpenSSH private key headers followed by key body markers.
-KEY_REGEX='-----BEGIN ((RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY( BLOCK)?-----'
-if git grep --untracked -IlE -e "$KEY_REGEX" --; then
-  echo "ERROR: Potential private key material found in repository files." >&2
-  HYGIENE_HITS=1
-fi
-
-if [[ "$HYGIENE_HITS" -ne 0 ]]; then
+echo "==> public-repo hygiene"
+SECRETS='(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9]{32,}|ap_(pub|read)_[A-Za-z0-9]{16,})'
+KEYS='-----BEGIN ((RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY( BLOCK)?-----'
+if git grep --untracked -IlE -e "$SECRETS" -e "$KEYS" --; then
+  echo "ERROR: the files above may hold a secret token or a private key" >&2
   exit 1
 fi
-echo "    hygiene check passed."
 
-echo "==> pipeline rules (build job holds no credentials)"
+echo "==> pipeline rules"
 python3 scripts/pipeline-check.py
 
-echo "==> backup script copies match"
-cmp deploy/backup/backup.sh deploy/helm/agent-devbox/files/backup.sh
-
 echo "==> shellcheck"
-if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/*.sh deploy/backup/*.sh pipeline/*.sh pipeline/recipe/*.sh
+if command -v shellcheck >/dev/null; then
+  git grep --untracked -lz '' -- '*.sh' | xargs -0 shellcheck -x
 else
-  echo "    shellcheck not installed; skipping."
+  missing shellcheck
 fi
 
-echo "==> helm lint deploy/helm/agent-devbox"
-if [[ -d deploy/helm/agent-devbox ]]; then
-  if command -v helm >/dev/null 2>&1; then
-    chart=deploy/helm/agent-devbox
-    helm lint "$chart"
-    helm template test "$chart" --set 'network.internalPypiCidrs[0]=10.20.30.0/24' \
-      --set api.storageClass=example --set api.rwoPod=true \
-      --set api.skillFetcherUrl=https://plugins.example.com --set api.skillAudience=example >/dev/null
-    for cidr in 169.254.169.254/32 168.0.0.0/7 0.0.0.0/0; do
-      if output=$(helm template test "$chart" --set "network.internalPypiCidrs[0]=$cidr" 2>&1) ||
-        ! grep -Eq 'egress (includes IMDS|requires a specific IPv4 CIDR)' <<<"$output"; then
-        echo "ERROR: unexpected egress validation result for $cidr" >&2
-        exit 1
-      fi
-    done
-    for values in "$chart"/ci/apps-*-values.yaml; do
-      helm lint "$chart" -f "$values" >/dev/null
-      helm template test "$chart" -f "$values" >/dev/null
-    done
-    helm template test "$chart" --set apps.backup.enabled=true \
-      --set 'apps.backup.databaseEgress.cidrs[0]=10.60.0.10/32' >/dev/null
-    if output=$(helm template test "$chart" -f "$chart/ci/apps-traefik-values.yaml" \
-      --set apps.domains.prod=apps.contoso.internal 2>&1) ||
-      ! grep -q 'app origins need a different registrable domain' <<<"$output"; then
-      echo "ERROR: an app domain inside the management site was not rejected" >&2
-      exit 1
-    fi
-    if helm template test "$chart" -f "$chart/ci/apps-traefik-values.yaml" \
-      --set apps.gateway.podLabel= >/dev/null 2>&1; then
-      echo "ERROR: an empty gateway pod label was not rejected" >&2
-      exit 1
-    fi
-  else
-    echo "    helm not installed; skipping."
+echo "==> helm lint and template"
+chart=deploy/helm/agent-devbox
+rendered() { helm template test "$chart" "$@"; }
+# The chart must fail, for the reason given first.
+refused() {
+  local why="$1" output
+  shift
+  if output="$(rendered "$@" 2>&1)" || ! grep -Eq "$why" <<<"$output"; then
+    echo "ERROR: the chart did not refuse '$*' with '$why'" >&2
+    exit 1
   fi
+}
+if command -v helm >/dev/null; then
+  helm lint "$chart"
+  rendered --set api.storageClass=example --set api.rwoPod=true \
+    --set api.skillFetcherUrl=https://plugins.example.com --set api.skillAudience=example >/dev/null
+  for values in "$chart"/ci/*.yaml; do
+    helm lint "$chart" -f "$values"
+    rendered -f "$values" >/dev/null
+  done
+  for cidr in 169.254.169.254/32 168.0.0.0/7 0.0.0.0/0; do
+    refused 'egress (includes IMDS|requires a specific IPv4 CIDR)' --set "network.internalPypiCidrs[0]=$cidr"
+  done
+  apps=(-f "$chart/ci/apps-traefik-values.yaml")
+  refused 'app origins need a different registrable domain' "${apps[@]}" --set apps.domains.prod=apps.contoso.internal
+  refused 'apps.gateway.podLabel must be key=value' "${apps[@]}" --set apps.gateway.podLabel=
+  refused 'secretMiddleware is empty' "${apps[@]}" --set apps.gateway.traefik.secretMiddleware=
 else
-  echo "    deploy/helm/agent-devbox not present yet; skipping."
+  missing helm
+fi
+
+echo "==> cargo fmt and clippy"
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+
+if [[ -z "${TEST_DATABASE_URL:-}" ]]; then
+  echo "==> disposable PostgreSQL (TEST_DATABASE_URL is not set)"
+  postgres="agent-devbox-check-$$-$RANDOM"
+  trap 'docker rm --force --volumes "$postgres" >/dev/null' EXIT
+  docker run --detach --name "$postgres" --env POSTGRES_PASSWORD=check \
+    --publish 127.0.0.1::5432 postgres:16-alpine >/dev/null
+  # Over TCP: while the image initializes, its server listens on the socket only.
+  for _ in {1..60}; do
+    if docker exec "$postgres" pg_isready --quiet --host 127.0.0.1; then break; fi
+    sleep 1
+  done
+  TEST_DATABASE_URL="postgres://postgres:check@$(docker port "$postgres" 5432/tcp)/postgres"
+  export TEST_DATABASE_URL
+fi
+
+echo "==> cargo test"
+cargo test --locked --workspace -- --test-threads=4
+
+echo "==> server with Kerberos"
+if printf '#include <gssapi/gssapi.h>' | cc -E - >/dev/null 2>&1; then
+  cargo clippy --locked -p agent-devbox-server --features kerberos --all-targets -- -D warnings
+  cargo test --locked -p agent-devbox-server --features kerberos -- --test-threads=4
+else
+  missing "krb5 headers (libkrb5-dev)"
 fi
 
 echo "==> all checks passed."

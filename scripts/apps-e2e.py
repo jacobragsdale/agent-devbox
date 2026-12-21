@@ -14,8 +14,8 @@ What runs:
   ticket with the chat's writer session exactly as `agent-devbox ssh-proxy` does (refusing like ssh
   when the API refuses), then execs the local workspace-ctl tool-server with the pod's environment.
 - A stand-in deployer (StandInDeployer below) that calls the real /deployer/v1/{target} routes with
-  each target's token, sending what agent-devbox-deployer sends. The real agent-devbox-deployer runs
-  in s9 with --dry-run --dry-run-empty-cluster --once --artifact-source dir for both targets.
+  each target's token, sending what agent-devbox-deployer sends. The real one runs in
+  scripts/apps-cluster-e2e.py.
 - Builds: by default the server's build command is the real pipeline/local-build.sh (behind a
   recorder that writes the names of the variables the build received) on one bounded buildx builder,
   adb-apps-e2e-builder (4 GiB, 2 CPUs; it pulls base images and packages from public registries).
@@ -165,18 +165,6 @@ def set_cookies(hdrs):
 
 def cookie_named(hdrs, name):
     return next((c for c in set_cookies(hdrs) if c.startswith(name + "=")), None)
-
-
-def json_stream(text):
-    """Every JSON value in `text`, one after another (the deployer prints them pretty)."""
-    decoder, out, i = json.JSONDecoder(), [], 0
-    while True:
-        while i < len(text) and text[i] not in "{[":
-            i += 1
-        if i >= len(text):
-            return out
-        value, i = decoder.raw_decode(text, i)
-        out.append(value)
 
 
 def git_blob_sha(data):
@@ -368,6 +356,9 @@ class Mcp:
         self.replies = queue.Queue()
         self.next_id = 1
         threading.Thread(target=self._read, daemon=True).start()
+        self.init = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                "clientInfo": {"name": "apps-e2e", "version": "1"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def _read(self):
         for line in self.proc.stdout:
@@ -439,13 +430,13 @@ def one_label_under(host, domain):
 
 class StandInDeployer:
     """Calls /deployer/v1/{target}/desired|built|observed as agent-devbox-deployer does
-    (crates/deployer/src/runner.rs run_pass): fetch desired; on dev, import pending builds from the
+    (crates/deployer/src/runner.rs): fetch desired; on dev, import pending builds from the
     LocalHost builds directory with the checks of artifacts.rs (DirArtifacts status.json, then
     verify_evidence: bound fields, a non-empty passing check list, image.tar SHA-256) and report the
     pushed manifest digest; converge an in-memory set of Deployments with the rules of converge.rs
     plan() (removal only for an explicit `absent`, an expired review or a prod release replaced by
     the app's winner; a request below the app's highest stamp is refused; an app or release the
-    answer does not name is left as it is; more than five running removals delete nothing); then
+    answer does not name is left as it is; at most five running removals in one pass); then
     report every Deployment it holds, a paused one (replicas 0) as `stopped`. Its Deployments are
     ready at once, so a prod switch completes in one pass."""
 
@@ -562,10 +553,12 @@ class StandInDeployer:
                         elif n in mine:
                             deletes.append((app, n))
                         continue
+                    if not e.get("image_digest"):
+                        continue
                     why = self.floor_refusal(e, mine)
                     if why:
                         refused.append(f"app-{app}-r{n}: {why}")
-                    elif e.get("image_digest"):
+                    else:
                         self.stamp(app, e)
                 continue
             candidates = [e for e in entries if e["state"] != "absent"]
@@ -592,10 +585,10 @@ class StandInDeployer:
                     replaced.add((app, n))
         running = [k for k in deletes if k not in replaced and self.objects[k]["desired"] == "serve"]
         if len(running) > 5:
-            refused.append(f"this pass would remove {len(running)} running Deployments; nothing was deleted")
-            deletes = []
+            refused.append(f"{len(running) - 5} running Deployments wait for a later pass to be removed")
         for key in deletes:
-            self.objects.pop(key, None)
+            if key not in running[5:]:
+                self.objects.pop(key, None)
         return refused
 
     def observed(self):
@@ -635,7 +628,6 @@ class Lab:
         self.opts = opts
         self.real_build = not opts.skip_build
         self.build_mode = "real" if self.real_build else "stand-in"
-        self.gateway_mode = None
         self.bin = SCRATCH / "bin"
         self.logs = SCRATCH / "logs"
         self.secrets = SCRATCH / "secrets"
@@ -650,6 +642,7 @@ class Lab:
         self.pg_port = None
         self.pg_password = secrets.token_hex(16)
         self.jwt_secret = secrets.token_hex(32)
+        self.ticket_secret = secrets.token_hex(32)
         self.internal_secret = secrets.token_hex(32)
         self.gateway_secret = secrets.token_hex(32)
         self.created_builder = False
@@ -671,8 +664,7 @@ class Lab:
         env = dict(os.environ, CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "2"))
         sp.run(["cargo", "build", "--locked", "--workspace", "--bins"], cwd=ROOT, env=env, check=True)
         for d in [self.bin, self.logs, self.secrets, self.source, self.runtime, self.home / ".ssh",
-                  self.backups, self.docker_config, SCRATCH / "ws", SCRATCH / "cli", SCRATCH / "deployer-work",
-                  SCRATCH / "tmp"]:
+                  self.backups, self.docker_config, SCRATCH / "ws", SCRATCH / "cli", SCRATCH / "tmp"]:
             d.mkdir(parents=True, exist_ok=True)
         for name in ["agent-devbox", "agent-devbox-server", "agent-devbox-pod", "agent-devbox-deployer"]:
             shutil.copy2(target / name, self.bin / name)
@@ -737,7 +729,8 @@ class Lab:
     def start_server(self, failpoint=None):
         expect(self.server is None or self.server.poll() is not None, "a server is already running")
         env = self.base_env()
-        env.update(ADB_JWT_SECRET=self.jwt_secret, ADB_INTERNAL_SECRET=self.internal_secret,
+        env.update(ADB_JWT_SECRET=self.jwt_secret, ADB_TICKET_SECRET=self.ticket_secret,
+                   ADB_INTERNAL_SECRET=self.internal_secret,
                    RUST_LOG="info", TMPDIR=str(SCRATCH / "tmp"),
                    # Decoys: the first must reach the build, the second must not.
                    ADB_BUILD_E2E_MARK="1", ADB_E2E_NOT_FOR_BUILDS="1")
@@ -764,12 +757,9 @@ class Lab:
             "--tunnel-public-ws-url", f"ws://127.0.0.1:{self.port}/api/v1/tunnel/ws",
             "--api-internal-url", self.url, "--tunnel-internal-url", self.url, *self.extra_server_args,
         ]
-        if self.gateway_mode:
-            args += ["--gateway-unauthenticated", self.gateway_mode]
         self.server_starts += 1
         log = open(self.logs / "server.log", "ab")
-        log.write(f"\n=== start {self.server_starts} failpoint={failpoint} build={self.build_mode} "
-                  f"gateway={self.gateway_mode} ===\n".encode())
+        log.write(f"\n=== start {self.server_starts} failpoint={failpoint} build={self.build_mode} ===\n".encode())
         log.flush()
         self.server = sp.Popen([str(a) for a in args], stdout=log, stderr=sp.STDOUT, env=env, cwd=SCRATCH)
         self.save_pids()
@@ -1075,15 +1065,17 @@ def create_app(lab, term, name, slug):
     return data
 
 
-def open_cli(lab, term, slug, *extra):
-    data = lab.cli_ok(BOB, term, "app", "open", slug, *extra)
-    return data["workspace"]["id"], data
+def chat(lab, term):
+    """The MCP server of this terminal's chat; it keeps the writer session between calls."""
+    chats = STATE.setdefault("chats", {})
+    if term not in chats:
+        chats[term] = Mcp(lab, BOB, term)
+    return chats[term]
 
 
-def hydrate(lab, ws):
-    code, out, err = lab.helper(ws, "app", "hydrate", "--json")
-    expect(code == 0, f"workspace-ctl app hydrate exited {code}: {out} {err[-300:]}")
-    return out
+def open_app(lab, term, slug, **extra):
+    """Opens the app in this terminal's chat, which fills the project, and returns the workspace."""
+    return chat(lab, term).ok("app_open", app=slug, **extra)["workspace"]["id"]
 
 
 def helper_status(lab, ws):
@@ -1112,13 +1104,9 @@ def unique_line(text):
 
 
 def s1_create_open_edit_save(lab, c):
-    mcp = Mcp(lab, BOB, "chat-1")
-    STATE["mcp1"] = mcp
-    init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                      "clientInfo": {"name": "apps-e2e", "version": "1"}})
-    mcp.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    mcp = STATE["mcp1"] = Mcp(lab, BOB, "chat-1")
     tools = {t["name"] for t in mcp.request("tools/list")["tools"]}
-    c.note(f"initialize: protocol {init['protocolVersion']}; tools/list: {len(tools)} tools")
+    c.note(f"initialize: protocol {mcp.init['protocolVersion']}; tools/list: {len(tools)} tools")
     expect(len(tools) == 32, f"tools/list has {len(tools)} tools, docs say 32: {sorted(tools)}")
     expect({"env_list", "env_check", "app_create", "app_open", "read_file", "edit_file", "save"} <= tools,
            f"tools/list lacks core tools: {tools}")
@@ -1134,8 +1122,7 @@ def s1_create_open_edit_save(lab, c):
     first = created["draft_commit"]
     c.note(f"app_create: {app['id']} slug {app['slug']} template {app['template']}@{app['template_version']} draft {first[:12]}")
     opened = mcp.ok("app_open", app="e2e-edit")
-    ws = opened["workspace"]["id"] if "workspace" in opened else opened.get("workspace_id")
-    expect(ws, f"app_open returned no workspace: {opened}")
+    ws = opened["workspace"]["id"]
     expect((lab.runtime / ws / "workspace_token").exists(), "the memory runtime wrote no workspace token")
     repo = lab.repo_id("e2e-edit")
     STATE.update(s1_app=app, s1_ws=ws, s1_repo=repo)
@@ -1233,9 +1220,8 @@ def s2_frozen_and_rejected(lab, c):
 def s3_crash_between_ref_and_db(lab, c):
     term = "crash"
     app = create_app(lab, term, "Crash check", "e2e-crash")["app"]
-    ws, _ = open_cli(lab, term, "e2e-crash")
+    ws = open_app(lab, term, "e2e-crash")
     repo = lab.repo_id("e2e-crash")
-    hydrate(lab, ws)
     target = lab.project(ws) / "PROJECT.md"
 
     def crash_save(text, request_id):
@@ -1296,55 +1282,50 @@ def s3_crash_between_ref_and_db(lab, c):
     expect(n2 == n, "a save after recovery added a commit for an unchanged tree")
 
 
-def session_ids(value, key=""):
-    """String values stored under a key that names a session ID, at any depth."""
-    if isinstance(value, dict):
-        for k, v in value.items():
-            yield from session_ids(v, k)
-    elif isinstance(value, list):
-        for v in value:
-            yield from session_ids(v, key)
-    elif isinstance(value, str) and ("session" in key.lower() or key.lower() == "id") and len(value) >= 8:
-        yield value
-
-
 def s4_one_writer(lab, c):
-    create_app(lab, "writer-a", "Writer check", "e2e-writer")
-    ws, _ = open_cli(lab, "writer-a", "e2e-writer")
+    app = create_app(lab, "writer-a", "Writer check", "e2e-writer")["app"]
+    ws = open_app(lab, "writer-a", "e2e-writer")
+    first_connection = int((SCRATCH / "logs" / "shim-pids").read_text().split()[-1])
     repo = lab.repo_id("e2e-writer")
     head = lab.git(repo, "rev-parse", "draft").stdout.strip()
-    code, out = lab.cli(BOB, "writer-b", "app", "open", "e2e-writer")
-    reason = reason_of(out)
-    c.note(f"second terminal app open: exit {code} reason {reason}")
-    expect(code == 5 and reason == "writer_session_active", f"second open: exit {code} {out}")
-    lab.cli_ok(BOB, "writer-b", "app", "open", "e2e-writer", "--take-over")
-    sessions = json.loads((SCRATCH / "cli" / "writer-b" / "apps" / "sessions.json").read_text())
-    ids = list(session_ids(sessions))
+    first, second = chat(lab, "writer-a"), chat(lab, "writer-b")
+    reason, text = second.call("app_open", app="e2e-writer")
+    c.note(f"second chat app_open: reason {reason}")
+    expect(reason == "writer_session_active", f"second open: {text}")
+    opened = second.ok("app_open", app="e2e-writer", take_over=True)
+    session = lab.psql(f"select editor_session_id from apps where id = '{app['id']}'")
     status = lab.cli_ok(BOB, "writer-b", "app", "status", "e2e-writer")
     _, raw_status, _ = lab.api(DANA, "GET", "/api/v1/apps/e2e-writer")
-    shown = json.dumps(status) + json.dumps(raw_status)
     holder = status.get("editor_session") or {}
-    c.note(f"second terminal app open --take-over: ok; status editor_session {holder}; "
-           f"stored session values found in status: {[i[:6] for i in ids if i in shown]}")
-    expect(ids and not any(i in shown for i in ids) and holder.get("holder_upn") == BOB and "id" not in holder,
-           f"status shows the writer session ID: {holder}")
+    c.note(f"second chat app_open take_over: ok; status editor_session {holder}")
+    expect(session and session not in json.dumps([opened, status, raw_status]) and holder.get("holder_upn") == BOB
+           and "id" not in holder, f"the writer session ID is shown: {holder}")
+    # The relay cuts the first chat's connection at the take-over; the shim has no relay.
+    os.kill(first_connection, signal.SIGKILL)
     target = lab.project(ws) / "PROJECT.md"
-    hydrate(lab, ws)
     target.write_text(target.read_text() + "\nWriter check.\n")
-    code, out = lab.cli(BOB, "writer-a", "app", "save", "e2e-writer", "--message", "stale writer")
-    reason = reason_of(out)
-    c.note(f"first terminal app save after the take-over: exit {code} reason {reason}")
-    expect(code != 0 and reason == "writer_session_replaced", f"stale save: exit {code} {out}")
+    # A read is sent again on a new connection, which the API refuses. A save sent before the
+    # adapter sees the cut could only answer that its outcome is unknown.
+    reason, text = first.call("workspace_status", app="e2e-writer")
+    c.note(f"first chat workspace_status after the take-over: reason {reason}")
+    expect(reason == "writer_session_replaced", f"stale status: {text}")
+    reason, text = first.call("save", app="e2e-writer", message="stale writer")
+    c.note(f"first chat save after the take-over: reason {reason}")
+    expect(reason == "writer_session_replaced", f"stale save: {text}")
     expect(lab.git(repo, "rev-parse", "draft").stdout.strip() == head, "the refused writer moved draft")
-    saved = lab.cli_ok(BOB, "writer-b", "app", "save", "e2e-writer", "--message", "new writer")
-    c.note(f"new writer app save: {saved['status']} {saved['commit'][:12]}")
+    reason, text = first.call("app_stop", app="e2e-writer")
+    running = lab.psql(f"select desired_state from workspaces where id = '{ws}'")
+    c.note(f"first chat app_stop after the take-over: reason {reason}; workspace {running}")
+    expect(reason == "writer_session_replaced" and running == "running", f"stale stop: {text}")
+    saved = second.ok("save", app="e2e-writer", message="new writer")
+    c.note(f"new writer save: {saved['status']} {saved['commit'][:12]}")
     expect(saved["status"] == "saved", f"new writer save: {saved}")
 
 
 def save_change(lab, term, slug, ws, text, message):
     target = lab.project(ws) / "PROJECT.md"
     target.write_text(target.read_text() + text)
-    return lab.cli_ok(BOB, term, "app", "save", slug, "--message", message)
+    return chat(lab, term).ok("save", app=slug, message=message)
 
 
 def release_view(lab, slug, number, term="rel"):
@@ -1414,7 +1395,7 @@ def check_build_env(lab, c, release_id):
     c.note(f"variables the build received: {names}")
     expect(not extra, f"the build received variables outside the allowed list: {extra}")
     expect("ADB_BUILD_E2E_MARK" in names and "ADB_E2E_NOT_FOR_BUILDS" not in names
-           and not {"ADB_JWT_SECRET", "ADB_INTERNAL_SECRET"} & set(names), "the build environment is not the allowed list")
+           and not {"ADB_JWT_SECRET", "ADB_TICKET_SECRET", "ADB_INTERNAL_SECRET"} & set(names), "the build environment is not the allowed list")
 
 
 def prod_entries(lab, app_id):
@@ -1425,19 +1406,20 @@ def portal_refusals(lab, c, url):
     """Posts that are not a browser navigation from the portal itself are refused."""
     local, cookie, token, hdrs = lab.portal_page(BOB, url)
     cid = url.rsplit("/", 1)[1]
+    bearer = {"Authorization": "Bearer " + secrets.token_urlsafe(24)}
     cases = [
-        ("no Sec-Fetch-* headers", {"Origin": PORTAL}),
-        ("Origin: null", {**BROWSER_POST, "Origin": "null"}),
-        ("a bearer token", {**BROWSER_POST, "Authorization": "Bearer " + secrets.token_urlsafe(24)}),
+        ("no Sec-Fetch-* headers", BOB, {"Origin": PORTAL}, 403),
+        ("Origin: null", BOB, {**BROWSER_POST, "Origin": "null"}, 403),
+        ("a bearer token for a sign-in", "", {**BROWSER_POST, **bearer}, 401),
     ]
-    for label, headers in cases:
-        status, _, raw = lab.portal_post(BOB, local, cookie, token, headers=headers)
+    for label, user, headers, want in cases:
+        status, _, raw = lab.portal_post(user, local, cookie, token, headers=headers)
         state = lab.cli_ok(BOB, "rel", "confirm", "status", cid)["state"]
         c.note(f"portal POST with {label}: HTTP {status}; confirmation {state}")
-        expect(status == 403 and state == "pending", f"portal POST with {label}: {status} {raw[:200]!r}")
-    status, _, _ = http("GET", local, headers={"X-Dev-User": BOB, "Authorization": "Bearer x"})
-    c.note(f"portal GET with a bearer token: HTTP {status}; GET Referrer-Policy {hdrs.get('Referrer-Policy')}")
-    expect(status == 403, f"portal GET with a bearer token answered {status}")
+        expect(status == want and state == "pending", f"portal POST with {label}: {status} {raw[:200]!r}")
+    status, _, _ = http("GET", local, headers=bearer)
+    c.note(f"portal GET with a bearer token for a sign-in: HTTP {status}; GET Referrer-Policy {hdrs.get('Referrer-Policy')}")
+    expect(status == 401, f"portal GET with a bearer token answered {status}")
 
 
 def observed_refusals(lab, c, app_id, live, other, serve_rev):
@@ -1473,9 +1455,8 @@ def observed_refusals(lab, c, app_id, live, other, serve_rev):
 
 def s5_release(lab, c):
     app = create_app(lab, "rel", "Release check", "e2e-release")["app"]
-    ws, _ = open_cli(lab, "rel", "e2e-release")
+    ws = open_app(lab, "rel", "e2e-release")
     repo = lab.repo_id("e2e-release")
-    hydrate(lab, ws)
     STATE.update(s5_app=app, s5_ws=ws, s5_repo=repo)
     r1 = build_and_review(lab, c, "e2e-release", ws, "\nRelease one.\n", 1, forge=True)
     check_build_env(lab, c, r1["release_id"])
@@ -1502,10 +1483,9 @@ def s5_release(lab, c):
     lab.deploy_until("prod", lambda: release_view(lab, "e2e-release", 1)["prod"]["observed"] == "serving", "release 1 serving in prod")
     p1 = release_view(lab, "e2e-release", 1)["prod"]["revision"]
     main = lab.git(repo, "rev-parse", "main").stdout.strip()
-    meta = json.loads((lab.source / "repos" / f"{repo}.json").read_text())
-    stamps = {k: v[:12] for k, v in meta.get("properties", {}).items() if "live" in k}
-    c.note(f"prod serving release 1 at revision {p1}; main {main[:12]}; repository live stamps {stamps}")
-    expect(stamps.get("adb-live-release") == "1", f"repository stamps {meta.get('properties')}")
+    stamps = json.loads((lab.source / "repos" / f"{repo}.json").read_text())["properties"]
+    c.note(f"prod serving release 1 at revision {p1}; main {main[:12]}; repository stamps {stamps}")
+    expect(stamps.get("adb-app-id") == app["id"] and stamps.get("adb-env-id") == app["env_id"], f"repository stamps {stamps}")
     expect(main == r1["source_commit"], f"main {main} != release 1 commit {r1['source_commit']}")
 
     r2 = build_and_review(lab, c, "e2e-release", ws, "\nRelease two.\n", 2)
@@ -1671,8 +1651,7 @@ def s6_viewing(lab, c):
 
 def s7_held_disk(lab, c):
     create_app(lab, "held", "Held check", "e2e-held")
-    ws, _ = open_cli(lab, "held", "e2e-held")
-    hydrate(lab, ws)
+    ws = open_app(lab, "held", "e2e-held")
     target = lab.project(ws) / "PROJECT.md"
     target.write_text(target.read_text() + "\nNot saved.\n")
     quota = lab.cli_ok(BOB, "held", "ws", "list")["quota"]
@@ -1714,8 +1693,7 @@ def s8_restore_reconcile(lab, c):
     host = f"{app['slug']}.{PROD_DOMAIN}"
     # A second app, live in prod, to be paused after the dump.
     pause_app = create_app(lab, "pause", "Pause check", "e2e-pause")["app"]
-    pause_ws, _ = open_cli(lab, "pause", "e2e-pause")
-    hydrate(lab, pause_ws)
+    pause_ws = open_app(lab, "pause", "e2e-pause")
     build_and_review(lab, c, "e2e-pause", pause_ws, "\nPause check.\n", 1, term="pause")
     promote(lab, "e2e-pause", 1, "pause")
     pause_host = f"e2e-pause.{PROD_DOMAIN}"
@@ -1729,7 +1707,7 @@ def s8_restore_reconcile(lab, c):
     uid = f"{os.getuid()}:{os.getgid()}"
     docker = ["docker", "run", "--rm", "--name", BACKUP, "--memory", "512m", "--network", f"container:{PG}",
               "--user", uid, "-e", "HOME=/tmp", "-v", f"{lab.backups}:/backup",
-              "-v", f"{ROOT / 'deploy/backup'}:/scripts:ro"]
+              "-v", f"{ROOT / 'deploy/helm/agent-devbox/files'}:/scripts:ro"]
     run(docker + ["-e", f"DATABASE_URL={lab.database_url(inside=True)}", "postgres:16", "bash", "/scripts/backup.sh", "/backup"],
         timeout=300)
     dump = sorted(lab.backups.glob("adb-*.dump"))[-1]
@@ -1754,9 +1732,8 @@ def s8_restore_reconcile(lab, c):
            + " ".join(line for line in (proc.stdout + proc.stderr).splitlines() if line.startswith("restore.sh:"))[:200])
     flag = lab.psql("select name from adb_control_flags where name = 'restore_pending'")
     expect(flag == "restore_pending", f"restore.sh did not set the restore_pending mark ({flag!r})")
-    # The restore runbook (docs/apps-operations.md): the deployers stay at zero until
-    # `admin reconcile --after-restore` has run, then start, then a plain reconcile records
-    # what they report.
+    # The restore runbook (docs/apps-operations.md): the deployers keep running, and reconcile
+    # waits until each has reported what it runs.
     lab.start_server()
     db_draft = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
     expect(db_draft != head, "the restore did not take the draft pointer back")
@@ -1779,20 +1756,20 @@ def s8_restore_reconcile(lab, c):
     expect(code != 0 and reason_of(out) == "restore_pending", f"a release request during restore pending: {out}")
     expect(portal_status != 200 and state == "pending", "a confirmation was decided while the restore is pending")
 
-    report = lab.cli_ok(DANA, "dana", "admin", "reconcile", "--after-restore")
+    code, out = lab.cli(DANA, "dana", "admin", "reconcile")
+    expect(code != 0 and reason_of(out) == "deployer_not_reported", f"reconcile before the deployers reported: {out}")
+    for target in ("dev", "prod"):
+        result = lab.deployers[target].run_pass()
+        c.note(f"{target} deployer on the restored database: refused {result['refused']}; ack {result['ack']}")
+    report = lab.cli_ok(DANA, "dana", "admin", "reconcile")
     flag = lab.psql("select count(*) from adb_control_flags where name = 'restore_pending'")
-    c.note(f"admin reconcile --after-restore (deployers stopped): {json.dumps(report)[:500]}; restore_pending rows {flag}")
-    expect(flag == "0", "admin reconcile --after-restore left the restore_pending mark")
+    c.note(f"admin reconcile once both reported: {json.dumps(report)[:700]}; restore_pending rows {flag}")
+    expect(flag == "0", "admin reconcile left the restore_pending mark")
     expect(any("Carol" in g or CAROL in g for g in report["grants_unproven"]), "the viewer grant was not suspended")
     expect(report["confirmations_invalidated"] >= 1, "no confirmation was invalidated")
     expect(any(app["id"] in r or "e2e-release" in r for r in report["drafts_advanced"]), "the draft was not advanced")
-    for target in ("dev", "prod"):
-        result = lab.deployers[target].run_pass()
-        c.note(f"{target} deployer started: refused {result['refused']}; ack {result['ack']}")
-    again = lab.cli_ok(DANA, "dana", "admin", "reconcile")
-    c.note(f"admin reconcile after one deployer pass: {json.dumps(again)[:500]}")
-    expect(any(app["id"] in r or "e2e-release" in r for r in report["releases_rediscovered"] + again["releases_rediscovered"]),
-           "no report names the app whose live release is newer")
+    expect(any("release 3 live on prod" in r for r in report["releases_rediscovered"]),
+           "the report does not name the release that went live after the dump")
     row = admin_row(lab, "e2e-pause")
     c.note(f"e2e-pause after reconcile: state {row['app'].get('state')}")
     expect(row["app"].get("state") == "paused", f"the pause made after the dump did not survive: {row['app']}")
@@ -1816,72 +1793,6 @@ def s8_restore_reconcile(lab, c):
     STATE.update(s8_pause_app=pause_app)
 
 
-def deployer_dry_run(lab, target, domain):
-    work = SCRATCH / f"deployer-work-{target}"
-    env = lab.base_env()
-    env["KUBECONFIG"] = str(SCRATCH / "no-kubeconfig")
-    args = [lab.bin / "agent-devbox-deployer", "--target", target, "--api-url", lab.url,
-            "--token-file", lab.secrets / f"deployer-{target}.token", "--namespace", f"adb-apps-{target}",
-            "--registry", f"registry.contoso.test/{target}", "--gateway-namespace", "kube-system",
-            "--gateway-pod-label", "app.kubernetes.io/name=traefik", "--apps-domain", domain,
-            "--auth-service-name", "adb-auth", "--work-dir", work, "--dry-run", "--dry-run-empty-cluster", "--once"]
-    if target == "dev":
-        args += ["--artifact-source", "dir", "--artifact-dir", lab.source / "builds"]
-    else:
-        args += ["--source-registry", "registry.contoso.test/dev"]
-    proc = run(args, check=False, env=env, cwd=SCRATCH, timeout=120)
-    (lab.logs / f"deployer-dry-run-{target}.log").write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr)
-    return proc
-
-
-def s9_deployer_dry_run(lab, c):
-    unlisted = STATE["s1_app"]["id"] if "s1_app" in STATE else None
-    for target, domain in (("dev", DEV_DOMAIN), ("prod", PROD_DOMAIN)):
-        desired = lab.deployers[target].desired()
-        proc = deployer_dry_run(lab, target, domain)
-        expect(proc.returncode == 0, f"{target} dry run exited {proc.returncode}: {proc.stderr[-600:]}")
-        actions = json_stream(proc.stdout)
-        applies = [a for a in actions if a.get("action") == "apply"]
-        kinds = {}
-        for a in applies:
-            kinds.setdefault(a["name"], []).append(a["kind"])
-        served = [d for d in desired if d["state"] == "serve" and d.get("image_digest")]
-        if target == "prod":
-            winners = {}
-            for d in served:
-                if d["app_id"] not in winners or (d["revision"], d["release_number"]) > (
-                        winners[d["app_id"]]["revision"], winners[d["app_id"]]["release_number"]):
-                    winners[d["app_id"]] = d
-            served = list(winners.values())
-        c.note(f"{target}: exit 0; {len(actions)} planned actions {sorted({a.get('action') for a in actions})}; "
-               f"{len(served)} served releases; applies {sum(len(v) for v in kinds.values())}")
-        for d in served:
-            name = f"app-{d['app_id']}-r{d['release_number']}"
-            route = name if target == "dev" else f"app-{d['app_id']}"
-            got = sorted(k for k in kinds.get(name, []) if k != "Ingress")
-            ingresses = [k for k in kinds.get(route, []) + kinds.get(route + "-adb", []) if k == "Ingress"]
-            expect(got == ["Deployment", "NetworkPolicy", "Service"] and ingresses == ["Ingress", "Ingress"],
-                   f"{target} {name}: planned {kinds.get(name)} and ingresses {ingresses}")
-            dep = next(a["manifest"] for a in applies if a["name"] == name and a["kind"] == "Deployment")
-            pod = dep["spec"]["template"]["spec"]
-            ctr = pod["containers"][0]
-            expect(pod.get("automountServiceAccountToken") is False and "@sha256:" in ctr["image"]
-                   and ctr["securityContext"].get("readOnlyRootFilesystem") is True
-                   and (pod.get("securityContext", {}).get("runAsNonRoot") or ctr["securityContext"].get("runAsNonRoot")),
-                   f"{name}: the Deployment is not contained: {json.dumps(pod)[:400]}")
-        if served:
-            d = served[0]
-            c.note(f"{target} app-{d['app_id']}-r{d['release_number']}: Deployment, Service, NetworkPolicy and Ingresses "
-                   f"{'app-' + d['app_id'] if target == 'prod' else 'app-' + d['app_id'] + '-r' + str(d['release_number'])}(-adb); "
-                   f"no SA token, read-only root, non-root, image by digest")
-        expect(served, f"{target}: nothing is served to check")
-        if unlisted:
-            expect(unlisted not in proc.stdout, f"{target}: the dry run plans something for unlisted app {unlisted}")
-        deletes = [a for a in actions if a.get("action") == "delete"]
-        expect(not deletes, f"{target}: an empty-cluster dry run plans deletes: {deletes}")
-    c.note(f"nothing planned for {unlisted} (created, never deployed); no deletes")
-
-
 def s10_real_build_script_offline(lab, c):
     """With --skip-build: the real pipeline/local-build.sh and recipe/build.sh, dispatched by the
     server, up to their first docker step, which names a builder that does not exist so nothing
@@ -1894,8 +1805,7 @@ def s10_real_build_script_offline(lab, c):
     try:
         lab.restart_server()
         create_app(lab, "build", "Build check", "e2e-build")
-        ws, _ = open_cli(lab, "build", "e2e-build")
-        hydrate(lab, ws)
+        ws = open_app(lab, "build", "e2e-build")
         saved = save_change(lab, "build", "e2e-build", ws, "\nBuild check.\n", "build check")
         dev = lab.cli_ok(BOB, "build", "deploy", "dev", "e2e-build")
         view = {}
@@ -1930,22 +1840,6 @@ def s10_real_build_script_offline(lab, c):
         lab.restart_server()
 
 
-def s11_authz_unauthorized_mode(lab, c):
-    host = f"{STATE['s5_app']['slug']}.{PROD_DOMAIN}" if "s5_app" in STATE else f"anything.{PROD_DOMAIN}"
-    lab.gateway_mode = "unauthorized"
-    try:
-        lab.restart_server()
-        status, hdrs, raw = lab.gateway(host)
-        c.note(f"--gateway-unauthenticated unauthorized: authz without a session {status}, Location {hdrs.get('Location')}")
-        expect(status == 401 and not hdrs.get("Location"), f"authz in unauthorized mode answered {status}")
-    finally:
-        lab.gateway_mode = None
-        lab.restart_server()
-    status = lab.gateway(host)[0]
-    c.note(f"back in redirect mode: {status}; authz calls in this run {lab.authz_calls}, none set a cookie")
-    expect(status == 302, f"redirect mode answered {status}")
-
-
 SCENARIOS = [
     ("s1", "create, open, edit, save (MCP)", s1_create_open_edit_save, []),
     ("s2", "frozen dependencies, rejected and oversize files", s2_frozen_and_rejected, ["s1"]),
@@ -1955,9 +1849,7 @@ SCENARIOS = [
     ("s6", "viewing and sign-in", s6_viewing, ["s5"]),
     ("s7", "held disk", s7_held_disk, []),
     ("s8", "restore and reconcile", s8_restore_reconcile, ["s5"]),
-    ("s9", "real deployer --dry-run (empty cluster)", s9_deployer_dry_run, ["s5"]),
     ("s10", "real local-build.sh to its first docker step", s10_real_build_script_offline, []),
-    ("s11", "authz in --gateway-unauthenticated unauthorized mode", s11_authz_unauthorized_mode, []),
 ]
 
 
@@ -1965,7 +1857,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--keep", action="store_true", help="leave target-scratch/apps-e2e for inspection")
     parser.add_argument("--skip-build", action="store_true", help="use the stand-in build instead of docker")
-    parser.add_argument("--only", help="comma-separated scenario IDs (s1..s11)")
+    parser.add_argument("--only", help="comma-separated scenario IDs (s1..s8, s10)")
     opts = parser.parse_args()
     only = set(opts.only.split(",")) if opts.only else None
     started = time.monotonic()

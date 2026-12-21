@@ -5,51 +5,31 @@ use url::Url;
 
 use crate::error::{CliError, CliResult};
 
-/// Resolved authentication mode for HTTP requests to the control plane.
+/// How requests authenticate to the control plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthMode {
-    Bearer(String),
+    /// Development servers only: `AGENT_DEVBOX_DEV_USER` and `AGENT_DEVBOX_DEV_GROUPS`.
     DevHeader {
         user: String,
         groups: Option<String>,
     },
+    /// Windows sign-in.
     Negotiate,
 }
 
 impl AuthMode {
     pub fn from_env() -> Self {
-        if let Ok(token) = std::env::var("AGENT_DEVBOX_TOKEN") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                return Self::Bearer(trimmed.to_string());
-            }
-        }
-        if let Ok(user) = std::env::var("AGENT_DEVBOX_DEV_USER") {
-            let trimmed = user.trim();
-            if !trimmed.is_empty() {
-                let groups = std::env::var("AGENT_DEVBOX_DEV_GROUPS")
-                    .ok()
-                    .map(|g| g.trim().to_string())
-                    .filter(|g| !g.is_empty());
-                return Self::DevHeader {
-                    user: trimmed.to_string(),
-                    groups,
-                };
-            }
-        }
-        Self::Negotiate
-    }
-
-    pub fn secret_values(&self) -> Vec<&str> {
-        match self {
-            Self::Bearer(t) => vec![t.as_str()],
-            Self::DevHeader { .. } | Self::Negotiate => vec![],
+        match first_env(&["AGENT_DEVBOX_DEV_USER"]) {
+            Some(user) => Self::DevHeader {
+                user,
+                groups: first_env(&["AGENT_DEVBOX_DEV_GROUPS"]),
+            },
+            None => Self::Negotiate,
         }
     }
 
     pub fn describe(&self) -> &'static str {
         match self {
-            Self::Bearer(_) => "bearer_token",
             Self::DevHeader { .. } => "dev_header",
             Self::Negotiate => "sspi_negotiate",
         }
@@ -131,6 +111,13 @@ pub fn parse_base_url(raw: &str) -> CliResult<Url> {
             format!("control-plane URL `{raw}` is missing a host"),
         ));
     }
+    // The URL is printed and written into the SSH config.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            "the control-plane URL must not contain credentials",
+        ));
+    }
     Ok(url)
 }
 
@@ -151,6 +138,15 @@ impl ProxyEnv {
         }
     }
 
+    /// For display: user names and passwords in the proxy URLs are masked.
+    pub fn redacted(self) -> Self {
+        Self {
+            http_proxy: self.http_proxy.map(|url| mask_userinfo(&url)),
+            https_proxy: self.https_proxy.map(|url| mask_userinfo(&url)),
+            no_proxy: self.no_proxy,
+        }
+    }
+
     /// Returns the proxy URL to use for a target URL, respecting `NO_PROXY`.
     pub fn proxy_for(&self, target: &Url) -> Option<&str> {
         let host = target.host_str()?;
@@ -165,6 +161,19 @@ impl ProxyEnv {
             _ => None,
         }
     }
+}
+
+/// `http://user:pass@host` as `http://***@host`. Works without a scheme and on a value that is
+/// not a URL: everything before the last `@` goes, except a leading scheme.
+fn mask_userinfo(value: &str) -> String {
+    let Some((userinfo, host)) = value.rsplit_once('@') else {
+        return value.to_string();
+    };
+    let scheme = ["http://", "https://"]
+        .into_iter()
+        .find(|s| userinfo.starts_with(s))
+        .unwrap_or_default();
+    format!("{scheme}***@{host}")
 }
 
 fn first_env(keys: &[&str]) -> Option<String> {

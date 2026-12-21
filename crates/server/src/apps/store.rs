@@ -1,18 +1,13 @@
 //! Records for managed applications and the operations that change them.
 //!
 //! The workspace side of an app (link, disk state, hold) stays on [`crate::store::Store`].
-//! Releases, grants, confirmations and deployer reports are on the
-//! [`super::release_store::ReleaseStore`] supertrait, implemented by the same two stores.
-
-use std::collections::HashMap;
-use std::sync::Arc;
+//! The methods for releases, grants, confirmations and deployer reports are in
+//! `release_store_pg.rs`.
 
 use agent_devbox_protocol::{AppState, EditorSession};
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::store::StoreError;
@@ -69,8 +64,9 @@ impl EditorSessionRecord {
     }
 }
 
-/// Set by a rollback confirmed while the draft already had newer work: the owner is asked
-/// whether to keep that draft or start from the release production returned to.
+/// Set by every rollback: the owner is asked whether to keep the draft or start from the
+/// release production returned to. Cleared when a draft without newer work got its
+/// checkpoint of that release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackPrompt {
     pub release: u32,
@@ -179,433 +175,14 @@ pub struct OperationRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-#[async_trait]
-pub trait AppStore: super::release_store::ReleaseStore + Send + Sync {
-    // --- operations -------------------------------------------------------------------
-
-    /// Inserts the operation, or returns the existing one with the same
-    /// `(actor_id, kind, request_id)` and `false`. Fails with `Conflict` when another
-    /// operation already holds `unique_key`.
-    async fn begin_operation(
-        &self,
-        new: NewOperation,
-    ) -> Result<(OperationRecord, bool), StoreError>;
-
-    async fn get_operation(
-        &self,
-        actor_id: &str,
-        kind: &str,
-        request_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError>;
-
-    /// Merges the keys of `progress` into the operation's progress.
-    async fn record_operation_progress(
-        &self,
-        op_id: &str,
-        progress: Value,
-    ) -> Result<OperationRecord, StoreError>;
-
-    async fn finish_operation(
-        &self,
-        op_id: &str,
-        state: OperationState,
-        result: Value,
-    ) -> Result<OperationRecord, StoreError>;
-
-    /// Unfinished operations of one app, oldest first.
-    async fn list_pending_operations(
-        &self,
-        app_id: &str,
-    ) -> Result<Vec<OperationRecord>, StoreError>;
-
-    // --- apps -------------------------------------------------------------------------
-
-    /// True when an app has the slug or an operation has reserved it.
-    async fn slug_taken(&self, slug: &str) -> Result<bool, StoreError>;
-
-    /// Inserts the app and marks its create operation done in one transaction. Inserting
-    /// the same app ID again returns the stored row.
-    async fn insert_app(
-        &self,
-        app: AppRecord,
-        op_id: &str,
-        result: Value,
-    ) -> Result<AppRecord, StoreError>;
-
-    /// By immutable ID or by slug.
-    async fn get_app(&self, id_or_slug: &str) -> Result<Option<AppRecord>, StoreError>;
-
-    /// The owner's apps, oldest first. `query` matches name, slug or purpose,
-    /// case-insensitively.
-    async fn list_apps_for_owner(
-        &self,
-        owner_id: &str,
-        query: Option<&str>,
-    ) -> Result<Vec<AppRecord>, StoreError>;
-
-    async fn list_apps(&self) -> Result<Vec<AppRecord>, StoreError>;
-
-    /// Moves the draft pointer from `expected_old` to `draft` (a pointer already at
-    /// `draft.commit` is accepted) and, in the same transaction, marks `finish` done with
-    /// its result. Any other current pointer is `Conflict`.
-    async fn advance_draft(
-        &self,
-        app_id: &str,
-        expected_old: &str,
-        draft: DraftPointer,
-        finish: Option<(&str, Value)>,
-    ) -> Result<AppRecord, StoreError>;
-
-    /// Replaces the writer session when the stored session ID is still `expected`
-    /// (`None`: no session stored). Otherwise `Conflict`.
-    async fn set_editor_session(
-        &self,
-        app_id: &str,
-        expected: Option<&str>,
-        session: Option<EditorSessionRecord>,
-    ) -> Result<AppRecord, StoreError>;
-
-    /// Pushes a live session's expiry out to at least `until`. Returns the session when
-    /// one was live at `now`.
-    async fn extend_editor_session(
-        &self,
-        app_id: &str,
-        now: DateTime<Utc>,
-        until: DateTime<Utc>,
-    ) -> Result<Option<EditorSessionRecord>, StoreError>;
-}
-
-pub(crate) fn merge_object(target: &mut Value, patch: Value) {
-    match (target.as_object_mut(), patch) {
-        (Some(obj), Value::Object(patch)) => {
-            for (k, v) in patch {
-                obj.insert(k, v);
-            }
-        }
-        (_, patch) => *target = patch,
-    }
-}
-
-fn app_matches(app: &AppRecord, query: &str) -> bool {
-    let q = query.to_lowercase();
-    app.name.to_lowercase().contains(&q)
-        || app.slug.to_lowercase().contains(&q)
-        || app.purpose.to_lowercase().contains(&q)
-}
-
-#[derive(Default, Clone)]
-pub(crate) struct MemoryAppData {
-    pub(crate) apps: HashMap<String, AppRecord>,
-    pub(crate) ops: HashMap<String, OperationRecord>,
-    pub(crate) releases: Vec<super::release_store::ReleaseRecord>,
-    pub(crate) grants: Vec<super::release_store::GrantRecord>,
-    pub(crate) confirmations: Vec<super::release_store::ConfirmationRecord>,
-    pub(crate) observed:
-        HashMap<&'static str, (agent_devbox_protocol::ObservedReport, DateTime<Utc>)>,
-    pub(crate) used_tokens: HashMap<String, DateTime<Utc>>,
-    pub(crate) flags: HashMap<String, DateTime<Utc>>,
-}
-
-/// In-memory [`AppStore`]. Clones share state, so a test can build a second `ApiState`
-/// over the same records.
-#[derive(Clone, Default)]
-pub struct MemoryAppStore {
-    pub(crate) inner: Arc<RwLock<MemoryAppData>>,
-}
-
-/// A copy of every record of a [`MemoryAppStore`], for backup-and-restore drills.
-#[derive(Clone)]
-pub struct MemoryAppSnapshot(MemoryAppData);
-
-impl MemoryAppStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Copies every record, as a backup would.
-    pub async fn snapshot(&self) -> MemoryAppSnapshot {
-        MemoryAppSnapshot(self.inner.read().await.clone())
-    }
-
-    /// Replaces every record with a snapshot, as restoring a backup would.
-    pub async fn restore(&self, snapshot: MemoryAppSnapshot) {
-        *self.inner.write().await = snapshot.0;
-    }
-
-    /// Replaces an app record, so a test can reach a state that only recovery makes.
-    pub async fn overwrite_app(&self, app: AppRecord) {
-        self.inner.write().await.apps.insert(app.id.clone(), app);
-    }
-
-    /// Moves a confirmation's expiry, so a test can reach it without waiting.
-    pub async fn set_confirmation_expiry(&self, id: &str, expires_at: DateTime<Utc>) {
-        let mut data = self.inner.write().await;
-        if let Some(c) = data.confirmations.iter_mut().find(|c| c.id == id) {
-            c.expires_at = expires_at;
-        }
-    }
-}
-
-#[async_trait]
-impl AppStore for MemoryAppStore {
-    async fn begin_operation(
-        &self,
-        new: NewOperation,
-    ) -> Result<(OperationRecord, bool), StoreError> {
-        let mut data = self.inner.write().await;
-        if let Some(existing) = data.ops.values().find(|o| {
-            o.actor_id == new.actor_id && o.kind == new.kind && o.request_id == new.request_id
-        }) {
-            return Ok((existing.clone(), false));
-        }
-        if let Some(key) = &new.unique_key {
-            if data
-                .ops
-                .values()
-                .any(|o| o.unique_key.as_deref() == Some(key))
-            {
-                return Err(StoreError::Conflict(format!("`{key}` is already reserved")));
-            }
-        }
-        let now = Utc::now();
-        let op = OperationRecord {
-            id: Uuid::new_v4().to_string(),
-            actor_id: new.actor_id,
-            kind: new.kind,
-            request_id: new.request_id,
-            app_id: new.app_id,
-            unique_key: new.unique_key,
-            state: OperationState::Pending,
-            input: new.input,
-            progress: Value::Object(Default::default()),
-            result: None,
-            created_at: now,
-            updated_at: now,
-        };
-        data.ops.insert(op.id.clone(), op.clone());
-        Ok((op, true))
-    }
-
-    async fn get_operation(
-        &self,
-        actor_id: &str,
-        kind: &str,
-        request_id: &str,
-    ) -> Result<Option<OperationRecord>, StoreError> {
-        let data = self.inner.read().await;
-        Ok(data
-            .ops
-            .values()
-            .find(|o| o.actor_id == actor_id && o.kind == kind && o.request_id == request_id)
-            .cloned())
-    }
-
-    async fn record_operation_progress(
-        &self,
-        op_id: &str,
-        progress: Value,
-    ) -> Result<OperationRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let op = data
-            .ops
-            .get_mut(op_id)
-            .ok_or(StoreError::Missing("operation"))?;
-        merge_object(&mut op.progress, progress);
-        op.updated_at = Utc::now();
-        Ok(op.clone())
-    }
-
-    async fn finish_operation(
-        &self,
-        op_id: &str,
-        state: OperationState,
-        result: Value,
-    ) -> Result<OperationRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let op = data
-            .ops
-            .get_mut(op_id)
-            .ok_or(StoreError::Missing("operation"))?;
-        op.state = state;
-        op.result = Some(result);
-        op.updated_at = Utc::now();
-        Ok(op.clone())
-    }
-
-    async fn list_pending_operations(
-        &self,
-        app_id: &str,
-    ) -> Result<Vec<OperationRecord>, StoreError> {
-        let data = self.inner.read().await;
-        let mut ops: Vec<_> = data
-            .ops
-            .values()
-            .filter(|o| o.app_id.as_deref() == Some(app_id) && o.state == OperationState::Pending)
-            .cloned()
-            .collect();
-        ops.sort_by_key(|o| o.created_at);
-        Ok(ops)
-    }
-
-    async fn slug_taken(&self, slug: &str) -> Result<bool, StoreError> {
-        let data = self.inner.read().await;
-        let key = slug_reservation_key(slug);
-        Ok(data.apps.values().any(|a| a.slug == slug)
-            || data
-                .ops
-                .values()
-                .any(|o| o.unique_key.as_deref() == Some(key.as_str())))
-    }
-
-    async fn insert_app(
-        &self,
-        app: AppRecord,
-        op_id: &str,
-        result: Value,
-    ) -> Result<AppRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        if let Some(existing) = data.apps.get(&app.id) {
-            return Ok(existing.clone());
-        }
-        if data.apps.values().any(|a| a.slug == app.slug) {
-            return Err(StoreError::Conflict(format!(
-                "slug `{}` is already taken",
-                app.slug
-            )));
-        }
-        if data.apps.values().any(|a| a.repo_id == app.repo_id) {
-            return Err(StoreError::Conflict(format!(
-                "repository {} already belongs to an app",
-                app.repo_id
-            )));
-        }
-        let op = data
-            .ops
-            .get_mut(op_id)
-            .ok_or(StoreError::Missing("operation"))?;
-        op.state = OperationState::Done;
-        op.result = Some(result);
-        op.updated_at = Utc::now();
-        data.apps.insert(app.id.clone(), app.clone());
-        Ok(app)
-    }
-
-    async fn get_app(&self, id_or_slug: &str) -> Result<Option<AppRecord>, StoreError> {
-        let data = self.inner.read().await;
-        Ok(data
-            .apps
-            .get(id_or_slug)
-            .or_else(|| data.apps.values().find(|a| a.slug == id_or_slug))
-            .cloned())
-    }
-
-    async fn list_apps_for_owner(
-        &self,
-        owner_id: &str,
-        query: Option<&str>,
-    ) -> Result<Vec<AppRecord>, StoreError> {
-        let data = self.inner.read().await;
-        let mut apps: Vec<_> = data
-            .apps
-            .values()
-            .filter(|a| a.owner_id == owner_id && query.is_none_or(|q| app_matches(a, q)))
-            .cloned()
-            .collect();
-        apps.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        Ok(apps)
-    }
-
-    async fn list_apps(&self) -> Result<Vec<AppRecord>, StoreError> {
-        let data = self.inner.read().await;
-        let mut apps: Vec<_> = data.apps.values().cloned().collect();
-        apps.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-        Ok(apps)
-    }
-
-    async fn advance_draft(
-        &self,
-        app_id: &str,
-        expected_old: &str,
-        draft: DraftPointer,
-        finish: Option<(&str, Value)>,
-    ) -> Result<AppRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        if let Some((op_id, _)) = &finish {
-            if !data.ops.contains_key(*op_id) {
-                return Err(StoreError::Missing("operation"));
-            }
-        }
-        let app = data
-            .apps
-            .get_mut(app_id)
-            .ok_or(StoreError::Missing("app"))?;
-        if app.draft.commit != expected_old && app.draft.commit != draft.commit {
-            return Err(StoreError::Conflict(format!(
-                "draft is at {}",
-                app.draft.commit
-            )));
-        }
-        app.draft = draft;
-        app.updated_at = Utc::now();
-        let app = app.clone();
-        if let Some((op_id, result)) = finish {
-            if let Some(op) = data.ops.get_mut(op_id) {
-                op.state = OperationState::Done;
-                op.result = Some(result);
-                op.updated_at = Utc::now();
-            }
-        }
-        Ok(app)
-    }
-
-    async fn set_editor_session(
-        &self,
-        app_id: &str,
-        expected: Option<&str>,
-        session: Option<EditorSessionRecord>,
-    ) -> Result<AppRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let app = data
-            .apps
-            .get_mut(app_id)
-            .ok_or(StoreError::Missing("app"))?;
-        if app.editor_session.as_ref().map(|s| s.id.as_str()) != expected {
-            return Err(StoreError::Conflict("writer session changed".into()));
-        }
-        app.editor_session = session;
-        app.updated_at = Utc::now();
-        Ok(app.clone())
-    }
-
-    async fn extend_editor_session(
-        &self,
-        app_id: &str,
-        now: DateTime<Utc>,
-        until: DateTime<Utc>,
-    ) -> Result<Option<EditorSessionRecord>, StoreError> {
-        let mut data = self.inner.write().await;
-        let app = data
-            .apps
-            .get_mut(app_id)
-            .ok_or(StoreError::Missing("app"))?;
-        match app.editor_session.as_mut() {
-            Some(session) if session.is_live(now) => {
-                session.expires_at = session.expires_at.max(until);
-                Ok(Some(session.clone()))
-            }
-            _ => Ok(None),
-        }
-    }
-}
-
-/// PostgreSQL [`AppStore`] over the same pool as [`crate::store::PgStore`], which owns
+/// App records, over the same pool as [`crate::store::Store`], which owns
 /// the migrations.
 #[derive(Clone)]
-pub struct PgAppStore {
+pub struct AppStore {
     pub(crate) pool: PgPool,
 }
 
-impl PgAppStore {
+impl AppStore {
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -745,9 +322,11 @@ fn like_pattern(q: &str) -> String {
     out
 }
 
-#[async_trait]
-impl AppStore for PgAppStore {
-    async fn begin_operation(
+impl AppStore {
+    /// Inserts the operation, or returns the existing one with the same
+    /// `(actor_id, kind, request_id)` and `false`. Fails with `Conflict` when another
+    /// operation already holds `unique_key`.
+    pub async fn begin_operation(
         &self,
         new: NewOperation,
     ) -> Result<(OperationRecord, bool), StoreError> {
@@ -799,7 +378,7 @@ impl AppStore for PgAppStore {
         Ok((row_to_op(&row)?, true))
     }
 
-    async fn get_operation(
+    pub async fn get_operation(
         &self,
         actor_id: &str,
         kind: &str,
@@ -817,7 +396,8 @@ impl AppStore for PgAppStore {
         row.as_ref().map(row_to_op).transpose()
     }
 
-    async fn record_operation_progress(
+    /// Merges the keys of `progress` into the operation's progress.
+    pub async fn record_operation_progress(
         &self,
         op_id: &str,
         progress: Value,
@@ -835,7 +415,9 @@ impl AppStore for PgAppStore {
         row_to_op(&row)
     }
 
-    async fn finish_operation(
+    /// Ends a pending operation. One that a concurrent retry already ended keeps its first
+    /// answer; that record is returned.
+    pub async fn finish_operation(
         &self,
         op_id: &str,
         state: OperationState,
@@ -843,19 +425,27 @@ impl AppStore for PgAppStore {
     ) -> Result<OperationRecord, StoreError> {
         let sql = format!(
             "UPDATE operations SET state = $2, result = $3, updated_at = NOW() \
-             WHERE id = $1 RETURNING {OP_COLS}"
+             WHERE id = $1 AND state = 'pending' RETURNING {OP_COLS}"
         );
-        let row = sqlx::query(&sql)
+        let ended = sqlx::query(&sql)
             .bind(op_id)
             .bind(state.as_str())
             .bind(&result)
             .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::Missing("operation"))?;
+            .await?;
+        let row = match ended {
+            Some(row) => row,
+            None => sqlx::query(&format!("SELECT {OP_COLS} FROM operations WHERE id = $1"))
+                .bind(op_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::Missing("operation"))?,
+        };
         row_to_op(&row)
     }
 
-    async fn list_pending_operations(
+    /// Unfinished operations of one app, oldest first.
+    pub async fn list_pending_operations(
         &self,
         app_id: &str,
     ) -> Result<Vec<OperationRecord>, StoreError> {
@@ -867,7 +457,8 @@ impl AppStore for PgAppStore {
         rows.iter().map(row_to_op).collect()
     }
 
-    async fn slug_taken(&self, slug: &str) -> Result<bool, StoreError> {
+    /// True when an app has the slug or an operation has reserved it.
+    pub async fn slug_taken(&self, slug: &str) -> Result<bool, StoreError> {
         let row = sqlx::query(
             "SELECT EXISTS (SELECT 1 FROM apps WHERE slug = $1) \
                  OR EXISTS (SELECT 1 FROM operations WHERE unique_key = $2) AS taken",
@@ -879,7 +470,9 @@ impl AppStore for PgAppStore {
         Ok(row.try_get("taken")?)
     }
 
-    async fn insert_app(
+    /// Inserts the app and marks its create operation done in one transaction. Inserting
+    /// the same app ID again returns the stored row.
+    pub async fn insert_app(
         &self,
         app: AppRecord,
         op_id: &str,
@@ -961,7 +554,8 @@ impl AppStore for PgAppStore {
         row_to_app(&row)
     }
 
-    async fn get_app(&self, id_or_slug: &str) -> Result<Option<AppRecord>, StoreError> {
+    /// By immutable ID or by slug.
+    pub async fn get_app(&self, id_or_slug: &str) -> Result<Option<AppRecord>, StoreError> {
         let sql = format!(
             "SELECT {APP_COLS} FROM apps WHERE id = $1 OR slug = $1 ORDER BY (id = $1) DESC LIMIT 1"
         );
@@ -972,7 +566,9 @@ impl AppStore for PgAppStore {
         row.as_ref().map(row_to_app).transpose()
     }
 
-    async fn list_apps_for_owner(
+    /// The owner's apps, oldest first. `query` matches name, slug or purpose,
+    /// case-insensitively.
+    pub async fn list_apps_for_owner(
         &self,
         owner_id: &str,
         query: Option<&str>,
@@ -990,13 +586,16 @@ impl AppStore for PgAppStore {
         rows.iter().map(row_to_app).collect()
     }
 
-    async fn list_apps(&self) -> Result<Vec<AppRecord>, StoreError> {
+    pub async fn list_apps(&self) -> Result<Vec<AppRecord>, StoreError> {
         let sql = format!("SELECT {APP_COLS} FROM apps ORDER BY created_at ASC, id ASC");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         rows.iter().map(row_to_app).collect()
     }
 
-    async fn advance_draft(
+    /// Moves the draft pointer from `expected_old` to `draft` (a pointer already at
+    /// `draft.commit` is accepted) and, in the same transaction, marks `finish` done with
+    /// its result. Any other current pointer is `Conflict`.
+    pub async fn advance_draft(
         &self,
         app_id: &str,
         expected_old: &str,
@@ -1045,7 +644,19 @@ impl AppStore for PgAppStore {
         row_to_app(&row)
     }
 
-    async fn set_editor_session(
+    pub async fn clear_rollback_prompt(&self, app_id: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE apps SET rollback_release = NULL, rollback_draft_commit = NULL WHERE id = $1",
+        )
+        .bind(app_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Replaces the writer session when the stored session ID is still `expected`
+    /// (`None`: no session stored). Otherwise `Conflict`.
+    pub async fn set_editor_session(
         &self,
         app_id: &str,
         expected: Option<&str>,
@@ -1080,7 +691,9 @@ impl AppStore for PgAppStore {
         }
     }
 
-    async fn extend_editor_session(
+    /// Pushes a live session's expiry out to at least `until`. Returns the session when
+    /// one was live at `now`.
+    pub async fn extend_editor_session(
         &self,
         app_id: &str,
         now: DateTime<Utc>,
@@ -1111,12 +724,5 @@ mod tests {
     #[test]
     fn like_patterns_escape_wildcards() {
         assert_eq!(like_pattern("a%b_c\\"), "%a\\%b\\_c\\\\%");
-    }
-
-    #[test]
-    fn progress_merges_keys() {
-        let mut v = serde_json::json!({"a": 1});
-        merge_object(&mut v, serde_json::json!({"b": 2}));
-        assert_eq!(v, serde_json::json!({"a": 1, "b": 2}));
     }
 }

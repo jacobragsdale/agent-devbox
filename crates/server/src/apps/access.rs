@@ -7,8 +7,8 @@
 
 use agent_devbox_protocol::{
     app_routes, AccessChangeRequest, AccessChangeResponse, AccessCheckResponse, AccessListResponse,
-    AccessScope, AppRole, AppState, ConfirmationKind, ConfirmationRequired, ErrorCode, GrantView,
-    PrincipalKind, RequestedState,
+    AccessScope, AppRole, AppState, ConfirmationKind, ConfirmationRequired, DirectoryKind,
+    ErrorCode, GrantView, PrincipalKind, RequestedState,
 };
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
@@ -234,31 +234,17 @@ async fn resolve_name(state: &ApiState, name: &str) -> Result<ResolvedPrincipal,
     }
 }
 
-/// The primary-directory identity of a user named by UPN or account name.
-async fn person_named(state: &ApiState, name: &str) -> Result<CallerIdentity, ApiError> {
-    let upn = if name.contains('@') {
-        name.to_string()
-    } else {
-        let resolved = resolve_name(state, name).await?;
-        match (resolved.kind, resolved.upn) {
-            (PrincipalKind::User, Some(upn)) => upn,
-            _ => {
-                return Err(ApiError::invalid_input(format!(
-                    "`{name}` is a group; check a person"
-                )))
-            }
-        }
-    };
-    state
+/// The person with this UPN or account name, in the directory people sign in with. Looked
+/// up by name and then by ID: a UPN need not be the name they sign in as.
+pub async fn person_by_name(
+    state: &ApiState,
+    name: &str,
+) -> Result<CallerIdentity, DirectoryError> {
+    let found = state
         .directory
-        .lookup_by_upn(&upn)
-        .await
-        .map_err(|err| match err {
-            DirectoryError::NotFound(_) => {
-                ApiError::invalid_input(format!("`{name}` is not a person in the directory"))
-            }
-            other => other.into(),
-        })
+        .resolve_principal(DirectoryKind::Ad, PrincipalKind::User, name)
+        .await?;
+    state.directory.lookup_by_principal_id(&found.id).await
 }
 
 fn clean_names(names: &[String]) -> Vec<String> {
@@ -337,7 +323,14 @@ async fn check_handler(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .ok_or_else(|| ApiError::invalid_input("`principal` is required"))?;
-    let person = person_named(&state, name).await?;
+    let person = person_by_name(&state, name)
+        .await
+        .map_err(|err| match err {
+            DirectoryError::NotFound(_) => {
+                ApiError::invalid_input(format!("`{name}` is not a person in the directory"))
+            }
+            other => other.into(),
+        })?;
     let decision = decide_view(&state, &app, scope, &person, Utc::now()).await?;
     ok_json(AccessCheckResponse {
         principal_id: person.principal_id,

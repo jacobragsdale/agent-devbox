@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use agent_devbox_protocol::{AccessSpec, DirectoryKind, GroupRef, PrincipalKind};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -115,28 +116,33 @@ impl From<DirectoryError> for ApiError {
     }
 }
 
+/// The production directory. People sign in with Kerberos, so AD is required; Entra is an
+/// extra authority for environments and audiences that name it.
+#[cfg(all(feature = "kerberos", target_os = "linux"))]
 pub fn configured(
     cfg: &crate::config::DirectoryConfig,
 ) -> anyhow::Result<Arc<dyn DirectoryClient>> {
-    let graph = if cfg.entra_tenant_id.is_some() {
-        Some(Arc::new(CachedDirectoryClient::with_default_ttl(Arc::new(
+    anyhow::ensure!(
+        cfg.ldap_url.is_some(),
+        "configure LDAP for API authentication"
+    );
+    let graph = match cfg.entra_tenant_id {
+        Some(_) => Some(Arc::new(CachedDirectoryClient::with_default_ttl(Arc::new(
             EntraGraphDirectoryClient::new(cfg)?,
-        ))) as Arc<dyn DirectoryClient>)
-    } else {
-        None
+        ))) as Arc<dyn DirectoryClient>),
+        None => None,
     };
-    if cfg.ldap_url.is_some() {
-        #[cfg(all(feature = "kerberos", target_os = "linux"))]
-        return Ok(Arc::new(HybridDirectory {
-            ad: Arc::new(CachedDirectoryClient::with_default_ttl(Arc::new(
-                AdLdapDirectoryClient::new(cfg)?,
-            ))),
-            graph,
-        }));
-        #[cfg(not(all(feature = "kerberos", target_os = "linux")))]
-        anyhow::bail!("LDAP requires the Linux kerberos feature");
-    }
-    graph.ok_or_else(|| anyhow::anyhow!("configure LDAP or Entra for API authentication"))
+    Ok(Arc::new(HybridDirectory {
+        ad: Arc::new(CachedDirectoryClient::with_default_ttl(Arc::new(
+            AdLdapDirectoryClient::new(cfg)?,
+        ))),
+        graph,
+    }))
+}
+
+#[cfg(not(all(feature = "kerberos", target_os = "linux")))]
+pub fn configured(_: &crate::config::DirectoryConfig) -> anyhow::Result<Arc<dyn DirectoryClient>> {
+    anyhow::bail!("this build has no Kerberos sign-in; build with `--features kerberos`")
 }
 
 #[cfg(any(test, all(feature = "kerberos", target_os = "linux")))]
@@ -577,168 +583,74 @@ impl DirectoryClient for StaticDevDirectory {
 }
 
 // ---------------------------------------------------------------------------
-// JWT Claims & Signing Helpers
+// Signed tokens
 // ---------------------------------------------------------------------------
 
+/// Clock skew accepted on every token.
+pub const TOKEN_LEEWAY_SECS: u64 = 5;
+
+/// An HS256 token of one `kind`. The API's own key signs pod tokens, sign-in codes and
+/// viewer sessions; tunnel tickets have a separate key, the only one the relay holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserJwtClaims {
-    pub kind: String, // "user"
-    pub sub: String,  // principal_id
-    pub upn: String,
-    pub iat: i64,
-    pub exp: i64,
+pub struct Token<T> {
+    kind: String,
     pub jti: String,
+    /// `None` only for a pod token, which its generation revokes instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+    #[serde(flatten)]
+    pub body: T,
+}
+
+pub const POD_TOKEN: &str = "pod";
+pub const TUNNEL_TICKET: &str = "tunnel";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodClaims {
+    pub ws_id: String,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PodTokenClaims {
-    pub kind: String, // "pod"
+pub struct TicketClaims {
     pub ws_id: String,
     pub generation: u64,
-    pub owner_id: String,
-    pub iat: i64,
-    pub exp: i64,
-    pub jti: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TunnelTicketClaims {
-    pub kind: String, // "tunnel"
-    pub jti: String,
-    pub ws_id: String,
-    pub generation: u64,
-    pub owner_id: String,
     pub pod_addr: String,
-    pub iat: i64,
-    pub exp: i64,
     /// An app workspace's writer session when the ticket was issued; the relay checks it
     /// is still the live one before connecting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_session: Option<String>,
 }
 
-pub fn sign_user_jwt(
+pub fn sign_token<T: Serialize>(
     secret: &str,
-    principal_id: &str,
-    upn: &str,
-    ttl_secs: i64,
-) -> anyhow::Result<String> {
-    let now = Utc::now().timestamp();
-    let claims = UserJwtClaims {
-        kind: "user".to_string(),
-        sub: principal_id.to_string(),
-        upn: upn.to_string(),
-        iat: now,
-        exp: now + ttl_secs,
+    kind: &str,
+    expires_at: Option<DateTime<Utc>>,
+    body: T,
+) -> Result<String, ApiError> {
+    let token = Token {
+        kind: kind.to_string(),
         jti: Uuid::new_v4().to_string(),
+        exp: expires_at.map(|t| t.timestamp()),
+        body,
     };
-    Ok(encode(
+    encode(
         &Header::new(Algorithm::HS256),
-        &claims,
+        &token,
         &EncodingKey::from_secret(secret.as_bytes()),
-    )?)
-}
-
-pub fn verify_user_jwt(secret: &str, token: &str) -> Result<UserJwtClaims, ApiError> {
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = true;
-    validation.leeway = 5;
-    let data = decode::<UserJwtClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
     )
-    .map_err(|_| ApiError::unauthorized("invalid or expired bearer token"))?;
-    if data.claims.kind != "user" {
-        return Err(ApiError::unauthorized("unexpected token kind"));
-    }
-    Ok(data.claims)
+    .map_err(|e| ApiError::internal(e.to_string()))
 }
 
-pub fn sign_pod_token(
-    secret: &str,
-    ws_id: &str,
-    generation: u64,
-    owner_id: &str,
-    ttl_secs: i64,
-) -> anyhow::Result<String> {
-    let now = Utc::now().timestamp();
-    let claims = PodTokenClaims {
-        kind: "pod".to_string(),
-        ws_id: ws_id.to_string(),
-        generation,
-        owner_id: owner_id.to_string(),
-        iat: now,
-        exp: now + ttl_secs,
-        jti: Uuid::new_v4().to_string(),
-    };
-    Ok(encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )?)
-}
-
-pub fn verify_pod_token(secret: &str, token: &str) -> Result<PodTokenClaims, ApiError> {
+/// `None` for a bad signature, another kind, or a token past its expiry.
+pub fn verify_token<T: DeserializeOwned>(secret: &str, kind: &str, raw: &str) -> Option<Token<T>> {
     let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = true;
-    validation.leeway = 5;
-    let data = decode::<PodTokenClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|_| ApiError::unauthorized("invalid or expired pod workspace token"))?;
-    if data.claims.kind != "pod" {
-        return Err(ApiError::unauthorized("unexpected token kind"));
-    }
-    Ok(data.claims)
-}
-
-pub fn sign_tunnel_ticket(
-    secret: &str,
-    ws_id: &str,
-    generation: u64,
-    owner_id: &str,
-    pod_addr: &str,
-    ttl_secs: i64,
-    editor_session: Option<&str>,
-) -> anyhow::Result<(String, chrono::DateTime<Utc>)> {
-    let now = Utc::now();
-    let exp_dt = now + chrono::Duration::seconds(ttl_secs);
-    let claims = TunnelTicketClaims {
-        kind: "tunnel".to_string(),
-        jti: Uuid::new_v4().to_string(),
-        ws_id: ws_id.to_string(),
-        generation,
-        owner_id: owner_id.to_string(),
-        pod_addr: pod_addr.to_string(),
-        iat: now.timestamp(),
-        exp: exp_dt.timestamp(),
-        editor_session: editor_session.map(str::to_string),
-    };
-    let token = encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )?;
-    Ok((token, exp_dt))
-}
-
-pub fn verify_tunnel_ticket(secret: &str, ticket: &str) -> Result<TunnelTicketClaims, ApiError> {
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = true;
-    validation.leeway = 2;
-    let data = decode::<TunnelTicketClaims>(
-        ticket,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|_| ApiError::unauthorized("invalid or expired tunnel ticket"))?;
-    if data.claims.kind != "tunnel" {
-        return Err(ApiError::unauthorized("unexpected ticket kind"));
-    }
-    Ok(data.claims)
+    validation.leeway = TOKEN_LEEWAY_SECS;
+    validation.required_spec_claims.clear();
+    validation.validate_aud = false;
+    let key = DecodingKey::from_secret(secret.as_bytes());
+    let token = decode::<Token<T>>(raw, &key, &validation).ok()?.claims;
+    (token.kind == kind && (token.exp.is_some() || kind == POD_TOKEN)).then_some(token)
 }
 
 /// Parses `X-Dev-Groups` header entries (`id:name` or `id=name` or bare `id`, comma-separated).
@@ -775,11 +687,11 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-/// Authenticate each request independently, never the proxy connection.
+/// Authenticates one request, never the proxy connection: Kerberos, or the dev header
+/// under `--dev-auth`. The second value answers a Kerberos client in `WWW-Authenticate`.
 pub async fn authenticate_request(
     headers: &HeaderMap,
     directory: &dyn DirectoryClient,
-    jwt_secret: &str,
     dev_auth: bool,
 ) -> Result<(CallerIdentity, Option<String>), ApiError> {
     if let Some((scheme, token)) = headers
@@ -807,90 +719,43 @@ pub async fn authenticate_request(
             }
         }
     }
-    authenticate_user(headers, directory, jwt_secret, dev_auth)
-        .await
-        .map(|caller| (caller, None))
-}
-
-pub async fn authenticate_user(
-    headers: &HeaderMap,
-    directory: &dyn DirectoryClient,
-    jwt_secret: &str,
-    dev_auth: bool,
-) -> Result<CallerIdentity, ApiError> {
-    // 1. Bearer JWT (machine/dev token)
-    if let Some(bearer) = extract_bearer_token(headers) {
-        let claims = verify_user_jwt(jwt_secret, bearer)?;
-        let identity = directory
-            .lookup_by_principal_id(&claims.sub)
-            .await
-            .map_err(|e| match e {
-                DirectoryError::Unavailable(msg) => ApiError::directory_unavailable(msg),
-                DirectoryError::NotFound(_) => {
-                    ApiError::unauthorized("user not found in directory")
-                }
-            })?;
-        if !identity.enabled {
-            return Err(ApiError::unauthorized("account is disabled"));
-        }
-        return Ok(identity);
-    }
-
-    // 3. Explicit dev-auth header opt-in (NEVER enabled unless --dev-auth is passed).
-    if dev_auth {
-        if let Some(dev_user) = headers
-            .get("x-dev-user")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let dev_groups = headers
-                .get("x-dev-groups")
-                .and_then(|v| v.to_str().ok())
-                .map(parse_dev_groups);
-
-            let lookup = if dev_user.contains('@') {
-                directory.lookup_by_upn(dev_user).await
+    let dev_user = headers
+        .get("x-dev-user")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|user| dev_auth && !user.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("missing authentication credentials"))?;
+    let dev_groups = headers
+        .get("x-dev-groups")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_dev_groups);
+    let lookup = if dev_user.contains('@') {
+        directory.lookup_by_upn(dev_user).await
+    } else {
+        directory.lookup_by_principal_id(dev_user).await
+    };
+    let identity = match (lookup, dev_groups) {
+        (Ok(identity), None) => identity,
+        (Ok(identity), Some(groups)) => CallerIdentity { groups, ..identity },
+        // A made-up person with the groups the header names.
+        (Err(DirectoryError::NotFound(_)), Some(groups)) => CallerIdentity {
+            principal_id: dev_user.to_string(),
+            upn: if dev_user.contains('@') {
+                dev_user.to_string()
             } else {
-                directory.lookup_by_principal_id(dev_user).await
-            };
-
-            match lookup {
-                Ok(mut identity) => {
-                    if !identity.enabled {
-                        return Err(ApiError::unauthorized("account is disabled"));
-                    }
-                    if let Some(groups) = dev_groups {
-                        identity.groups = groups;
-                    }
-                    return Ok(identity);
-                }
-                Err(DirectoryError::Unavailable(msg)) => {
-                    return Err(ApiError::directory_unavailable(msg));
-                }
-                Err(DirectoryError::NotFound(_)) => {
-                    if let Some(groups) = dev_groups {
-                        let upn = if dev_user.contains('@') {
-                            dev_user.to_string()
-                        } else {
-                            format!("{dev_user}@contoso.com")
-                        };
-                        return Ok(CallerIdentity {
-                            principal_id: dev_user.to_string(),
-                            upn,
-                            display_name: dev_user.to_string(),
-                            directory: DirectoryKind::Ad,
-                            enabled: true,
-                            groups,
-                        });
-                    }
-                    return Err(ApiError::unauthorized("dev user not found in directory"));
-                }
-            }
-        }
+                format!("{dev_user}@contoso.com")
+            },
+            display_name: dev_user.to_string(),
+            directory: DirectoryKind::Ad,
+            enabled: true,
+            groups,
+        },
+        (Err(err), _) => return Err(err.into()),
+    };
+    if !identity.enabled {
+        return Err(ApiError::unauthorized("account is disabled"));
     }
-
-    Err(ApiError::unauthorized("missing authentication credentials"))
+    Ok((identity, None))
 }
 
 /// Validates the internal service secret (`X-Internal-Secret`) used between `api` and `tunnel`.

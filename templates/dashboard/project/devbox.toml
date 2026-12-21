@@ -4,7 +4,6 @@
 # Starts FastAPI (127.0.0.1:8000) and Vite (0.0.0.0:5173) and stays in the foreground.
 # Stopping it stops both. On a fresh workspace it first installs dependencies offline.
 command = "scripts/dev.sh"
-port = 5173
 health_path = "/"
 
 [screenshot]

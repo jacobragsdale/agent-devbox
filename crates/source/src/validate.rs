@@ -261,11 +261,21 @@ fn is_placeholder_value(value: &str) -> bool {
         && words.all(|w| PLACEHOLDER_WORDS.contains(&w.to_ascii_lowercase().as_str()))
 }
 
+/// Whether a value is more likely a credential than a word, a route or, without quotes,
+/// a name in code: it has a digit, and mixed case or several digits.
+fn looks_generated(value: &str, quoted: bool) -> bool {
+    let digits = value.bytes().filter(u8::is_ascii_digit).count();
+    let mixed = value.bytes().any(|b| b.is_ascii_uppercase())
+        && value.bytes().any(|b| b.is_ascii_lowercase());
+    digits > 0 && (mixed || digits >= 4 || (quoted && !value.contains('/')))
+}
+
 struct SecretRule {
     re: Regex,
     label: &'static str,
     /// A heuristic for credentials without a known format. Its pattern captures the
-    /// value as `v`; a placeholder value or the allow marker passes it.
+    /// value; a placeholder value or the allow marker passes it. Captured as `random` or
+    /// `bare` instead of `v`, the value must also look generated.
     generic: bool,
 }
 
@@ -303,7 +313,17 @@ fn secret_patterns() -> &'static [SecretRule] {
                 CREDENTIAL_IN_URL,
             ),
             (
-                r#"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|client[_-]?secret)\b\s*[:=]\s*["'](?P<v>[^"'\s]{12,})["']"#,
+                r#"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|client[_-]?secret)\b["']?\s*[:=]\s*["'](?P<v>[^"'\s]{12,})["']"#,
+                HARD_CODED_CREDENTIAL,
+            ),
+            // A longer name (`DB_PASSWORD`, `jwtSecret`, `SECRET_KEY`), maybe with a type.
+            (
+                r#"(?i)\b[a-z0-9_-]*(?:password|passwd|pwd|passphrase|secret|(?:secret|api|access|private|signing|encryption)[_-]?key|(?:access|auth|refresh|bearer)[_-]?token)["']?\]?\s*(?::\s*[a-z][a-z0-9_.]*\s*=|:=|[:=])\s*["'](?P<random>[^"'\s]{12,})["']"#,
+                HARD_CODED_CREDENTIAL,
+            ),
+            // The same without quotes, as in an env file, YAML or a shell script.
+            (
+                r#"(?i)\b[a-z0-9_-]*(?:password|passwd|pwd|passphrase|secret|(?:secret|api|access|private|signing|encryption)[_-]?key|(?:access|auth|refresh|bearer)[_-]?token)["']?\s*[:=]\s*(?P<bare>[^\s"'`,;(){}\[\]<>$.]{12,})(?:[\s,;]|$)"#,
                 HARD_CODED_CREDENTIAL,
             ),
         ];
@@ -328,8 +348,11 @@ pub fn find_secret(text: &str) -> Option<(u32, &'static str)> {
                 // value later in it.
                 !allowed
                     && rule.re.captures_iter(line).any(|c| {
-                        c.name("v")
-                            .is_none_or(|v| !is_placeholder_value(v.as_str()))
+                        let value = |name| c.name(name).map(|v| v.as_str());
+                        let suspect = value("v")
+                            .or(value("random").filter(|v| looks_generated(v, true)))
+                            .or(value("bare").filter(|v| looks_generated(v, false)));
+                        suspect.is_some_and(|v| !is_placeholder_value(v))
                     })
             } else {
                 rule.re.is_match(line)
@@ -512,6 +535,14 @@ mod tests {
             format!("TOKEN={gitlab}"),
             db_url(&["Zq8v", "Lr2mTx"].concat()),
             format!("password = \"{}\"", random_password()),
+            format!("{{ \"password\": \"{}\" }}", random_password()),
+            format!("DB_PASSWORD={}", random_password()),
+            format!("  - DB_PASSWORD={}  # local", random_password()),
+            format!("SECRET_KEY = '{}'", random_password()),
+            format!("API_KEY: str = \"{}\"", random_password()),
+            format!("jwtSecret: \"{}\",", random_password()),
+            format!("db_password: {}", random_password()),
+            format!("SESSION_SECRET={}", "9f86d081".repeat(4)),
         ];
         for line in &found {
             assert!(find_secret(line).is_some(), "{line}");
@@ -529,6 +560,12 @@ mod tests {
             db_url("${DB_PASSWORD}"),
             "url = \"https://example.com/a:b@c\"".to_string(),
             "const secret = process.env.SECRET_VALUE_NAME;".to_string(),
+            "DB_PASSWORD=${DB_PASSWORD}".to_string(),
+            "db_password = os.environ[\"DB_PASSWORD\"]".to_string(),
+            "resetPassword: \"/api/v1/reset-password\",".to_string(),
+            "RESET_PASSWORD = \"reset-password-page\"".to_string(),
+            "password: passwordFromTheForm,".to_string(),
+            "user_password = hash_password_v2(raw)".to_string(),
         ];
         for line in &clean {
             assert_eq!(find_secret(line), None, "{line}");

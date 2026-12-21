@@ -101,6 +101,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.api.existingSecret }}
                   key: ADB_JWT_SECRET
+            - name: ADB_TICKET_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.existingSecret }}
+                  key: ADB_TICKET_SECRET
             - name: ADB_INTERNAL_SECRET
               valueFrom:
                 secretKeyRef:
@@ -134,10 +139,6 @@ spec:
               value: {{ include "agent-devbox.apps.domain" $apps.domains.dev | quote }}
             - name: ADB_APPS_PROD_DOMAIN
               value: {{ include "agent-devbox.apps.domain" $apps.domains.prod | quote }}
-            # ingress-nginx accepts only 2xx, 401 and 403 from the authorization URL and does
-            # the sign-in redirect itself. Traefik passes the API's 302 through.
-            - name: ADB_GATEWAY_UNAUTHENTICATED
-              value: {{ ternary "unauthorized" "redirect" (eq $apps.gateway.kind "nginx") | quote }}
             - name: ADB_SOURCE
               value: {{ $apps.api.source | quote }}
             {{- if eq $apps.api.source "local" }}

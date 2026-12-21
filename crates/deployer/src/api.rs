@@ -8,7 +8,7 @@ use agent_devbox_protocol::{BuiltOutcome, DesiredResponse, ObservedAck, Observed
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::registry::tail;
@@ -58,18 +58,14 @@ fn envelope_error(bytes: &[u8]) -> Option<String> {
     Some(tail(message, 300))
 }
 
-/// Accepts the API's `Envelope` (`{"ok":true,"data":...}`) or a bare body.
+/// The `data` of the API's `Envelope`.
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let value: Value = serde_json::from_slice(bytes).context("response is not JSON")?;
-    if let Some(ok) = value.get("ok").and_then(Value::as_bool) {
-        if !ok {
-            let message = envelope_error(bytes).unwrap_or_else(|| "no message".into());
-            bail!("API error: {message}");
-        }
-        let data = value.get("data").cloned().unwrap_or(Value::Null);
-        return serde_json::from_value(data).context("unexpected response data");
+    #[derive(Deserialize)]
+    struct Success<T> {
+        data: T,
     }
-    serde_json::from_value(value).context("unexpected response body")
+    let success: Success<T> = serde_json::from_slice(bytes).context("unexpected response")?;
+    Ok(success.data)
 }
 
 pub struct ApiClient {
@@ -165,16 +161,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_envelopes_and_bare_bodies() {
+    fn decodes_envelopes() {
         let ack: ObservedAck = decode(br#"{"ok":true,"data":{"accepted":2,"stale":1}}"#).unwrap();
         assert_eq!(ack.accepted, 2);
-        let ack: ObservedAck = decode(br#"{"accepted":3,"stale":0}"#).unwrap();
-        assert_eq!(ack.accepted, 3);
-        let err = decode::<ObservedAck>(
-            br#"{"ok":false,"error":{"code":"unauthorized","message":"bad token"}}"#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("bad token"));
+        assert!(decode::<ObservedAck>(br#"{"accepted":3,"stale":0}"#).is_err());
+        let error = br#"{"ok":false,"error":{"code":"unauthorized","message":"bad token"}}"#;
+        assert!(decode::<ObservedAck>(error).is_err());
+        assert_eq!(envelope_error(error).as_deref(), Some("bad token"));
     }
 
     #[tokio::test]

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use agent_devbox_protocol::{workspace_ssh_principal, DataTier, EnvSpec, WorkspaceRuntimeStatus};
@@ -561,18 +560,14 @@ impl WorkspaceRuntime for KubeRuntime {
     async fn scale_to_zero(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
         let stss: Api<StatefulSet> = Api::namespaced(self.client.clone(), &ws.namespace);
         let patch = json!({ "spec": { "replicas": 0 } });
-        match stss
-            .patch(
+        ignore_404(
+            stss.patch(
                 &statefulset_name(&ws.id),
                 &PatchParams::default(),
                 &Patch::Merge(&patch),
             )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(()),
-            Err(e) => Err(RuntimeError::Kube(e)),
-        }
+            .await,
+        )
     }
 
     async fn delete_workspace(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
@@ -665,11 +660,19 @@ fn ignore_404<T>(res: Result<T, kube::Error>) -> Result<(), RuntimeError> {
     }
 }
 
+/// A [`MemoryRuntime`] call that tests can make fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCall {
+    Start,
+    Stop,
+    Delete,
+}
+
 /// In-memory runtime for local development and end-to-end tunnel tests.
 #[derive(Clone, Default)]
 pub struct MemoryRuntime {
     inner: Arc<RwLock<HashMap<String, MemoryWorkspaceState>>>,
-    fail_deletes: Arc<AtomicBool>,
+    failing: Arc<std::sync::Mutex<Vec<RuntimeCall>>>,
     /// Where a started workspace's token is written, as the kube runtime's Secret mounts it
     /// at `/run/agent-devbox/ssh/workspace_token`. Lab processes only (`--dev-auth`).
     token_dir: Option<std::path::PathBuf>,
@@ -750,9 +753,22 @@ impl MemoryRuntime {
         }
     }
 
-    /// Makes `delete_workspace` fail, as a cluster that refuses the delete would.
-    pub fn set_fail_deletes(&self, fail: bool) {
-        self.fail_deletes.store(fail, Ordering::SeqCst);
+    /// The calls that fail from now on, as a cluster that refuses them would.
+    pub fn set_failing(&self, calls: &[RuntimeCall]) {
+        *self.failing.lock().unwrap_or_else(|e| e.into_inner()) = calls.to_vec();
+    }
+
+    fn check(&self, call: RuntimeCall) -> Result<(), RuntimeError> {
+        let failing = self.failing.lock().unwrap_or_else(|e| e.into_inner());
+        if failing.contains(&call) {
+            return Err(RuntimeError::Other(format!("injected {call:?} failure")));
+        }
+        Ok(())
+    }
+
+    /// Forgets a workspace, as a cluster whose objects were removed by hand would.
+    pub async fn lose(&self, workspace_id: &str) {
+        self.inner.write().await.remove(workspace_id);
     }
 }
 
@@ -766,6 +782,7 @@ impl WorkspaceRuntime for MemoryRuntime {
         ssh_user_ca_pubkey: &str,
         workspace_token: &str,
     ) -> Result<RuntimeInspect, RuntimeError> {
+        self.check(RuntimeCall::Start)?;
         self.write_token(&ws.id, workspace_token)?;
         let mut map = self.inner.write().await;
         let principal = workspace_ssh_principal(&ws.id, ws.generation);
@@ -799,6 +816,7 @@ impl WorkspaceRuntime for MemoryRuntime {
     }
 
     async fn scale_to_zero(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
+        self.check(RuntimeCall::Stop)?;
         let mut map = self.inner.write().await;
         if let Some(entry) = map.get_mut(&ws.id) {
             entry.status = WorkspaceRuntimeStatus::Stopped;
@@ -808,9 +826,7 @@ impl WorkspaceRuntime for MemoryRuntime {
     }
 
     async fn delete_workspace(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
-        if self.fail_deletes.load(Ordering::SeqCst) {
-            return Err(RuntimeError::Other("injected delete failure".into()));
-        }
+        self.check(RuntimeCall::Delete)?;
         let mut map = self.inner.write().await;
         if let Some(entry) = map.get_mut(&ws.id) {
             entry.status = WorkspaceRuntimeStatus::Stopped;

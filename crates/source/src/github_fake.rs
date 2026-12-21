@@ -95,6 +95,10 @@ pub(crate) struct FakeState {
     pub ignore_run_filters: bool,
     /// GitHub accepts `custom_properties` on create; older hosts ignore it.
     pub ignore_create_properties: bool,
+    /// A repository rule refuses every ref update.
+    pub refuse_ref_updates: bool,
+    /// Take a dispatch, then drop the connection.
+    pub drop_dispatch_answers: bool,
     /// The property query is search-backed and can miss a fresh stamp.
     pub lag_property_search: bool,
 }
@@ -408,6 +412,7 @@ impl FakeState {
                 let branch = body["ref"].as_str().unwrap_or_default();
                 let run = self.run_json(release, branch, "workflow_dispatch", WORKFLOW);
                 self.runs.push(run);
+                assert!(!self.drop_dispatch_answers, "drops the connection");
                 (204, Value::Null)
             }
             (
@@ -607,6 +612,9 @@ impl FakeState {
                 };
                 if !repo.commits.contains_key(&sha) {
                     return fail(422, "Object does not exist");
+                }
+                if self.refuse_ref_updates {
+                    return fail(422, "Repository rule violations found");
                 }
                 if !force && !is_ancestor(repo, &current, &sha) {
                     return fail(422, "Update is not a fast forward");

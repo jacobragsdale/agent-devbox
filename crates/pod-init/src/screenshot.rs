@@ -187,8 +187,8 @@ pub async fn take(
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<ToolResult, ToolError> {
     let cfg = config::load(&ws.project_root)?;
-    let (port, health_path) = preview::target(ws);
-    if !preview::healthy(port, &health_path).await {
+    let port = ws.preview_port;
+    if !preview::healthy(ws, &preview::health_path(ws)).await {
         return Err(with_hint(
             tool_err(
                 reason::INVALID_INPUT,

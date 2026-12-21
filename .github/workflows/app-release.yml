@@ -1,5 +1,5 @@
 # The one release workflow for managed apps. The platform server dispatches it for one saved commit of one app
-# repository; nothing in the app's repository decides how it is built. Three jobs, each holding only what it needs:
+# repository; nothing in the app's repository decides how it is built. Two jobs, each holding only what it needs:
 #
 #   fetch    holds the read-only fetch App's key and a contents: read token for this repository. It checks out this
 #            repository at the workflow's own commit and packs the recipe (pipeline/recipe-bundle.sh); mints a token
@@ -8,22 +8,21 @@
 #   build    holds nothing: permissions {}, no checkout, no secrets, no id-token, no registry login, no shared cache.
 #            It gets the recipe and the tree as artifacts and runs the app's code only inside
 #            pipeline/recipe/build.sh's sandboxed BuildKit steps. Uploads image-<release_id>: image.tar, evidence.json.
-#   publish  holds an OIDC token for Azure and nothing of the app but image-<release_id>, which it re-checks before
-#            pushing the image by digest. No checkout. It runs only where vars.ADB_PUBLISH is `acr`; elsewhere the dev
-#            deployer imports the artifact itself.
+#
+# Neither job can push an image: the dev deployer imports image-<release_id> after checking the run and its evidence.
 #
 # The fetch App is a third GitHub App, separate from the content App the server writes with: contents read only,
 # installed on the apps organization. The content App's key never appears in this repository, so a workflow pushed
 # to any branch here can at most read app repositories.
 #
-# Inputs reach shell only through `env:`, and are checked against strict patterns first in every job.
+# Inputs reach shell only through `env:`. fetch checks them against strict patterns first, and build runs only after
+# fetch has succeeded.
 # scripts/pipeline-check.py holds this file to those rules.
 #
 # PORT: runs-on labels (ephemeral runners; a separate pool for build), vars.ADB_APPS_ORG, vars.ADB_BASIS_UI_URL,
-# vars.ADB_NPM_REGISTRY, vars.ADB_UV_INDEX_URL, vars.ADB_BUILDKIT_IMAGE, vars.ADB_REGISTRY, vars.ADB_REGISTRY_NAME,
-# vars.ADB_AZURE_CLIENT_ID, vars.ADB_AZURE_TENANT_ID, vars.ADB_AZURE_SUBSCRIPTION_ID, vars.ADB_PUBLISH, and the fetch
-# App's ADB_FETCH_APP_ID and ADB_FETCH_APP_KEY. Where the plan allows, also keep the fetch App's secrets in an
-# environment limited to the dispatch ref (hardening on top; nothing here relies on it).
+# vars.ADB_NPM_REGISTRY, vars.ADB_UV_INDEX_URL, vars.ADB_BUILDKIT_IMAGE, and the fetch App's ADB_FETCH_APP_ID and
+# ADB_FETCH_APP_KEY. Where the plan allows, also keep the fetch App's secrets in an environment limited to the
+# dispatch ref (hardening on top; nothing here relies on it).
 name: app-release
 run-name: adb-release ${{ inputs.release_id }}
 
@@ -193,22 +192,6 @@ jobs:
     # No token scopes, no checkout, no secrets, no id-token, no registry login and no cache shared with any other build.
     permissions: {}
     steps:
-      - name: Check inputs
-        env:
-          RELEASE_ID: ${{ inputs.release_id }}
-          APP_ID: ${{ inputs.app_id }}
-          REPO_ID: ${{ inputs.repo_id }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-          TEMPLATE_VERSION: ${{ inputs.template_version }}
-        run: |
-          set -euo pipefail
-          bad() { echo "::error::$1 is not valid"; exit 1; }
-          [[ "$RELEASE_ID" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$ ]] || bad release_id
-          [[ "$APP_ID" =~ ^[a-z0-9]{8,24}$ ]] || bad app_id
-          [[ "$REPO_ID" =~ ^[1-9][0-9]{0,18}$ ]] || bad repo_id
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || bad source_commit
-          [[ "$TEMPLATE_VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || bad template_version
-
       - name: Download the recipe
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -285,119 +268,3 @@ jobs:
             ${{ runner.temp }}/out/evidence.json
           retention-days: 3
           if-no-files-found: ignore
-
-  publish:
-    needs: build
-    if: vars.ADB_PUBLISH == 'acr'
-    runs-on: ubuntu-24.04 # PORT: ephemeral runners of the platform pool; needs az and skopeo
-    timeout-minutes: 15
-    # The only job with an id-token, and it has no environment. Its OIDC subject is
-    # repo:<org>/<this repository>:ref:refs/heads/<branch>, so one federated credential on the publishing identity
-    # covers it. GitHub's default subject names the repository and branch, not the workflow: to tie the credential to
-    # this one workflow as well, set the repository's OIDC subject template to include job_workflow_ref (PORT).
-    permissions:
-      id-token: write
-    steps:
-      - name: Check inputs
-        env:
-          RELEASE_ID: ${{ inputs.release_id }}
-          APP_ID: ${{ inputs.app_id }}
-          REPO_ID: ${{ inputs.repo_id }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-          TEMPLATE_VERSION: ${{ inputs.template_version }}
-        run: |
-          set -euo pipefail
-          bad() { echo "::error::$1 is not valid"; exit 1; }
-          [[ "$RELEASE_ID" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$ ]] || bad release_id
-          [[ "$APP_ID" =~ ^[a-z0-9]{8,24}$ ]] || bad app_id
-          [[ "$REPO_ID" =~ ^[1-9][0-9]{0,18}$ ]] || bad repo_id
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || bad source_commit
-          [[ "$TEMPLATE_VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || bad template_version
-
-      # No checkout, no recipe and no source tree: only the build's artifact.
-      - name: Download the image
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: image-${{ inputs.release_id }}
-          path: ${{ runner.temp }}/image
-
-      - name: Check the evidence
-        env:
-          APP_ID: ${{ inputs.app_id }}
-          RELEASE_ID: ${{ inputs.release_id }}
-          REPO_ID: ${{ inputs.repo_id }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-        run: |
-          set -euo pipefail
-          python3 - "$RUNNER_TEMP/image" <<'PY'
-          import hashlib, json, os, pathlib, sys, tarfile
-          d = pathlib.Path(sys.argv[1])
-          names = sorted(p.name for p in d.iterdir())
-          assert names == ["evidence.json", "image.tar"], f"the artifact holds {names}"
-          ev = json.loads((d / "evidence.json").read_text())
-          want = {
-              "app_id": os.environ["APP_ID"], "release_id": os.environ["RELEASE_ID"],
-              "repo_id": int(os.environ["REPO_ID"]), "source_commit": os.environ["SOURCE_COMMIT"],
-              "run_id": int(os.environ["GITHUB_RUN_ID"]), "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              "pipeline_commit": os.environ["GITHUB_SHA"],
-          }
-          for key, value in want.items():
-              assert ev.get(key) == value, f"evidence {key} is {ev.get(key)!r}, not {value!r}"
-          failed = [c["name"] for c in ev["checks"] if not c["passed"]]
-          assert ev["checks"] and not failed, f"checks failed: {failed}"
-          h = hashlib.sha256()
-          with open(d / "image.tar", "rb") as f:
-              for chunk in iter(lambda: f.read(1 << 20), b""):
-                  h.update(chunk)
-          assert h.hexdigest() == ev["image_tar_sha256"], "image.tar does not match its evidence"
-          with tarfile.open(d / "image.tar") as tar:
-              index = json.load(tar.extractfile("index.json"))
-          assert len(index["manifests"]) == 1, "image.tar holds more than one manifest"
-          digest = index["manifests"][0]["digest"]
-          assert digest.startswith("sha256:") and len(digest) == 71, digest
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write(f"IMAGE_DIGEST={digest}\n")
-          print(f"evidence matches; image {digest}")
-          PY
-
-      - name: Sign in to Azure
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ vars.ADB_AZURE_CLIENT_ID }} # PORT: the publishing identity's client ID
-          tenant-id: ${{ vars.ADB_AZURE_TENANT_ID }} # PORT: tenant ID
-          subscription-id: ${{ vars.ADB_AZURE_SUBSCRIPTION_ID }} # PORT: subscription holding the registry
-
-      - name: Push by digest
-        env:
-          APP_ID: ${{ inputs.app_id }}
-          RELEASE_ID: ${{ inputs.release_id }}
-          REGISTRY: ${{ vars.ADB_REGISTRY }}
-          REGISTRY_NAME: ${{ vars.ADB_REGISTRY_NAME }}
-        run: |
-          set -euo pipefail
-          [[ "$REGISTRY" =~ ^[a-z0-9.-]+$ ]] || { echo "::error::vars.ADB_REGISTRY is not a registry host"; exit 1; }
-          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no image digest"; exit 1; }
-          # The image's name comes from the app ID only.
-          target="$REGISTRY/apps/$APP_ID"
-          az acr login --name "$REGISTRY_NAME" >/dev/null
-          skopeo copy --retry-times 2 --preserve-digests --dest-authfile "$HOME/.docker/config.json" \
-            "oci-archive:$RUNNER_TEMP/image/image.tar" "docker://$target@$IMAGE_DIGEST"
-          pushed=$(skopeo inspect --authfile "$HOME/.docker/config.json" --raw "docker://$target@$IMAGE_DIGEST" \
-            | sha256sum | cut -d' ' -f1)
-          [ "sha256:$pushed" = "$IMAGE_DIGEST" ] || { echo "::error::the registry holds a different manifest"; exit 1; }
-          mkdir -p "$RUNNER_TEMP/published"
-          jq -n --arg app "$APP_ID" --arg release "$RELEASE_ID" --arg image "$target" --arg digest "$IMAGE_DIGEST" \
-            '{app_id: $app, release_id: $release, image: $image, digest: $digest}' > "$RUNNER_TEMP/published/published.json"
-          {
-            echo "### Published"
-            echo
-            echo "\`$target@$IMAGE_DIGEST\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: published-${{ inputs.release_id }}
-          path: ${{ runner.temp }}/published/published.json
-          retention-days: 3
-          if-no-files-found: error

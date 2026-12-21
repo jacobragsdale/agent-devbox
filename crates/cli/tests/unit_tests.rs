@@ -34,11 +34,16 @@ fn sign_test_cert(valid_after: u64, valid_before: u64) -> String {
     cert.to_openssh().unwrap()
 }
 
+fn url(raw: &str) -> Url {
+    Url::parse(raw).unwrap()
+}
+
 #[test]
 fn ssh_config_stanza_has_required_hardening_and_no_percent_n() {
     let stanza = render_ssh_config_stanza(
         "adb-01j9x7k2ab",
         Path::new(r"C:\ProgramData\agent-devbox\agent-devbox.exe"),
+        &url("https://lab.contoso.internal:8443/"),
         Path::new(r"C:\Users\alice\AppData\Local\agent-devbox\ssh\id_ed25519"),
         Path::new(r"C:\Users\alice\AppData\Local\agent-devbox\ssh\certs\adb-01j9x7k2ab-cert.pub"),
         Path::new(r"C:\Users\alice\AppData\Local\agent-devbox\ssh\known_hosts"),
@@ -46,7 +51,7 @@ fn ssh_config_stanza_has_required_hardening_and_no_percent_n() {
     .unwrap();
 
     assert!(stanza.contains(
-        r#"Match host adb-01j9x7k2ab exec "C:/ProgramData/agent-devbox/agent-devbox.exe ssh-cert adb-01j9x7k2ab""#
+        r#"Match host adb-01j9x7k2ab exec "C:/ProgramData/agent-devbox/agent-devbox.exe --url https://lab.contoso.internal:8443 ssh-cert adb-01j9x7k2ab""#
     ));
     assert!(stanza.contains("Host adb-01j9x7k2ab"));
     assert!(stanza.contains("User dev"));
@@ -55,7 +60,7 @@ fn ssh_config_stanza_has_required_hardening_and_no_percent_n() {
     assert!(stanza.contains("ServerAliveInterval 30"));
     assert!(stanza.contains("ServerAliveCountMax 3"));
     assert!(stanza.contains(
-        r#"ProxyCommand "C:/ProgramData/agent-devbox/agent-devbox.exe" ssh-proxy adb-01j9x7k2ab"#
+        r#"ProxyCommand "C:/ProgramData/agent-devbox/agent-devbox.exe" --url https://lab.contoso.internal:8443 ssh-proxy adb-01j9x7k2ab"#
     ));
     assert!(!stanza.contains("%n"), "must never interpolate raw %n");
     assert!(!stanza.contains('\\') || stanza.contains(r#"\""#));
@@ -65,21 +70,48 @@ fn ssh_config_stanza_has_required_hardening_and_no_percent_n() {
 fn ssh_config_upsert_replaces_single_stanza_preserving_others() {
     let dir = TempDir::new().unwrap();
     let exe = Path::new("/usr/local/bin/agent-devbox");
+    let base = url("https://devbox.example.com");
+    let upsert = |alias, exe| upsert_ssh_config(dir.path(), alias, exe, &base).unwrap();
 
-    let cfg = upsert_ssh_config(dir.path(), "adb-01j9x7k2aa", exe).unwrap();
-    upsert_ssh_config(dir.path(), "adb-01j9x7k2bb", exe).unwrap();
-    upsert_ssh_config(
-        dir.path(),
-        "adb-01j9x7k2aa",
-        Path::new("/opt/bin/agent-devbox"),
-    )
-    .unwrap();
+    let cfg = upsert("adb-01j9x7k2aa", exe);
+    upsert("adb-01j9x7k2bb", exe);
+    upsert("adb-01j9x7k2aa", Path::new("/opt/bin/agent-devbox"));
 
     let text = std::fs::read_to_string(&cfg).unwrap();
     assert_eq!(text.matches("Host adb-01j9x7k2aa").count(), 1);
     assert_eq!(text.matches("Host adb-01j9x7k2bb").count(), 1);
     assert!(text.contains("/opt/bin/agent-devbox"));
     assert!(text.contains("/usr/local/bin/agent-devbox"));
+
+    // The URL goes into a command line that SSH hands to a shell.
+    let odd = url("https://devbox.example.com/$(id)");
+    assert!(upsert_ssh_config(dir.path(), "adb-01j9x7k2aa", exe, &odd).is_err());
+}
+
+#[test]
+fn chats_opening_workspaces_at_once_keep_each_others_ssh_entries() {
+    let dir = TempDir::new().unwrap();
+    let base = url("https://devbox.example.com");
+    let exe = Path::new("/usr/local/bin/agent-devbox");
+    let aliases: Vec<String> = (0..24).map(|i| format!("adb-01j9x7k2{i:02}")).collect();
+    let keys: Vec<String> = std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for alias in &aliases {
+            threads.push(scope.spawn(|| {
+                upsert_known_hosts(dir.path(), alias, "ssh-ed25519 AAAAkey").unwrap();
+                upsert_ssh_config(dir.path(), alias, exe, &base).unwrap();
+                ensure_keypair(dir.path()).unwrap()
+            }));
+        }
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(keys.iter().all(|key| key == &keys[0]), "one key pair");
+    let read = |name| std::fs::read_to_string(dir.path().join("ssh").join(name)).unwrap();
+    let (config, hosts) = (read("config"), read("known_hosts"));
+    for alias in &aliases {
+        assert!(config.contains(&format!("Host {alias}\n")), "{alias}");
+        assert!(hosts.contains(&format!("{alias} ssh-ed25519")), "{alias}");
+    }
 }
 
 #[test]
@@ -154,13 +186,9 @@ fn json_spill_over_12kb_redacts_secrets_and_sets_0600() {
     let big_items: Vec<_> = (0..400)
         .map(|i| json!({ "idx": i, "text": "x".repeat(40), "api_token": "tok_secret_value_123" }))
         .collect();
-    let payload = json!({
-        "items": big_items,
-        "note": "raw bearer_secret_xyz999 in text"
-    });
-    let env = Envelope::ok(payload);
+    let env = Envelope::ok(json!({ "items": big_items }));
 
-    let out = format_bounded_json(&env, dir.path(), &["bearer_secret_xyz999"]).unwrap();
+    let out = format_bounded_json(&env, dir.path()).unwrap();
     assert!(out.len() <= MAX_STDOUT_BYTES, "stdout JSON exceeded 12 KB");
 
     let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -170,7 +198,6 @@ fn json_spill_over_12kb_redacts_secrets_and_sets_0600() {
     let spilled = std::fs::read_to_string(spill_path).unwrap();
     assert!(spilled.len() > MAX_STDOUT_BYTES);
     assert!(!spilled.contains("tok_secret_value_123"));
-    assert!(!spilled.contains("bearer_secret_xyz999"));
     assert!(spilled.contains("[REDACTED]"));
 
     #[cfg(unix)]
@@ -270,6 +297,35 @@ fn proxy_env_respects_no_proxy() {
 }
 
 #[test]
+fn doctor_never_prints_proxy_credentials() {
+    let dir = TempDir::new().unwrap();
+    for json in [true, false] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_agent-devbox"));
+        cmd.env("AGENT_DEVBOX_STATE_DIR", dir.path())
+            .env("HOME", dir.path())
+            .env("HTTPS_PROXY", "http://bob:s3cr%40t@127.0.0.1:1")
+            .env("HTTP_PROXY", "bob:s3cr%40t@127.0.0.1:1")
+            .env("NO_PROXY", "none.example.com")
+            .args([
+                "--url",
+                "https://devbox.example.com",
+                "--timeout",
+                "2",
+                "doctor",
+            ])
+            .args(json.then_some("--json"));
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("s3cr") && !text.contains("bob"), "{text}");
+        assert!(text.contains("http://***@127.0.0.1:1"), "{text}");
+    }
+}
+
+#[test]
 fn validators_reject_traversal_and_bad_aliases() {
     assert_eq!(
         parse_env_id("fi/python-data").unwrap(),
@@ -356,7 +412,6 @@ async fn cli_dry_run_commands_do_not_touch_server_or_disk() {
     ] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_agent-devbox"))
             .env("AGENT_DEVBOX_STATE_DIR", dir.path())
-            .env("AGENT_DEVBOX_TOKEN", "test-token-123456")
             .args(&args)
             .output()
             .unwrap();

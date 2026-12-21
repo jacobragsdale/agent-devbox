@@ -18,6 +18,7 @@ clap.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 http.workspace = true
+percent-encoding = "2.3"
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -33,6 +34,9 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+agent-devbox-pod-init = { path = "../pod-init" }
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }

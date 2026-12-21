@@ -17,7 +17,6 @@ use crate::ssh::write_private_file_atomic;
 pub fn format_bounded_json<T: Serialize>(
     envelope: &Envelope<T>,
     state_dir: &Path,
-    extra_secrets: &[&str],
 ) -> CliResult<String> {
     let mut value = serde_json::to_value(envelope).map_err(|e| {
         CliError::new(
@@ -33,7 +32,7 @@ pub fn format_bounded_json<T: Serialize>(
             format!("failed to format output JSON: {e}"),
         )
     })?;
-    let redacted = redact_text(&raw, extra_secrets);
+    let redacted = redact_text(&raw, &[]);
 
     if redacted.len() <= MAX_STDOUT_BYTES {
         return Ok(redacted);
@@ -140,11 +139,7 @@ pub fn write_stderr_line(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
-pub fn emit_json<T: Serialize>(
-    envelope: &Envelope<T>,
-    state_dir: &Path,
-    extra_secrets: &[&str],
-) -> CliResult<()> {
-    let formatted = format_bounded_json(envelope, state_dir, extra_secrets)?;
+pub fn emit_json<T: Serialize>(envelope: &Envelope<T>, state_dir: &Path) -> CliResult<()> {
+    let formatted = format_bounded_json(envelope, state_dir)?;
     write_stdout_line(&formatted)
 }

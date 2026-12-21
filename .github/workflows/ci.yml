@@ -17,63 +17,49 @@ env:
   CARGO_BUILD_JOBS: "2"
 
 jobs:
-  rust:
-    name: Rust (fmt, clippy, test)
-    runs-on: ubuntu-latest
+  check:
+    name: scripts/check.sh and the Phase 0 smoke
+    runs-on: ubuntu-24.04 # has helm, shellcheck and rustup
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: check
+        ports:
+          - "5432:5432"
+        options: --health-cmd "pg_isready --host 127.0.0.1" --health-interval 2s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://postgres:check@127.0.0.1:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install the Kerberos build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libkrb5-dev libclang-dev
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
 
-      - name: Check formatting
-        run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Run clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: ./scripts/check.sh
 
-      - name: Run workspace tests
-        run: cargo test --locked --workspace -- --test-threads=4
-
-      - name: Run local Phase 0 smoke suite
+      - name: Phase 0 smoke
+        env:
+          ADB_DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
         run: ./scripts/phase0-smoke.sh
 
   windows-check:
     name: Windows CLI cross-check (x86_64-pc-windows-gnu)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install mingw-w64
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu && rustup default stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Check agent-devbox CLI for Windows target
-        run: cargo check --locked -p agent-devbox-cli --target x86_64-pc-windows-gnu
-
-  lint:
-    name: Scripts & Helm lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: ShellCheck scripts
-        run: shellcheck scripts/*.sh
-
-      - uses: azure/setup-helm@v4
-
-      - name: Lint Helm chart
-        run: |
-          if [ -d deploy/helm/agent-devbox ]; then
-            helm lint deploy/helm/agent-devbox
-          else
-            echo "deploy/helm/agent-devbox not present yet; skipping helm lint"
-          fi
+      - run: cargo check --locked -p agent-devbox-cli --target x86_64-pc-windows-gnu

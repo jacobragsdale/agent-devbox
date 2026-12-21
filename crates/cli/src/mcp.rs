@@ -16,27 +16,26 @@ use std::time::Duration;
 
 use agent_devbox_protocol::limits::{MAX_SCREENSHOT_BYTES, MAX_TOOL_TEXT_BYTES};
 use agent_devbox_protocol::{
-    is_valid_project_path, is_valid_slug, reasons, AccessChangeRequest, AccessScope,
-    AppCreateRequest, AppOpenRequest, AppRestoreRequest, AppSummary, ConfirmationRequired,
-    ExitCode, PodStopRequest, PreviewAction, ReleaseCreateRequest, ReleasePromoteRequest,
-    RollbackRequest, SaveStatus, TextEdit, ToolError, ToolOp, ToolResult,
+    is_valid_project_path, reasons, AppOpenRequest, AppSummary, ConfirmationRequired, ExitCode,
+    PreviewAction, SaveStatus, TextEdit, ToolError, ToolOp, ToolResult,
 };
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::apps::{fit_list, save_summary, shorten};
 use crate::client::ApiClient;
-use crate::config::parse_env_id;
-use crate::error::CliError;
+use crate::error::{with_retry_id, CliError, CliResult};
 use crate::explain::explain_tool;
-use crate::ids::{request_id_or_new, validate_app_ref, validate_commit};
+use crate::ids::{new_request_id, request_id_or_new, validate_app_ref};
 use crate::lines::{read_bounded_line, LineRead};
+use crate::ops::{self, Change};
 use crate::output::write_stderr_line;
 use crate::session::{ssh_program, Cancel, WorkspaceSession, IDLE_SHUTDOWN};
-use crate::workspace::{cli_reason, current_exe, open_app, start_session, APP_START_WAIT};
+use crate::workspace::{current_exe, open_app, start_session, APP_START_WAIT};
 
 /// Newest first. A client asking for another version gets the newest.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
@@ -384,9 +383,37 @@ fn text_item(text: String) -> Value {
     json!({ "type": "text", "text": bound_text(text) })
 }
 
-/// True when `v` fits a tool result's text bound with room to spare.
-fn fits_tool(v: &Value) -> bool {
-    serde_json::to_string(v).is_ok_and(|t| t.len() + 256 <= MAX_TOOL_TEXT_BYTES)
+fn shorten(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
+/// `base` with `full` under `key`, or, when that is too long for one answer, the same items
+/// in their `compact` form, as many as fit, and a note.
+fn fit_list(
+    mut base: Map<String, Value>,
+    key: &str,
+    full: Vec<Value>,
+    compact: Vec<Value>,
+) -> Value {
+    let fits = |v: &Map<String, Value>| {
+        serde_json::to_string(v).is_ok_and(|t| t.len() <= MAX_TOOL_TEXT_BYTES)
+    };
+    base.insert(key.into(), json!(full));
+    let mut items = compact;
+    while !fits(&base) && !items.is_empty() {
+        let note = format!(
+            "The first {} of {} are listed, without details, to fit the size limit.",
+            items.len(),
+            full.len()
+        );
+        base.insert("note".into(), json!(note));
+        base.insert(key.into(), json!(items));
+        items.truncate(items.len() * 9 / 10);
+    }
+    Value::Object(base)
 }
 
 pub fn bound_text(mut text: String) -> String {
@@ -411,20 +438,6 @@ fn fail(reason: &str, message: impl Into<String>) -> ToolError {
         reason: reason.into(),
         message: message.into(),
         hint: None,
-    }
-}
-
-fn from_cli(err: CliError) -> ToolError {
-    let reason = cli_reason(&err);
-    let message = if reason == reasons::AMBIGUOUS_NAME {
-        crate::explain::with_candidates(err.message, err.details.as_ref())
-    } else {
-        err.message
-    };
-    ToolError {
-        reason,
-        message,
-        hint: err.hint,
     }
 }
 
@@ -491,37 +504,22 @@ impl Args {
     }
 
     fn str_list(&self, key: &str) -> Result<Vec<String>, ToolError> {
-        let items = match self.0.get(key) {
-            Some(Value::Array(items)) if !items.is_empty() => items,
-            _ => {
-                return Err(fail(
+        self.0
+            .get(key)
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| {
+                fail(
                     "invalid_input",
                     format!("`{key}` must be a non-empty list of names"),
-                ))
-            }
-        };
-        items
-            .iter()
-            .map(|v| match v.as_str() {
-                Some(s) if !s.trim().is_empty() && !s.chars().any(char::is_control) => {
-                    Ok(s.to_string())
-                }
-                _ => Err(fail(
-                    "invalid_input",
-                    format!("every `{key}` entry must be a name"),
-                )),
+                )
             })
-            .collect()
     }
 
     fn app(&self) -> Result<String, ToolError> {
         let app = self.str("app")?;
-        validate_app_ref(&app).map_err(from_cli)?;
+        validate_app_ref(&app)?;
         Ok(app)
-    }
-
-    fn request_id(&self) -> Result<String, ToolError> {
-        request_id_or_new(self.opt_str("request_id")?).map_err(from_cli)
     }
 
     fn project_path(&self, key: &str, allow_root: bool) -> Result<String, ToolError> {
@@ -615,8 +613,9 @@ pub struct Adapter {
     replaced: Mutex<HashSet<OpenKey>>,
     /// Slug or ID to app ID, learned from API answers. Not chat-owned: it grants nothing.
     aliases: Mutex<HashMap<String, String>>,
-    /// Serializes `app_open` so two calls cannot start two sessions for one app.
-    open_lock: tokio::sync::Mutex<()>,
+    /// One lock per app, so two `app_open` calls cannot start two sessions for it while a
+    /// slow start of one app holds up no other.
+    open_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Adapter {
@@ -627,7 +626,7 @@ impl Adapter {
             open: tokio::sync::Mutex::new(HashMap::new()),
             replaced: Mutex::new(HashSet::new()),
             aliases: Mutex::new(HashMap::new()),
-            open_lock: tokio::sync::Mutex::new(()),
+            open_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -715,7 +714,6 @@ impl Adapter {
         args: Value,
         cancel: &Cancel,
     ) -> CallResult {
-        let app = args.get("app").and_then(Value::as_str).map(str::to_string);
         // Before as well as after: a call may close a session (app_stop, a take-over).
         let mut ids = self.session_ids().await;
         let outcome = match Args::new(args) {
@@ -725,7 +723,7 @@ impl Adapter {
         ids.extend(self.session_ids().await);
         let result = match outcome {
             Ok(result) => result,
-            Err(err) => CallResult::error(&explain_tool(err, app.as_deref())),
+            Err(err) => CallResult::error(&explain_tool(err)),
         };
         result.redact(&ids)
     }
@@ -739,25 +737,49 @@ impl Adapter {
             .collect()
     }
 
+    /// Sends a change and returns its answer, typed and as JSON with the request ID.
+    async fn change<T: Serialize + DeserializeOwned>(
+        &self,
+        change: CliResult<Change<T>>,
+    ) -> Result<(T, Value), ToolError> {
+        let change = change?;
+        let answer = change.send(&self.client).await?;
+        let v = change.answer_json(&answer);
+        Ok((answer, v))
+    }
+
     async fn dispatch(&self, chat: &ChatKey, name: &str, a: &Args, cancel: &Cancel) -> ToolOutcome {
-        match name {
+        let api = &self.client;
+        let request_id = a.opt_str("request_id")?;
+        let v = match name {
             "app_list" => {
-                let list = self
-                    .client
-                    .app_list(a.opt_str("query")?.as_deref())
-                    .await
-                    .map_err(from_cli)?;
+                let list = api.app_list(a.opt_str("query")?.as_deref()).await?;
                 for app in &list.apps {
                     self.remember(app);
                 }
-                Ok(CallResult::json(&json!(list)))
+                json!(list)
             }
-            "app_create" => self.app_create(a).await,
-            "env_list" => self.env_list(a).await,
+            "app_create" => {
+                let (resp, mut v) = self
+                    .change(ops::app_create(
+                        a.str("name")?,
+                        a.str("purpose")?,
+                        a.str("env")?,
+                        a.opt_str("slug")?,
+                        a.opt_str("template")?,
+                        request_id,
+                    ))
+                    .await?;
+                self.remember(&resp.app);
+                v["next"] = json!(format!(
+                    "Call app_open with app \"{}\" to start editing.",
+                    resp.app.slug
+                ));
+                v
+            }
+            "env_list" => self.env_list(a).await?,
             "env_check" => {
-                let env = a.str("env")?;
-                parse_env_id(&env).map_err(from_cli)?;
-                let resp = self.client.env_check(&env).await.map_err(from_cli)?;
+                let resp = api.env_check(&a.str("env")?).await?;
                 let mut v = json!(resp);
                 v["request_instructions"] = json!(shorten(&resp.request_instructions, 2000));
                 v["next"] = json!(if resp.allowed {
@@ -765,172 +787,92 @@ impl Adapter {
                 } else {
                     "The person is missing a group this environment requires. Give them request_url and the instructions; app_create with this environment fails until they have access.".into()
                 });
-                Ok(CallResult::json(&v))
+                v
             }
-            "release_history" => self.release_history(a).await,
+            "release_history" => self.release_history(a).await?,
             "app_status" => {
-                let status = self.client.app_status(&a.app()?).await.map_err(from_cli)?;
+                let status = api.app_status(&a.app()?).await?;
                 self.remember(&status.app);
-                Ok(CallResult::json(&json!(status)))
+                json!(status)
             }
-            "app_open" => self.app_open(chat, a).await,
-            "app_history" => {
-                let history = self
-                    .client
-                    .app_history(&a.app()?, a.opt_u32("limit")?)
-                    .await
-                    .map_err(from_cli)?;
-                Ok(CallResult::json(&json!(history)))
-            }
+            "app_open" => self.app_open(chat, a).await?,
+            "app_history" => json!(api.app_history(&a.app()?, a.opt_u32("limit")?).await?),
             "app_restore" => {
-                let app = a.app()?;
-                let commit = a.str("commit")?;
-                validate_commit(&commit).map_err(from_cli)?;
-                let req = AppRestoreRequest {
-                    request_id: a.request_id()?,
-                    commit,
-                };
-                let resp = self
-                    .client
-                    .app_restore(&app, &req)
-                    .await
-                    .map_err(from_cli)?;
-                let mut v = with_request_id(&req.request_id, json!(resp));
+                let (resp, mut v) = self
+                    .change(ops::app_restore(&a.app()?, a.str("commit")?, request_id))
+                    .await?;
                 if resp.workspace_sync_required {
                     v["next"] = json!(
                         "The open workspace still shows the old files. Call sync to bring them in (ask first if there is unsaved work)."
                     );
                 }
-                Ok(CallResult::json(&v))
+                v
             }
             "deploy_dev" => {
-                let app = a.app()?;
-                let commit = a.opt_str("commit")?;
-                if let Some(c) = &commit {
-                    validate_commit(c).map_err(from_cli)?;
-                }
-                let req = ReleaseCreateRequest {
-                    request_id: a.request_id()?,
-                    commit,
-                };
-                let resp = self
-                    .client
-                    .release_create(&app, &req)
-                    .await
-                    .map_err(from_cli)?;
-                let mut v = with_request_id(&req.request_id, resp);
+                let (_, mut v) = self
+                    .change(ops::deploy_dev(&a.app()?, a.opt_str("commit")?, request_id))
+                    .await?;
                 v["next"] = json!("The build takes a few minutes. Poll deploy_status; when the review address is serving, give it to the person to try.");
-                Ok(CallResult::json(&v))
+                v
             }
-            "deploy_status" => {
-                let app = a.app()?;
-                let view = match a.opt_u32("release")? {
-                    Some(n) => self.client.release_show(&app, n).await.map_err(from_cli)?,
-                    None => self
-                        .client
-                        .release_list(&app)
-                        .await
-                        .map_err(from_cli)?
-                        .releases
-                        .into_iter()
-                        .max_by_key(|r| r.number)
-                        .ok_or_else(|| ToolError {
-                            reason: "not_found".into(),
-                            message: format!("`{app}` has no releases yet"),
-                            hint: Some("Save the work, then call deploy_dev.".into()),
-                        })?,
-                };
-                Ok(CallResult::json(&json!(view)))
-            }
+            "deploy_status" => json!(api.release(&a.app()?, a.opt_u32("release")?).await?),
             "release_request" => {
-                let app = a.app()?;
                 let number = a.u32("number")?;
-                let req = ReleasePromoteRequest {
-                    request_id: a.request_id()?,
-                };
-                let c = self
-                    .client
-                    .release_promote(&app, number, &req)
-                    .await
-                    .map_err(from_cli)?;
-                Ok(confirmation_result(
-                    &req.request_id,
-                    &c,
-                    &format!("Release {number} is not published yet."),
-                ))
+                let (c, v) = self
+                    .change(ops::release_request(&a.app()?, number, request_id))
+                    .await?;
+                let lead = format!("Release {number} is not published yet.");
+                return Ok(confirmation_result(&c, v, &lead));
             }
             "release_rollback" => {
-                let app = a.app()?;
-                let req = RollbackRequest {
-                    request_id: a.request_id()?,
-                    to: a.opt_u32("to")?,
-                };
-                let c = self
-                    .client
-                    .release_rollback(&app, &req)
-                    .await
-                    .map_err(from_cli)?;
-                Ok(confirmation_result(
-                    &req.request_id,
+                let (c, v) = self
+                    .change(ops::release_rollback(
+                        &a.app()?,
+                        a.opt_u32("to")?,
+                        request_id,
+                    ))
+                    .await?;
+                return Ok(confirmation_result(
                     &c,
+                    v,
                     "Production has not changed yet.",
-                ))
+                ));
             }
-            "access_list" => {
-                let list = self.client.access_list(&a.app()?).await.map_err(from_cli)?;
-                Ok(CallResult::json(&json!(list)))
-            }
+            "access_list" => json!(api.access_list(&a.app()?).await?),
             "access_check" => {
-                let app = a.app()?;
-                let principal = a.str("principal")?;
-                let scope = scope_for(a.opt_u32("review")?);
-                let resp = self
-                    .client
-                    .access_check(&app, &principal, scope)
-                    .await
-                    .map_err(from_cli)?;
-                Ok(CallResult::json(&json!(resp)))
+                let scope = ops::scope(a.opt_u32("review")?);
+                json!(
+                    api.access_check(&a.app()?, &a.str("principal")?, scope)
+                        .await?
+                )
             }
             "access_grant" | "access_revoke" => {
-                let app = a.app()?;
-                let principals = a.str_list("principals")?;
-                let grant = name == "access_grant";
-                let req = AccessChangeRequest {
-                    request_id: a.request_id()?,
-                    scope: scope_for(a.opt_u32("review")?),
-                    add: if grant {
-                        principals.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    remove: if grant { Vec::new() } else { principals },
-                };
-                let resp = self
-                    .client
-                    .access_change(&app, &req)
-                    .await
-                    .map_err(from_cli)?;
-                let mut v = with_request_id(&req.request_id, json!(resp));
+                let (resp, mut v) = self
+                    .change(ops::access_change(
+                        &a.app()?,
+                        name == "access_grant",
+                        a.str_list("principals")?,
+                        a.opt_u32("review")?,
+                        request_id,
+                    ))
+                    .await?;
                 if let Some(pending) = &resp.pending {
                     v["next"] = json!(confirmation_sentence(
                         pending,
                         "Nobody new can open the app yet."
                     ));
                 }
-                Ok(CallResult::json(&v))
+                v
             }
-            "confirmation_status" => {
-                let id = a.str("id")?;
-                let view = self.client.confirmation(&id).await.map_err(from_cli)?;
-                Ok(CallResult::json(&json!(view)))
-            }
-            _ => self.workspace_tool(chat, name, a, cancel).await,
-        }
+            "confirmation_status" => json!(api.confirmation(&a.str("id")?).await?),
+            _ => return self.workspace_tool(chat, name, a, cancel).await,
+        };
+        Ok(CallResult::json(&v))
     }
 
-    async fn env_list(&self, a: &Args) -> ToolOutcome {
+    async fn env_list(&self, a: &Args) -> Result<Value, ToolError> {
         let query = a.opt_str("query")?.map(|q| q.to_lowercase());
-        let list = self.client.env_list().await.map_err(from_cli)?;
+        let list = self.client.env_list().await?;
         let matches = |e: &&agent_devbox_protocol::EnvSummary| match &query {
             None => true,
             Some(q) => {
@@ -967,24 +909,12 @@ impl Adapter {
         let mut base = Map::new();
         base.insert("count".into(), json!(envs.len()));
         base.insert("next".into(), json!(next));
-        Ok(CallResult::json(&fit_list(
-            &base,
-            "envs",
-            full,
-            compact,
-            &[],
-            fits_tool,
-        )))
+        Ok(fit_list(base, "envs", full, compact))
     }
 
-    async fn release_history(&self, a: &Args) -> ToolOutcome {
+    async fn release_history(&self, a: &Args) -> Result<Value, ToolError> {
         let app = a.app()?;
-        let mut releases = self
-            .client
-            .release_list(&app)
-            .await
-            .map_err(from_cli)?
-            .releases;
+        let mut releases = self.client.release_list(&app).await?.releases;
         releases.sort_by_key(|r| std::cmp::Reverse(r.number));
         let target = |t: &agent_devbox_protocol::TargetState| json!({ "requested": t.requested, "observed": t.observed, "url": t.url });
         let full = releases
@@ -1018,58 +948,18 @@ impl Adapter {
                 "Newest first. deploy_status with `release` shows one in full."
             }),
         );
-        Ok(CallResult::json(&fit_list(
-            &base,
-            "releases",
-            full,
-            compact,
-            &[],
-            fits_tool,
-        )))
+        Ok(fit_list(base, "releases", full, compact))
     }
 
-    async fn app_create(&self, a: &Args) -> ToolOutcome {
-        let name = a.str("name")?;
-        let purpose = a.str("purpose")?;
-        let env = a.str("env")?;
-        if name.trim().is_empty() || purpose.trim().is_empty() {
-            return Err(fail(
-                "invalid_input",
-                "`name` and `purpose` must not be empty",
-            ));
-        }
-        parse_env_id(&env).map_err(from_cli)?;
-        let slug = a.opt_str("slug")?;
-        if let Some(s) = &slug {
-            if !is_valid_slug(s) {
-                return Err(fail(
-                    "invalid_input",
-                    format!("`{s}` is not a valid slug (lowercase letters, digits and `-`)"),
-                ));
-            }
-        }
-        let req = AppCreateRequest {
-            request_id: a.request_id()?,
-            name,
-            purpose,
-            env_id: env,
-            template: a.opt_str("template")?,
-            slug,
-        };
-        let resp = self.client.app_create(&req).await.map_err(from_cli)?;
-        self.remember(&resp.app);
-        let mut v = with_request_id(&req.request_id, json!(resp));
-        v["next"] = json!(format!(
-            "Call app_open with app \"{}\" to start editing.",
-            resp.app.slug
-        ));
-        Ok(CallResult::json(&v))
-    }
-
-    async fn app_open(&self, chat: &ChatKey, a: &Args) -> ToolOutcome {
+    async fn app_open(&self, chat: &ChatKey, a: &Args) -> Result<Value, ToolError> {
         let app = a.app()?;
         let take_over = a.opt_bool("take_over")?;
-        let _guard = self.open_lock.lock().await;
+        let key = lock(&self.aliases)
+            .get(&app)
+            .cloned()
+            .unwrap_or_else(|| app.clone());
+        let app_lock = lock(&self.open_locks).entry(key).or_default().clone();
+        let _guard = app_lock.lock().await;
         // Only this chat's own session is renewed; another chat's never leaves its entry.
         let existing = self.find_open(chat, &app).await;
         let req = AppOpenRequest {
@@ -1084,8 +974,7 @@ impl Adapter {
             &req,
             self.cfg.workspace_wait,
         )
-        .await
-        .map_err(from_cli)?;
+        .await?;
         self.remember(&opened.open.app);
         let app_id = opened.open.app.id.clone();
         self.evict_other_chats(chat, &app_id).await;
@@ -1109,7 +998,6 @@ impl Adapter {
                     &opened,
                     self.cfg.ssh_program.clone(),
                     self.cfg.idle_timeout,
-                    false,
                 );
                 let entry = Arc::new(OpenApp {
                     chat: chat.clone(),
@@ -1127,7 +1015,7 @@ impl Adapter {
         // Connect now so a broken SSH setup shows up here rather than on the first edit.
         let hello = entry.session.connect().await?;
         let port = entry.session.local_port();
-        Ok(CallResult::json(&json!({
+        Ok(json!({
             "app": {
                 "id": opened.open.app.id,
                 "slug": entry.slug,
@@ -1144,7 +1032,7 @@ impl Adapter {
             },
             "preview_url_once_started": port.map(|p| format!("http://127.0.0.1:{p}/")),
             "next": "Call app_status for the project brief and next step, or list_files and read_file to start.",
-        })))
+        }))
     }
 
     async fn workspace_tool(
@@ -1299,30 +1187,19 @@ impl Adapter {
             }
             "check" => self.simple(session, ToolOp::Check, cancel).await,
             "save" => {
-                let request_id = a.request_id()?;
+                let request_id = request_id_or_new(a.opt_str("request_id")?)?;
                 let op = ToolOp::Save {
                     request_id: request_id.clone(),
                     message: a.opt_str("message")?,
                 };
-                match session.request(op, Some(cancel)).await? {
-                    ToolResult::Saved(saved) => {
-                        let mut base = Map::new();
-                        base.insert("request_id".into(), json!(request_id));
-                        base.insert("next".into(), json!(match saved.status {
-                            SaveStatus::SavedPartial => "Some files were refused and everything else was saved. Tell the person which files and why, fix or remove each one, then save again.",
-                            SaveStatus::Saved | SaveStatus::Unchanged => "When the person wants to try it, call deploy_dev to build this version for review.",
-                        }));
-                        Ok(CallResult::json(&save_summary(&saved, base, fits_tool)))
-                    }
-                    ToolResult::Synced { commit, files } => Ok(CallResult::json(&json!({
-                        "request_id": request_id,
-                        "status": "synced",
-                        "commit": commit,
-                        "files": files,
-                        "next": synced_instead_of_saved(&commit),
-                    }))),
-                    other => Err(unexpected(name, &other)),
-                }
+                let result = session
+                    .request(op, Some(cancel))
+                    .await
+                    .and_then(save_result)
+                    .map_err(|err| with_retry_id(err, &request_id));
+                let mut v = result?;
+                v["request_id"] = json!(request_id);
+                Ok(CallResult::json(&v))
             }
             "sync" => {
                 let op = ToolOp::Sync {
@@ -1345,59 +1222,38 @@ impl Adapter {
     }
 
     /// Save, read the tree digest, stop through the API, then close the session. A failed save
-    /// does not prevent the stop; the disk then keeps the unsaved work.
+    /// does not prevent the stop, since the disk keeps the work. The stop names this chat's
+    /// writer session, so the server refuses it once another chat has taken over.
     async fn app_stop(&self, open: &Arc<OpenApp>, a: &Args) -> ToolOutcome {
-        let request_id = crate::ids::new_request_id();
+        let request_id = new_request_id();
         let message = a
             .opt_str("message")?
             .unwrap_or_else(|| "Save before stopping".into());
-        let save = open
-            .session
-            .request(
-                ToolOp::Save {
-                    request_id: request_id.clone(),
-                    message: Some(message),
-                },
-                None,
-            )
-            .await;
-        let (tree_digest, dirty) = match open.session.request(ToolOp::Status, None).await {
+        let op = ToolOp::Save {
+            request_id: request_id.clone(),
+            message: Some(message),
+        };
+        let saved = open.session.request(op, None).await.and_then(save_result);
+        let status = open.session.request(ToolOp::Status, None).await;
+        let (tree_digest, dirty) = match status {
             Ok(ToolResult::Status {
                 tree_digest, dirty, ..
             }) => (Some(tree_digest), dirty),
             _ => (None, true),
         };
-        let stop = self
-            .client
-            .app_stop(&open.app_id, &PodStopRequest { tree_digest })
-            .await
-            .map_err(from_cli)?;
+        let stop = ops::app_stop(&open.app_id, tree_digest)?
+            .send_as(&self.client, Some(&open.session.editor_session()))
+            .await?;
         open.session.close().await;
         self.open
             .lock()
             .await
             .remove(&(open.chat.clone(), open.app_id.clone()));
-        let (saved, save_error) = match save {
-            Ok(ToolResult::Saved(s)) => {
-                let summary = save_summary(&s, Map::new(), |v| {
-                    serde_json::to_string(v).is_ok_and(|t| t.len() + 4096 <= MAX_TOOL_TEXT_BYTES)
-                });
-                (Some(summary), None)
-            }
-            Ok(ToolResult::Synced { commit, files }) => {
-                let note = synced_instead_of_saved(&commit);
-                let summary =
-                    json!({ "status": "synced", "commit": commit, "files": files, "note": note });
-                (Some(summary), None)
-            }
-            Ok(other) => (None, Some(unexpected("save", &other))),
-            Err(e) => (None, Some(e)),
-        };
-        let unsaved = save_error.is_some() || dirty;
+        let unsaved = saved.is_err() || dirty;
         Ok(CallResult::json(&json!({
             "request_id": request_id,
-            "saved": saved,
-            "save_error": save_error,
+            "saved": saved.as_ref().ok(),
+            "save_error": saved.as_ref().err(),
             "unsaved_work": unsaved,
             "stop": stop,
             "next": if unsaved {
@@ -1409,10 +1265,26 @@ impl Adapter {
     }
 }
 
-fn synced_instead_of_saved(commit: &str) -> String {
-    format!(
-        "Nothing to save: the workspace had no edits of its own, and the saved draft had moved on (another save, a restore or a rollback), so the workspace now holds draft {commit}. Read files again before changing them."
-    )
+/// The helper's answer to a save, with a plain next step. It already keeps the list of
+/// refused files well inside the tool text bound.
+fn save_result(result: ToolResult) -> Result<Value, ToolError> {
+    match result {
+        ToolResult::Saved(saved) => {
+            let mut v = json!(saved);
+            v["next"] = json!(match saved.status {
+                SaveStatus::SavedPartial => "Some files were refused and everything else was saved. Tell the person which files and why, fix or remove each one, then save again.",
+                SaveStatus::Saved | SaveStatus::Unchanged => "When the person wants to try it, call deploy_dev to build this version for review.",
+            });
+            Ok(v)
+        }
+        ToolResult::Synced { commit, files } => Ok(json!({
+            "status": "synced",
+            "commit": commit,
+            "files": files,
+            "next": "Nothing to save: the workspace had no edits of its own, and the saved draft had moved on (another save, a restore or a rollback), so the workspace now holds that draft. Read files again before changing them.",
+        })),
+        other => Err(unexpected("save", &other)),
+    }
 }
 
 /// The helper's status plus a plain next step; `behind` means the saved draft moved on.
@@ -1442,23 +1314,6 @@ fn status_result(result: ToolResult) -> Value {
     v
 }
 
-fn with_request_id(request_id: &str, value: Value) -> Value {
-    match value {
-        Value::Object(mut map) => {
-            map.insert("request_id".into(), json!(request_id));
-            Value::Object(map)
-        }
-        other => json!({ "request_id": request_id, "result": other }),
-    }
-}
-
-fn scope_for(review: Option<u32>) -> AccessScope {
-    match review {
-        Some(release) => AccessScope::Review { release },
-        None => AccessScope::Prod,
-    }
-}
-
 fn confirmation_sentence(c: &ConfirmationRequired, lead: &str) -> String {
     let mut text = format!(
         "{lead} The owner must open {} in their browser and confirm it there; this tool cannot confirm on their behalf.",
@@ -1474,9 +1329,8 @@ fn confirmation_sentence(c: &ConfirmationRequired, lead: &str) -> String {
     text
 }
 
-fn confirmation_result(request_id: &str, c: &ConfirmationRequired, lead: &str) -> CallResult {
+fn confirmation_result(c: &ConfirmationRequired, mut v: Value, lead: &str) -> CallResult {
     let sentence = confirmation_sentence(c, lead);
-    let mut v = with_request_id(request_id, json!(c));
     v["next"] = json!(sentence.clone());
     CallResult {
         content: vec![
@@ -1885,7 +1739,7 @@ static TOOLS: &[ToolSpec] = &[
         properties: || json!({
             "command": { "type": "string", "description": "Shell command to run." },
             "cwd": { "type": "string", "description": "Folder relative to the project root to run it in." },
-            "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 1800, "description": "Stop the command after this many seconds (default 120)." },
+            "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 900, "description": "Stop the command after this many seconds (default 120)." },
         }),
         required: &["command"],
     },

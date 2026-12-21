@@ -1,6 +1,6 @@
 //! The writer session: one chat at a time may write to an app.
 //!
-//! `app open` takes the session. A second chat gets `writer_session_active` until it asks
+//! `app_open` takes the session. A second chat gets `writer_session_active` until it asks
 //! to take over; taking over cuts the first chat's SSH connections. Tunnel tickets and SSH
 //! certificates for an app workspace require the live session ID, so a replaced chat
 //! cannot reconnect; a ticket names the session, and the relay checks it is still the live
@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::api_routes::ApiState;
 use crate::apps::app_store_err;
+use crate::apps::store::AppRecord;
 use crate::apps::web::hmac_sha256;
 use crate::auth::constant_time_eq;
 use crate::error::ApiError;
@@ -58,7 +59,7 @@ pub fn same_session(a: &str, b: &str) -> bool {
     constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
-fn presented_session(headers: &HeaderMap) -> Option<&str> {
+pub fn presented_session(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(EDITOR_SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -83,11 +84,20 @@ pub async fn require_writer_session(
         .await
         .map_err(app_store_err)?
         .ok_or_else(|| ApiError::not_found("app not found"))?;
+    require_live_session(state, &app, headers).map(Some)
+}
+
+/// The ID of the app's live writer session, when `headers` name it.
+pub fn require_live_session(
+    state: &ApiState,
+    app: &AppRecord,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
     let live = app.live_session(Utc::now());
     let presented = presented_session(headers);
     if let (Some(session), Some(presented)) = (live, presented) {
         if same_session(&session.id, presented) {
-            return Ok(Some(session.id.clone()));
+            return Ok(session.id.clone());
         }
     }
     let replaced = presented.is_some_and(|p| issued_for(&state.jwt_secret, &app.id, p));
@@ -109,10 +119,7 @@ pub async fn require_writer_session(
         )
     };
     Err(ApiError::conflict(message)
-        .with_hint(format!(
-            "Run `agent-devbox app open {}`; another chat may have taken over.",
-            app.slug
-        ))
+        .with_hint("Another chat may have taken over. `app_open` opens the app again.")
         .with_details(json!({
             "reason": reason,
             "app_id": app.id,
@@ -156,7 +163,7 @@ pub async fn extend_for_activity(state: &ApiState, app_id: &str) {
 }
 
 /// Ends whatever writer session `app_id` has. Used when its workspace stops or goes away,
-/// so the next `app open` is not refused on behalf of a chat that has nothing to write to.
+/// so the next `app_open` is not refused on behalf of a chat that has nothing to write to.
 pub async fn clear_writer_session(state: &ApiState, app_id: &str) -> Result<(), ApiError> {
     for _ in 0..3 {
         let Some(app) = state.apps.get_app(app_id).await.map_err(app_store_err)? else {

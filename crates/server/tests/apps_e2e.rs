@@ -1,5 +1,7 @@
-//! Managed applications end to end, in process: memory stores, memory runtime, memory
-//! source host and dev auth.
+//! Managed applications end to end, in process: a PostgreSQL database per test, memory
+//! runtime, memory source host and dev auth.
+
+mod common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,24 +10,23 @@ use std::time::Duration;
 use agent_devbox_protocol::{
     reasons, AppCreateResponse, AppHistoryResponse, AppListResponse, AppOpenResponse,
     AppRestoreResponse, AppStatus, Catalog, DiskState, Envelope, HeldListResponse, PodAppContext,
-    SaveRequest, SaveResponse, SaveStatus, SkippedFile, SourceFile, SourceSnapshot,
+    RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, SourceSnapshot,
     WorkspaceDeleteResponse, WorkspaceUpResponse, WorkspaceView, DRAFT_BRANCH,
     EDITOR_SESSION_HEADER,
 };
 use agent_devbox_server::api_routes::{api_router, ApiState};
 use agent_devbox_server::apps::save::{save_for_workspace, SaveStep};
 use agent_devbox_server::apps::templates::TemplateSet;
-use agent_devbox_server::apps::{AppSettings, AppStore, EditorSessionRecord, MemoryAppStore};
+use agent_devbox_server::apps::{AppSettings, AppStore, EditorSessionRecord};
 use agent_devbox_server::auth::{
-    verify_tunnel_ticket, CachedDirectoryClient, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID,
-    DEV_BOB_UPN, DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID,
+    verify_token, CachedDirectoryClient, StaticDevDirectory, TicketClaims, DEV_BOB_PRINCIPAL_ID,
+    DEV_BOB_UPN, DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID, TUNNEL_TICKET,
 };
 use agent_devbox_server::reconciler::{reconcile_once, revocation_sweep_once};
-use agent_devbox_server::runtime::MemoryRuntime;
+use agent_devbox_server::runtime::{MemoryRuntime, RuntimeCall};
 use agent_devbox_server::skills::SkillCache;
 use agent_devbox_server::ssh_ca::{generate_host_keypair, SshCa};
-use agent_devbox_server::store::{MemoryStore, Store};
-use agent_devbox_server::tunnel::TunnelState;
+use agent_devbox_server::store::Store;
 use agent_devbox_source::{MemoryHost, SourceHost};
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -37,6 +38,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const JWT: &str = "test-jwt-secret-0123456789abcdef";
+const TICKET: &str = "test-ticket-secret-0123456789abcdef";
 const INTERNAL: &str = "test-internal-secret-abcdef0123456789";
 const ENV: &str = "fi/python-data";
 
@@ -84,8 +86,8 @@ fn fixture_templates() -> TemplateSet {
 /// Shared records. A second `Lab` over the same parts is a restarted API process.
 #[derive(Clone)]
 struct Parts {
-    store: Arc<MemoryStore>,
-    apps: Arc<MemoryAppStore>,
+    store: Store,
+    apps: AppStore,
     host: MemoryHost,
     runtime: Arc<MemoryRuntime>,
     dev_dir: Arc<StaticDevDirectory>,
@@ -93,10 +95,11 @@ struct Parts {
 }
 
 impl Parts {
-    fn new(templates: TemplateSet) -> Self {
+    async fn new(templates: TemplateSet) -> Self {
+        let db = common::db().await;
         Self {
-            store: Arc::new(MemoryStore::new()),
-            apps: Arc::new(MemoryAppStore::new()),
+            store: db.store,
+            apps: db.apps,
             host: MemoryHost::new(),
             runtime: Arc::new(MemoryRuntime::new()),
             dev_dir: Arc::new(StaticDevDirectory::seeded()),
@@ -112,12 +115,12 @@ struct Lab {
 }
 
 impl Lab {
-    fn new() -> Self {
-        Self::over(Parts::new(fixture_templates()))
+    async fn new() -> Self {
+        Self::over(Parts::new(fixture_templates()).await)
     }
 
     fn over(parts: Parts) -> Self {
-        let mut state = ApiState {
+        let state = ApiState {
             catalog: Arc::new(catalog()),
             store: parts.store.clone(),
             directory: Arc::new(CachedDirectoryClient::with_default_ttl(
@@ -127,6 +130,7 @@ impl Lab {
             ssh_ca: Arc::new(SshCa::generate().unwrap()),
             skills: Arc::new(SkillCache::new(None)),
             jwt_secret: JWT.into(),
+            ticket_secret: TICKET.into(),
             internal_secret: INTERNAL.into(),
             dev_auth: true,
             tunnel_public_ws_url: "ws://127.0.0.1:9/api/v1/tunnel/ws".into(),
@@ -134,10 +138,7 @@ impl Lab {
             max_running_per_user: 2,
             max_total_per_user: 5,
             heartbeat_extension_minutes: 30,
-            git_upstream_base_url: None,
-            git_upstream_token: None,
             http_client: reqwest::Client::new(),
-            in_process_tunnel: None,
             apps: parts.apps.clone(),
             source: Arc::new(parts.host.clone()),
             templates: parts.templates.clone(),
@@ -146,12 +147,6 @@ impl Lab {
                 ..AppSettings::default()
             },
         };
-        state.in_process_tunnel = Some(TunnelState::new(
-            JWT.into(),
-            INTERNAL.into(),
-            "http://127.0.0.1:9".into(),
-            Duration::from_secs(60),
-        ));
         let router = api_router(state.clone());
         Self {
             parts,
@@ -360,7 +355,7 @@ fn credential_line() -> String {
 
 #[tokio::test]
 async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let first = lab.create("create-1", "Ops Milestones").await;
     assert!(first.created);
     assert_eq!(first.app.slug, "ops-milestones");
@@ -466,7 +461,7 @@ async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others
     assert!(status.workspace.is_none());
     assert!(status.brief.unwrap().contains("Track \"milestones\""));
     assert!(status.summary.contains("Ops Milestones"));
-    assert!(status.next_action.contains("app open ops-milestones"));
+    assert!(status.next_action.contains("`app_open`"));
     assert!(lab
         .parts
         .store
@@ -479,7 +474,7 @@ async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others
 
 #[tokio::test]
 async fn create_without_templates_is_setup_required() {
-    let lab = Lab::over(Parts::new(TemplateSet::empty("no templates here")));
+    let lab = Lab::over(Parts::new(TemplateSet::empty("no templates here")).await);
     let (st, v) = lab
         .user(
             "POST",
@@ -504,7 +499,7 @@ async fn create_without_templates_is_setup_required() {
 
 #[tokio::test]
 async fn a_save_that_dies_after_the_ref_moved_is_completed_by_the_retry_with_one_commit() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Crash Drill").await;
     let open = lab.open_ok("crash-drill", json!({})).await;
     assert!(open.workspace_created);
@@ -654,7 +649,7 @@ async fn a_save_that_dies_after_the_ref_moved_is_completed_by_the_retry_with_one
 
 #[tokio::test]
 async fn an_interrupted_save_is_completed_by_status_alone() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Status Heals").await;
     let open = lab.open_ok("status-heals", json!({})).await;
     let token = lab.pod_token(&open.workspace.id).await;
@@ -696,7 +691,7 @@ async fn an_interrupted_save_is_completed_by_status_alone() {
 
 #[tokio::test]
 async fn frozen_files_refuse_the_save_and_suspect_files_keep_their_saved_version() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Guarded").await;
     let open = lab.open_ok("guarded", json!({})).await;
     let token = lab.pod_token(&open.workspace.id).await;
@@ -805,9 +800,18 @@ async fn frozen_files_refuse_the_save_and_suspect_files_keep_their_saved_version
     );
 }
 
+fn not_sent(path: &str) -> RejectedFile {
+    RejectedFile {
+        path: path.into(),
+        reason: reasons::FILE_TOO_LARGE.into(),
+        detail: "600000 bytes".into(),
+        line: None,
+    }
+}
+
 #[tokio::test]
 async fn a_crashed_save_with_skipped_and_rejected_files_completes_with_one_commit() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Resumer").await;
     let open = lab.open_ok("resumer", json!({})).await;
     let token = lab.pod_token(&open.workspace.id).await;
@@ -836,10 +840,7 @@ async fn a_crashed_save_with_skipped_and_rejected_files_completes_with_one_commi
             ],
         ),
     );
-    req.skipped = vec![SkippedFile {
-        path: "data/big.csv".into(),
-        size_bytes: 600_000,
-    }];
+    req.skipped = vec![not_sent("data/big.csv")];
     let ws = lab
         .parts
         .store
@@ -895,16 +896,12 @@ async fn a_crashed_save_with_skipped_and_rejected_files_completes_with_one_commi
 
 #[tokio::test]
 async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Skipper").await;
     let open = lab.open_ok("skipper", json!({})).await;
     let token = lab.pod_token(&open.workspace.id).await;
     let repo_id = lab.repo_id(&app.app.id).await;
     let base = lab.snapshot(&token).await;
-    let skip = |path: &str, size_bytes: u64| SkippedFile {
-        path: path.into(),
-        size_bytes,
-    };
 
     let first = save_req(
         "s1",
@@ -924,7 +921,7 @@ async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
             &[("data/big.csv", None), ("app/report.py", Some("R = 1\n"))],
         ),
     );
-    req.skipped = vec![skip("data/big.csv", 600_000), skip("data/new.bin", 700_000)];
+    req.skipped = vec![not_sent("data/big.csv"), not_sent("data/new.bin")];
     let (st, v) = lab.save(&token, &req).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let saved: SaveResponse = ok(v);
@@ -972,7 +969,7 @@ async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
         &after.commit,
         edited(&after, &[("data/big.csv", None)]),
     );
-    again.skipped = vec![skip("data/big.csv", 600_000)];
+    again.skipped = vec![not_sent("data/big.csv")];
     let (st, v) = lab.save(&token, &again).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let same: SaveResponse = ok(v);
@@ -983,19 +980,30 @@ async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
         Some(DiskState::Dirty)
     );
 
-    // A skipped path must be a project path and not also sent.
-    for (id, bad) in [
-        ("b1", skip("../outside", 1)),
-        ("b2", skip("app/main.py", 1)),
-    ] {
+    // A skipped entry covers what is below it, so nothing there may also be sent.
+    for (id, path) in [("b1", "app"), ("b2", "app/main.py")] {
         let mut req = save_req(id, &after.commit, after.files.clone());
-        req.skipped = vec![bad];
+        req.skipped = vec![not_sent(path)];
         let (st, v) = lab.save(&token, &req).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
     }
+    // A folder replaced by a link keeps its saved files.
+    let mut linked = save_req(
+        "s4",
+        &after.commit,
+        edited(&after, &[("data/big.csv", None)]),
+    );
+    linked.skipped = vec![not_sent("data")];
+    let (st, v) = lab.save(&token, &linked).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let same: SaveResponse = ok(v);
+    assert_eq!(
+        (same.status, same.commit),
+        (SaveStatus::SavedPartial, after.commit.clone())
+    );
     // A frozen file cannot be skipped.
     let mut frozen = save_req("f", &after.commit, edited(&after, &[("deps.lock", None)]));
-    frozen.skipped = vec![skip("deps.lock", 900_000)];
+    frozen.skipped = vec![not_sent("deps.lock")];
     let (st, v) = lab.save(&token, &frozen).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(
@@ -1018,17 +1026,18 @@ async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
 
 #[tokio::test]
 async fn saves_are_refused_while_the_frozen_files_are_unknown() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let made = lab.create("c", "Orphan").await;
     let open = lab.open_ok("orphan", json!({})).await;
     let token = lab.pod_token(&open.workspace.id).await;
     let base = lab.snapshot(&token).await;
     // What reconcile records for an app whose template this server lacks: a template
     // version that is not installed, and no frozen list.
-    let mut orphan = lab.parts.apps.get_app(&made.app.id).await.unwrap().unwrap();
-    orphan.template_version = "9.9.9".into();
-    orphan.frozen_paths = Vec::new();
-    lab.parts.apps.overwrite_app(orphan).await;
+    sqlx::query("UPDATE apps SET template_version = '9.9.9', frozen_paths = '[]' WHERE id = $1")
+        .bind(&made.app.id)
+        .execute(lab.parts.store.pool())
+        .await
+        .unwrap();
     let req = save_req(
         "s1",
         &base.commit,
@@ -1042,7 +1051,7 @@ async fn saves_are_refused_while_the_frozen_files_are_unknown() {
 
 #[tokio::test]
 async fn one_writer_at_a_time_with_take_over_and_expiry() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Writers").await;
     let first = lab.open_ok("writers", json!({})).await;
     let s1 = first.editor_session.id.clone();
@@ -1084,8 +1093,8 @@ async fn one_writer_at_a_time_with_take_over_and_expiry() {
     assert_eq!(st, StatusCode::OK, "{v}");
     // The ticket names the writer session it was issued to.
     let unused = v["data"]["ticket"].as_str().unwrap().to_string();
-    let claims = verify_tunnel_ticket(JWT, &unused).unwrap();
-    assert_eq!(claims.editor_session.as_deref(), Some(s1.as_str()));
+    let claims = verify_token::<TicketClaims>(TICKET, TUNNEL_TICKET, &unused).unwrap();
+    assert_eq!(claims.body.editor_session.as_deref(), Some(s1.as_str()));
     // A chat that never held this app's session is told another one holds it.
     for other in [
         None,
@@ -1119,7 +1128,7 @@ async fn one_writer_at_a_time_with_take_over_and_expiry() {
     );
     // The relay checks the ticket's session before it connects: the unused ticket issued
     // to the replaced chat no longer connects; one for the live session does.
-    let generation = claims.generation;
+    let generation = claims.body.generation;
     let precheck = |session: &str| {
         let lab = &lab;
         let body = json!({
@@ -1227,7 +1236,7 @@ async fn one_writer_at_a_time_with_take_over_and_expiry() {
 
 #[tokio::test]
 async fn restore_appends_a_commit_with_the_old_tree() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Rewind").await;
     let open = lab.open_ok("rewind", json!({})).await;
     let token = lab.pod_token(&open.workspace.id).await;
@@ -1266,7 +1275,7 @@ async fn restore_appends_a_commit_with_the_old_tree() {
     // Until the open workspace loads the new draft, status tells the agent to sync it.
     let status = lab.status("rewind").await;
     assert!(
-        status.next_action.contains("agent-devbox app sync rewind"),
+        status.next_action.contains("`sync`"),
         "{}",
         status.next_action
     );
@@ -1274,7 +1283,7 @@ async fn restore_appends_a_commit_with_the_old_tree() {
     assert_eq!(after.tree_digest, base.tree_digest);
     let status = lab.status("rewind").await;
     assert!(
-        !status.next_action.contains("app sync"),
+        !status.next_action.contains("`sync`"),
         "{}",
         status.next_action
     );
@@ -1332,7 +1341,7 @@ async fn restore_appends_a_commit_with_the_old_tree() {
 
 #[tokio::test]
 async fn an_unclean_app_disk_is_held_out_of_quota_and_disposed_of_after_expiry() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Keeper").await;
     let open = lab.open_ok("keeper", json!({})).await;
     let first_ws = open.workspace.id.clone();
@@ -1496,7 +1505,7 @@ async fn an_unclean_app_disk_is_held_out_of_quota_and_disposed_of_after_expiry()
 
 #[tokio::test]
 async fn revocation_holds_an_unsaved_app_disk_and_leaves_the_app_alone() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let app = lab.create("c", "Revoked").await;
     let open = lab.open_ok("revoked", json!({})).await;
     let before = lab.parts.apps.get_app(&app.app.id).await.unwrap().unwrap();
@@ -1571,7 +1580,7 @@ async fn revocation_holds_an_unsaved_app_disk_and_leaves_the_app_alone() {
 
 #[tokio::test]
 async fn pod_app_routes_refuse_standalone_workspaces() {
-    let lab = Lab::new();
+    let lab = Lab::new().await;
     let (_, v) = lab
         .user(
             "POST",
@@ -1602,7 +1611,7 @@ async fn pod_app_routes_refuse_standalone_workspaces() {
     assert_eq!(st, StatusCode::OK);
 
     // A delete the runtime refuses leaves the workspace present and stopped, not deleted.
-    lab.parts.runtime.set_fail_deletes(true);
+    lab.parts.runtime.set_failing(&[RuntimeCall::Delete]);
     let (st, v) = lab
         .user("DELETE", "/api/v1/workspaces/plain", DEV_BOB_UPN, None)
         .await;
@@ -1619,9 +1628,81 @@ async fn pod_app_routes_refuse_standalone_workspaces() {
         kept.desired_state,
         agent_devbox_protocol::WorkspaceDesiredState::Stopped
     );
-    lab.parts.runtime.set_fail_deletes(false);
+    lab.parts.runtime.set_failing(&[]);
     let (_, v) = lab
         .user("DELETE", "/api/v1/workspaces/plain", DEV_BOB_UPN, None)
         .await;
     assert!(ok::<WorkspaceDeleteResponse>(v).deleted);
+}
+
+#[tokio::test]
+async fn a_replaced_chat_cannot_stop_the_app() {
+    let lab = Lab::new().await;
+    lab.create("c", "Shared").await;
+    let first = lab.open_ok("shared", json!({})).await;
+    let second = lab.open_ok("shared", json!({ "take_over": true })).await;
+    let stop = |session: Option<String>| {
+        let lab = &lab;
+        async move {
+            let mut headers = vec![("x-dev-user", DEV_BOB_UPN)];
+            if let Some(session) = &session {
+                headers.push((EDITOR_SESSION_HEADER, session));
+            }
+            let (st, v) = lab
+                .send(
+                    "POST",
+                    "/api/v1/apps/shared/stop",
+                    &headers,
+                    Some(json!({})),
+                )
+                .await;
+            (st, v["error"]["details"]["reason"].clone())
+        }
+    };
+    let ws = second.workspace.id.clone();
+    let running = || async {
+        let state = lab.parts.runtime.get_state(&ws).await.unwrap();
+        state.status == agent_devbox_protocol::WorkspaceRuntimeStatus::Running
+    };
+    assert_eq!(
+        stop(Some(first.editor_session.id)).await,
+        (
+            StatusCode::CONFLICT,
+            json!(reasons::WRITER_SESSION_REPLACED)
+        )
+    );
+    assert!(running().await);
+    assert_eq!(stop(Some(second.editor_session.id)).await.0, StatusCode::OK);
+    assert!(!running().await);
+    // The owner's own stop names no session.
+    lab.open_ok("shared", json!({})).await;
+    assert_eq!(stop(None).await.0, StatusCode::OK);
+    assert!(!running().await);
+}
+
+#[tokio::test]
+async fn a_restored_database_deletes_no_held_disk() {
+    let lab = Lab::new().await;
+    lab.create("c", "Held").await;
+    let open = lab.open_ok("held", json!({})).await;
+    let (st, v) = lab
+        .user(
+            "DELETE",
+            &format!("/api/v1/workspaces/{}", open.workspace.id),
+            DEV_BOB_UPN,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let flag = agent_devbox_server::apps::release_store::RESTORE_PENDING;
+    let expired = Utc::now() + chrono::Duration::days(60);
+    lab.parts
+        .apps
+        .set_control_flag(flag, Utc::now())
+        .await
+        .unwrap();
+    // Its owner may have got the disk back after the backup was taken.
+    assert_eq!(reconcile_once(&lab.state, expired).await.held_disposed, 0);
+    lab.parts.apps.clear_control_flag(flag).await.unwrap();
+    assert_eq!(reconcile_once(&lab.state, expired).await.held_disposed, 1);
 }

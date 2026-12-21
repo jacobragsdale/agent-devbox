@@ -127,6 +127,29 @@ pub(crate) fn resolve_file_for_change(root: &Path, input: &str) -> Result<Resolv
     Ok(resolved)
 }
 
+/// Resolution for a file whose content the caller writes. A folder that is never saved is
+/// refused: source put there would be gone with the disk.
+fn resolve_file_for_write(root: &Path, input: &str) -> Result<Resolved, ToolError> {
+    let resolved = resolve_file_for_change(root, input)?;
+    let folders = resolved.rel.split('/').rev().skip(1);
+    if let Some(folder) = folders.into_iter().find(|name| is_ignored_dir(name)) {
+        return Err(with_hint(
+            tool_err(
+                reasons::FILE_PATH_NOT_ALLOWED,
+                format!(
+                    "`{}` is in a `{folder}` folder, which is for generated files and is never saved. Nothing was written.",
+                    resolved.rel
+                ),
+            ),
+            format!(
+                "Put source in a folder with another name. Never saved: {}.",
+                SAVE_IGNORED_DIRS.join(", ")
+            ),
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Bytes and mode of an existing regular file, `None` when it does not exist.
 fn read_current(resolved: &Resolved) -> Result<Option<(Vec<u8>, u32)>, ToolError> {
     let meta = match fs::metadata(&resolved.abs) {
@@ -253,7 +276,7 @@ pub fn write(
     content: &str,
     expected_revision: Option<&str>,
 ) -> Result<ToolResult, ToolError> {
-    let resolved = resolve_file_for_change(root, path)?;
+    let resolved = resolve_file_for_write(root, path)?;
     if content.len() as u64 > MAX_TEXT_FILE_BYTES {
         return Err(too_large(&resolved.rel, content.len() as u64));
     }
@@ -313,7 +336,7 @@ pub fn edit(
     expected_revision: &str,
     edits: &[TextEdit],
 ) -> Result<ToolResult, ToolError> {
-    let resolved = resolve_file_for_change(root, path)?;
+    let resolved = resolve_file_for_write(root, path)?;
     if edits.is_empty() {
         return Err(tool_err(reason::INVALID_INPUT, "no edits given"));
     }
@@ -677,6 +700,33 @@ mod tests {
         let ok = read(&root, abs.to_str().unwrap(), None, None).unwrap();
         assert!(matches!(ok, ToolResult::File { ref path, .. } if path == "src/a.txt"));
         assert!(read(&root, "./src/a.txt", None, None).is_ok());
+    }
+
+    #[test]
+    fn source_is_not_written_into_a_folder_that_is_never_saved() {
+        let (_tmp, root) = project();
+        for path in ["src/build/plan.ts", "dist/index.html", "coverage/a/b.txt"] {
+            let err = write(&root, path, "x", None).unwrap_err();
+            assert_eq!(err.reason, reasons::FILE_PATH_NOT_ALLOWED, "{path}");
+            assert!(err.message.contains("never saved"), "{}", err.message);
+            assert!(!root.join(path).exists());
+        }
+        // Generated files can be read and deleted, but not edited. A file may have the name.
+        fs::create_dir_all(root.join("dist")).unwrap();
+        fs::write(root.join("dist/a.txt"), "x").unwrap();
+        let revision = revision_of(b"x");
+        let change = [TextEdit {
+            old: "x".into(),
+            new: "y".into(),
+            replace_all: false,
+        }];
+        assert_eq!(
+            reason_of(edit(&root, "dist/a.txt", &revision, &change)),
+            reasons::FILE_PATH_NOT_ALLOWED
+        );
+        read(&root, "dist/a.txt", None, None).unwrap();
+        delete(&root, "dist/a.txt", &revision).unwrap();
+        write(&root, "scripts/build", "x", None).unwrap();
     }
 
     #[test]

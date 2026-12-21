@@ -5,6 +5,8 @@ use agent_devbox_protocol::DirectoryKind;
 use agent_devbox_source::{GitHubConfig, SourceConfig};
 use clap::{Parser, ValueEnum};
 
+use crate::apps::web::normalize_host;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Role {
     Api,
@@ -40,25 +42,6 @@ impl From<AudienceDirectory> for DirectoryKind {
         match value {
             AudienceDirectory::Ad => DirectoryKind::Ad,
             AudienceDirectory::Entra => DirectoryKind::Entra,
-        }
-    }
-}
-
-/// How the gateway authorization route answers a request that is not signed in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum GatewayUnauthenticated {
-    /// 302 to the sign-in hop for GET/HEAD (Traefik forwardAuth).
-    #[default]
-    Redirect,
-    /// Always 401; the proxy redirects (ingress-nginx `auth-signin`).
-    Unauthorized,
-}
-
-impl From<GatewayUnauthenticated> for crate::apps::gateway::UnauthenticatedMode {
-    fn from(value: GatewayUnauthenticated) -> Self {
-        match value {
-            GatewayUnauthenticated::Redirect => Self::Redirect,
-            GatewayUnauthenticated::Unauthorized => Self::Unauthorized,
         }
     }
 }
@@ -132,10 +115,6 @@ pub struct AppArgs {
     /// File holding the secret the gateway proxy sends to `/gateway/v1/authz`.
     #[arg(long, env = "ADB_GATEWAY_SECRET_FILE")]
     pub gateway_secret_file: Option<PathBuf>,
-    /// `redirect` for proxies that pass a 302 to the browser; `unauthorized` for
-    /// ingress-nginx, whose `auth-signin` annotation does the redirect.
-    #[arg(long, env = "ADB_GATEWAY_UNAUTHENTICATED", value_enum, default_value_t = GatewayUnauthenticated::Redirect)]
-    pub gateway_unauthenticated: GatewayUnauthenticated,
 }
 
 impl AppArgs {
@@ -155,57 +134,39 @@ impl AppArgs {
             || self.gateway_secret_file.is_some()
     }
 
-    /// The two app domains, lowercased and checked. App origins must never share a host
+    /// Lowercases and checks the two app domains. App origins must never share a host
     /// suffix with the management portal, or app pages could read portal cookies.
     /// PORT: the real requirement is a different registrable domain, which this check
     /// cannot see; the work copy must pick domains accordingly.
-    fn app_domains(&self, portal_url: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
-        let portal_host = url::Url::parse(portal_url)
+    fn check_app_domains(&mut self) -> anyhow::Result<()> {
+        let portal_host = url::Url::parse(&self.portal_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .ok_or_else(|| anyhow::anyhow!("--portal-url must be an absolute URL"))?;
         let overlaps = |a: &str, b: &str| {
             a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
         };
-        let mut out = Vec::new();
-        for (flag, raw) in [
-            ("--apps-prod-domain", &self.apps_prod_domain),
-            ("--apps-dev-domain", &self.apps_dev_domain),
+        for (flag, domain) in [
+            ("--apps-prod-domain", &mut self.apps_prod_domain),
+            ("--apps-dev-domain", &mut self.apps_dev_domain),
         ] {
-            let Some(raw) = raw else {
-                out.push(None);
-                continue;
-            };
-            let domain = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-            let valid = domain.contains('.')
-                && domain.len() <= 200
-                && domain.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                });
-            if !valid {
-                anyhow::bail!("{flag} `{raw}` is not a DNS domain");
-            }
-            if overlaps(&domain, &portal_host) {
+            let Some(domain) = domain else { continue };
+            *domain = normalize_host(domain)
+                .filter(|d| d.contains('.') && d.len() <= 200 && !domain.contains(':'))
+                .ok_or_else(|| anyhow::anyhow!("{flag} `{domain}` is not a DNS domain"))?;
+            if overlaps(domain, &portal_host) {
                 anyhow::bail!(
                     "{flag} `{domain}` overlaps the portal host `{portal_host}`; app origins must be outside the portal's domain"
                 );
             }
-            out.push(Some(domain));
         }
-        let (prod, dev) = (out[0].clone(), out[1].clone());
-        if let (Some(p), Some(d)) = (&prod, &dev) {
+        if let (Some(p), Some(d)) = (&self.apps_prod_domain, &self.apps_dev_domain) {
             // `<slug>.<prod>` and `<slug>-r1-xxxxxx.<dev>` must never name the same host.
             if overlaps(p, d) {
                 anyhow::bail!("--apps-prod-domain and --apps-dev-domain must not overlap");
             }
         }
-        Ok((prod, dev))
+        Ok(())
     }
 
     fn source_config(&self) -> anyhow::Result<SourceConfig> {
@@ -312,8 +273,8 @@ pub struct CliArgs {
     #[arg(long, env = "ADB_CATALOG")]
     pub catalog: Option<PathBuf>,
 
-    /// Optional PostgreSQL URL. When omitted (dev/test), uses in-memory store.
-    #[arg(long, env = "ADB_DATABASE_URL")]
+    /// PostgreSQL URL (required for `api` and `all`).
+    #[arg(long, env = "ADB_DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
 
     /// Workspace runtime backend (`kube` for production, `memory` for dev/tests).
@@ -350,14 +311,19 @@ pub struct CliArgs {
     )]
     pub tunnel_internal_url: String,
 
-    /// Shared secret for signing tunnel tickets, pod workspace tokens, and dev JWTs.
-    /// Required in non-dev mode.
-    #[arg(long, env = "ADB_JWT_SECRET")]
+    /// The API's own signing key: pod tokens, viewer sessions, sign-in codes and CSRF
+    /// tokens. Refused on `tunnel`. Required in non-dev mode.
+    #[arg(long, env = "ADB_JWT_SECRET", hide_env_values = true)]
     pub jwt_secret: Option<String>,
+
+    /// Signs tunnel tickets and nothing else; `api` and `tunnel` share it. Must differ
+    /// from the JWT secret. Required in non-dev mode.
+    #[arg(long, env = "ADB_TICKET_SECRET", hide_env_values = true)]
+    pub ticket_secret: Option<String>,
 
     /// Shared secret for `X-Internal-Secret` between `api` and `tunnel`.
     /// Required in non-dev mode.
-    #[arg(long, env = "ADB_INTERNAL_SECRET")]
+    #[arg(long, env = "ADB_INTERNAL_SECRET", hide_env_values = true)]
     pub internal_secret: Option<String>,
 
     /// Explicit opt-in flag enabling `X-Dev-User` / `X-Dev-Groups` and `StaticDevDirectory`.
@@ -372,14 +338,6 @@ pub struct CliArgs {
     /// Maximum total non-deleted workspaces (PVCs) per user.
     #[arg(long, env = "ADB_MAX_TOTAL_PER_USER", default_value_t = 5)]
     pub max_total_per_user: u32,
-
-    /// Optional upstream base URL for stateless smart-HTTP Git pass-through.
-    #[arg(long, env = "ADB_GIT_UPSTREAM_BASE_URL")]
-    pub git_upstream_base_url: Option<String>,
-
-    /// Optional upstream token injected by stateless smart-HTTP Git pass-through.
-    #[arg(long, env = "ADB_GIT_UPSTREAM_TOKEN")]
-    pub git_upstream_token: Option<String>,
 
     /// Optional OpenSSH ed25519 User CA private key file path.
     /// PORT: In production, source from Azure Key Vault / isolated signer secret.
@@ -429,111 +387,92 @@ pub struct CliArgs {
     pub heartbeat_extension_minutes: u32,
 }
 
+/// Checked settings: the arguments, normalised, and what was resolved from them.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    pub directory: DirectoryConfig,
-    pub role: Role,
+    pub args: CliArgs,
     pub listen: SocketAddr,
-    pub catalog: Option<PathBuf>,
-    pub database_url: Option<String>,
     pub runtime: RuntimeKind,
-    pub memory_runtime_dir: Option<PathBuf>,
-    pub tunnel_public_ws_url: String,
-    pub api_internal_url: String,
-    pub tunnel_internal_url: String,
-    pub jwt_secret: String,
-    pub internal_secret: String,
-    pub dev_auth: bool,
-    pub max_running_per_user: u32,
-    pub max_total_per_user: u32,
-    pub git_upstream_base_url: Option<String>,
-    pub git_upstream_token: Option<String>,
-    pub ssh_ca_key_path: Option<PathBuf>,
-    pub skill_fetcher_url: Option<String>,
-    pub storage_class: Option<String>,
-    pub rwo_pod: bool,
-    pub skill_fetcher_token_file: Option<PathBuf>,
-    pub pod_init_image: String,
-    pub reconcile_interval_secs: u64,
-    pub revocation_sweep_interval_secs: u64,
-    pub heartbeat_interval_secs: u64,
-    pub heartbeat_extension_minutes: u32,
-    pub templates_dir: PathBuf,
     pub source: SourceConfig,
-    pub portal_url: String,
-    pub admin_group: Option<String>,
-    pub approver_group: Option<String>,
-    pub audience_directory: DirectoryKind,
-    pub apps_prod_domain: Option<String>,
-    pub apps_dev_domain: Option<String>,
-    pub deployer_token_dev_file: Option<PathBuf>,
-    pub deployer_token_prod_file: Option<PathBuf>,
-    pub gateway_secret_file: Option<PathBuf>,
-    pub gateway_unauthenticated: crate::apps::gateway::UnauthenticatedMode,
+    /// Empty on `tunnel`, which must not hold it.
+    pub jwt_secret: String,
+    pub ticket_secret: String,
+    pub internal_secret: String,
+}
+
+/// The configured secret, or an ephemeral one under `--dev-auth`.
+fn secret(given: Option<&String>, dev_auth: bool, name: &str) -> anyhow::Result<String> {
+    match given {
+        Some(s) if !s.trim().is_empty() => Ok(s.clone()),
+        _ if dev_auth => {
+            tracing::warn!("{name} not set; using an ephemeral secret (--dev-auth)");
+            Ok(uuid::Uuid::new_v4().simple().to_string())
+        }
+        _ => anyhow::bail!("{name} is required when --dev-auth is not enabled"),
+    }
+}
+
+fn trim_slash(url: &mut String) {
+    url.truncate(url.trim_end_matches('/').len());
 }
 
 impl ServerConfig {
-    pub fn from_args(args: CliArgs) -> anyhow::Result<Self> {
+    pub fn from_args(mut args: CliArgs) -> anyhow::Result<Self> {
         if args.role == Role::All && !args.dev_auth {
             anyhow::bail!("combined role is development only");
         }
-        if args.role == Role::Tunnel
-            && (args.database_url.is_some()
+        if args.role == Role::Tunnel {
+            if args.database_url.is_some()
+                || args.jwt_secret.is_some()
                 || args.ssh_ca_key_path.is_some()
                 || args.directory.ldap_bind_password.is_some()
                 || args.directory.entra_client_secret.is_some()
                 || args.directory.entra_token_file.is_some()
                 || args.skill_fetcher_token_file.is_some()
-                || args.apps.has_api_only_settings())
-        {
-            anyhow::bail!("API credentials are forbidden on tunnel");
+                || args.apps.has_api_only_settings()
+            {
+                anyhow::bail!("API credentials are forbidden on tunnel");
+            }
+        } else if args.catalog.is_none() || args.database_url.is_none() {
+            anyhow::bail!(
+                "--catalog (ADB_CATALOG) and --database-url (ADB_DATABASE_URL) are required for role `api` or `all`"
+            );
         }
         let listen = args.listen.unwrap_or_else(|| match args.role {
             Role::Tunnel => SocketAddr::from(([127, 0, 0, 1], 8081)),
             Role::Api | Role::All => SocketAddr::from(([127, 0, 0, 1], 8080)),
         });
+        if args.role == Role::All {
+            // One process plays both parts and calls itself.
+            args.api_internal_url = format!("http://{listen}");
+            args.tunnel_internal_url = args.api_internal_url.clone();
+        }
 
-        let runtime = args.runtime.unwrap_or({
-            if args.dev_auth {
-                RuntimeKind::Memory
-            } else {
-                RuntimeKind::Kube
-            }
+        let runtime = args.runtime.unwrap_or(if args.dev_auth {
+            RuntimeKind::Memory
+        } else {
+            RuntimeKind::Kube
         });
         if args.memory_runtime_dir.is_some() && !(args.dev_auth && runtime == RuntimeKind::Memory) {
             anyhow::bail!("--memory-runtime-dir needs --dev-auth and --runtime memory");
         }
 
-        let jwt_secret = match args.jwt_secret {
-            Some(s) if !s.trim().is_empty() => s,
-            _ if args.dev_auth => {
-                let ephemeral = format!("dev-jwt-{}", uuid::Uuid::new_v4().simple());
-                tracing::warn!(
-                    "ADB_JWT_SECRET not set; using ephemeral secret because --dev-auth is enabled"
-                );
-                ephemeral
-            }
-            _ => anyhow::bail!(
-                "--jwt-secret (ADB_JWT_SECRET) is required when --dev-auth is not enabled"
-            ),
+        let jwt_secret = match args.role {
+            Role::Tunnel => String::new(),
+            _ => secret(args.jwt_secret.as_ref(), args.dev_auth, "ADB_JWT_SECRET")?,
         };
-
-        let internal_secret = match args.internal_secret {
-            Some(s) if !s.trim().is_empty() => s,
-            _ if args.dev_auth => {
-                let ephemeral = format!("dev-internal-{}", uuid::Uuid::new_v4().simple());
-                tracing::warn!(
-                    "ADB_INTERNAL_SECRET not set; using ephemeral secret because --dev-auth is enabled"
-                );
-                ephemeral
-            }
-            _ => anyhow::bail!(
-                "--internal-secret (ADB_INTERNAL_SECRET) is required when --dev-auth is not enabled"
-            ),
-        };
-
-        if matches!(args.role, Role::Api | Role::All) && args.catalog.is_none() {
-            anyhow::bail!("--catalog (ADB_CATALOG) is required for role `api` or `all`");
+        let ticket_secret = secret(
+            args.ticket_secret.as_ref(),
+            args.dev_auth,
+            "ADB_TICKET_SECRET",
+        )?;
+        let internal_secret = secret(
+            args.internal_secret.as_ref(),
+            args.dev_auth,
+            "ADB_INTERNAL_SECRET",
+        )?;
+        if [&ticket_secret, &internal_secret].contains(&&jwt_secret) {
+            anyhow::bail!("ADB_JWT_SECRET must differ from ADB_TICKET_SECRET and ADB_INTERNAL_SECRET, which the tunnel holds");
         }
 
         if args.max_running_per_user == 0 || args.max_total_per_user < args.max_running_per_user {
@@ -542,65 +481,37 @@ impl ServerConfig {
             );
         }
 
-        if args.git_upstream_base_url.is_some() != args.git_upstream_token.is_some() {
-            anyhow::bail!(
-                "--git-upstream-base-url and --git-upstream-token must be provided together"
-            );
-        }
-
         let source = args.apps.source_config()?;
-        let portal_url = args.apps.portal_url.trim_end_matches('/').to_string();
-        let (apps_prod_domain, apps_dev_domain) = args.apps.app_domains(&portal_url)?;
-        let admin_group = match args.apps.admin_group.clone() {
-            Some(group) => Some(group),
-            None if args.dev_auth => Some(crate::auth::DEV_GROUP_ADMIN_ID.to_string()),
-            None => None,
-        };
+        trim_slash(&mut args.apps.portal_url);
+        trim_slash(&mut args.api_internal_url);
+        trim_slash(&mut args.tunnel_internal_url);
+        if let Some(url) = &mut args.skill_fetcher_url {
+            trim_slash(url);
+        }
+        args.apps.check_app_domains()?;
+        if args.dev_auth {
+            // The dev directory's seeded administrators.
+            args.apps
+                .admin_group
+                .get_or_insert_with(|| crate::auth::DEV_GROUP_ADMIN_ID.to_string());
+        }
+        for interval in [
+            &mut args.reconcile_interval_secs,
+            &mut args.revocation_sweep_interval_secs,
+            &mut args.heartbeat_interval_secs,
+        ] {
+            *interval = (*interval).max(1);
+        }
+        args.heartbeat_extension_minutes = args.heartbeat_extension_minutes.max(1);
 
         Ok(Self {
-            templates_dir: args.apps.templates_dir.clone(),
-            source,
-            portal_url,
-            admin_group,
-            approver_group: args.apps.approver_group.clone(),
-            audience_directory: args.apps.audience_directory.into(),
-            apps_prod_domain,
-            apps_dev_domain,
-            deployer_token_dev_file: args.apps.deployer_token_dev_file.clone(),
-            deployer_token_prod_file: args.apps.deployer_token_prod_file.clone(),
-            gateway_secret_file: args.apps.gateway_secret_file.clone(),
-            gateway_unauthenticated: args.apps.gateway_unauthenticated.into(),
-            directory: args.directory,
-            role: args.role,
             listen,
-            catalog: args.catalog,
-            database_url: args.database_url,
             runtime,
-            memory_runtime_dir: args.memory_runtime_dir,
-            tunnel_public_ws_url: args.tunnel_public_ws_url,
-            api_internal_url: args.api_internal_url.trim_end_matches('/').to_string(),
-            tunnel_internal_url: args.tunnel_internal_url.trim_end_matches('/').to_string(),
+            source,
             jwt_secret,
+            ticket_secret,
             internal_secret,
-            dev_auth: args.dev_auth,
-            max_running_per_user: args.max_running_per_user,
-            max_total_per_user: args.max_total_per_user,
-            git_upstream_base_url: args
-                .git_upstream_base_url
-                .map(|s| s.trim_end_matches('/').to_string()),
-            git_upstream_token: args.git_upstream_token,
-            ssh_ca_key_path: args.ssh_ca_key_path,
-            skill_fetcher_url: args
-                .skill_fetcher_url
-                .map(|s| s.trim_end_matches('/').to_string()),
-            storage_class: args.storage_class,
-            rwo_pod: args.rwo_pod,
-            skill_fetcher_token_file: args.skill_fetcher_token_file,
-            pod_init_image: args.pod_init_image,
-            reconcile_interval_secs: args.reconcile_interval_secs.max(1),
-            revocation_sweep_interval_secs: args.revocation_sweep_interval_secs.max(1),
-            heartbeat_interval_secs: args.heartbeat_interval_secs.max(1),
-            heartbeat_extension_minutes: args.heartbeat_extension_minutes.max(1),
+            args,
         })
     }
 }
@@ -612,6 +523,7 @@ fn tunnel_rejects_api_secrets_and_storage_flags_reach_server_config() {
     for flag in [
         "--ssh-ca-key-path",
         "--database-url",
+        "--jwt-secret",
         "--skill-fetcher-token-file",
         "--entra-client-secret",
         "--ldap-bind-password",
@@ -623,22 +535,23 @@ fn tunnel_rejects_api_secrets_and_storage_flags_reach_server_config() {
         let err = ServerConfig::from_args(args).unwrap_err();
         assert_eq!(err.to_string(), "API credentials are forbidden on tunnel");
     }
-    let api = CliArgs::parse_from([
+    let api = [
         "server",
         "--dev-auth",
         "--role",
         "api",
         "--catalog",
         "envs.toml",
+        "--database-url",
+        "postgres://db",
         "--storage-class",
         "example",
         "--rwo-pod",
-    ]);
-    let cfg = ServerConfig::from_args(api).unwrap();
-    assert!(cfg.rwo_pod);
-    assert_eq!(cfg.storage_class.as_deref(), Some("example"));
+    ];
+    let cfg = ServerConfig::from_args(CliArgs::parse_from(api)).unwrap();
+    assert!(cfg.args.rwo_pod);
+    assert_eq!(cfg.args.storage_class.as_deref(), Some("example"));
     assert_eq!(cfg.source, SourceConfig::Memory);
-    assert_eq!(cfg.templates_dir, PathBuf::from("templates"));
 }
 
 #[test]
@@ -664,6 +577,8 @@ fn app_settings_reach_server_config_and_github_needs_every_value() {
         "api",
         "--catalog",
         "envs.toml",
+        "--database-url",
+        "postgres://db",
     ];
     let partial = CliArgs::parse_from(base.into_iter().chain(["--source", "github"]));
     let err = ServerConfig::from_args(partial).unwrap_err().to_string();
@@ -702,12 +617,11 @@ fn app_settings_reach_server_config_and_github_needs_every_value() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert_eq!(cfg.portal_url, "https://devbox.contoso.internal");
-    assert_eq!(cfg.audience_directory, DirectoryKind::Entra);
-    assert_eq!(cfg.approver_group.as_deref(), Some("approvers"));
+    let apps = &cfg.args.apps;
+    assert_eq!(apps.portal_url, "https://devbox.contoso.internal");
     // The dev directory's seeded administrators administer a `--dev-auth` server.
     assert_eq!(
-        cfg.admin_group.as_deref(),
+        apps.admin_group.as_deref(),
         Some(crate::auth::DEV_GROUP_ADMIN_ID)
     );
     let local = CliArgs::parse_from(base.into_iter().chain(["--source", "local"]));
@@ -737,6 +651,8 @@ fn app_domains_stay_off_the_portal_and_tunnel_refuses_them() {
         "api",
         "--catalog",
         "envs.toml",
+        "--database-url",
+        "postgres://db",
         "--portal-url",
         "https://devbox.example.com",
     ];
@@ -751,16 +667,9 @@ fn app_domains_stay_off_the_portal_and_tunnel_refuses_them() {
         "/run/secrets/gateway",
     ]));
     let cfg = ServerConfig::from_args(ok).unwrap();
-    assert_eq!(
-        cfg.gateway_unauthenticated,
-        crate::apps::gateway::UnauthenticatedMode::Redirect
-    );
-    assert_eq!(cfg.apps_prod_domain.as_deref(), Some("apps.example.net"));
-    assert_eq!(cfg.apps_dev_domain.as_deref(), Some("review.example.org"));
-    assert_eq!(
-        cfg.deployer_token_dev_file,
-        Some(PathBuf::from("/run/secrets/dev-token"))
-    );
+    let apps = &cfg.args.apps;
+    assert_eq!(apps.apps_prod_domain.as_deref(), Some("apps.example.net"));
+    assert_eq!(apps.apps_dev_domain.as_deref(), Some("review.example.org"));
     for (flag, domain) in [
         ("--apps-prod-domain", "devbox.example.com"),
         ("--apps-prod-domain", "example.com"),
@@ -771,16 +680,6 @@ fn app_domains_stay_off_the_portal_and_tunnel_refuses_them() {
         let args = CliArgs::parse_from(base.into_iter().chain([flag, domain]));
         assert!(ServerConfig::from_args(args).is_err(), "{flag} {domain}");
     }
-    let nginx = CliArgs::parse_from(
-        base.into_iter()
-            .chain(["--gateway-unauthenticated", "unauthorized"]),
-    );
-    assert_eq!(
-        ServerConfig::from_args(nginx)
-            .unwrap()
-            .gateway_unauthenticated,
-        crate::apps::gateway::UnauthenticatedMode::Unauthorized
-    );
     let same = CliArgs::parse_from(base.into_iter().chain([
         "--apps-prod-domain",
         "apps.example.net",
@@ -792,7 +691,15 @@ fn app_domains_stay_off_the_portal_and_tunnel_refuses_them() {
 
 #[test]
 fn the_memory_runtime_token_dir_is_lab_only() {
-    let base = ["server", "--role", "api", "--catalog", "envs.toml"];
+    let base = [
+        "server",
+        "--role",
+        "api",
+        "--catalog",
+        "envs.toml",
+        "--database-url",
+        "postgres://db",
+    ];
     let lab = CliArgs::parse_from(base.into_iter().chain([
         "--dev-auth",
         "--runtime",
@@ -801,18 +708,14 @@ fn the_memory_runtime_token_dir_is_lab_only() {
         "/srv/lab/runtime",
     ]));
     assert_eq!(
-        ServerConfig::from_args(lab).unwrap().memory_runtime_dir,
+        ServerConfig::from_args(lab)
+            .unwrap()
+            .args
+            .memory_runtime_dir,
         Some(PathBuf::from("/srv/lab/runtime"))
     );
     for extra in [
-        &[
-            "--runtime",
-            "memory",
-            "--jwt-secret",
-            "x",
-            "--internal-secret",
-            "y",
-        ][..],
+        &["--runtime", "memory", "--jwt-secret", "x"][..],
         &["--dev-auth", "--runtime", "kube"][..],
     ] {
         let args = CliArgs::parse_from(
@@ -825,4 +728,30 @@ fn the_memory_runtime_token_dir_is_lab_only() {
             "--memory-runtime-dir needs --dev-auth and --runtime memory"
         );
     }
+}
+
+#[test]
+fn nothing_the_tunnel_holds_is_the_api_key() {
+    let run = |jwt: &str, extra: &[&str]| {
+        let base = [
+            "server",
+            "--role",
+            "api",
+            "--catalog",
+            "c",
+            "--database-url",
+            "d",
+        ];
+        let secrets = ["--internal-secret", "i", "--jwt-secret", jwt];
+        ServerConfig::from_args(CliArgs::parse_from(
+            base.iter().chain(&secrets).chain(extra).copied(),
+        ))
+        .map_err(|e| e.to_string())
+    };
+    let ticket = ["--ticket-secret", "t"];
+    assert!(run("j", &ticket).is_ok());
+    for shared in ["t", "i"] {
+        assert!(run(shared, &ticket).unwrap_err().contains("must differ"));
+    }
+    assert!(run("j", &[]).unwrap_err().contains("ADB_TICKET_SECRET"));
 }

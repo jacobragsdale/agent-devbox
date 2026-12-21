@@ -1,17 +1,18 @@
-//! Use an isolated PostgreSQL database. Each run has a unique owner.
+//! Quotas, leases and audit events under concurrency and across connections.
+
+mod common;
+
 use agent_devbox_protocol::{compute_explicit_extend, compute_initial_lease};
 use agent_devbox_server::store::{
-    generate_workspace_id, AuditEventRecord, NewWorkspaceInput, PgStore, Store, StoreError,
+    generate_workspace_id, AuditEventRecord, NewWorkspaceInput, StoreError,
 };
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
 
 #[tokio::test]
 async fn concurrent_reservations_leases_and_audit_survive_reconnect() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        return;
-    };
-    let store = PgStore::connect_and_migrate(&url).await.unwrap();
+    let db = common::db().await;
+    let store = db.store.clone();
     let owner = uuid::Uuid::new_v4().to_string();
     let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
     let mut ids = vec![];
@@ -40,7 +41,7 @@ async fn concurrent_reservations_leases_and_audit_survive_reconnect() {
         let mut successful = vec![];
         for result in join_all(creates).await {
             match result {
-                Ok(ws) => successful.push(ws.id),
+                Ok(ws) => successful.push(ws),
                 Err(StoreError::QuotaExceeded(_)) => {}
                 Err(e) => panic!("{e}"),
             }
@@ -49,14 +50,15 @@ async fn concurrent_reservations_leases_and_audit_survive_reconnect() {
         let quota = store.quota_for_owner(&owner, 2, 5).await.unwrap();
         assert_eq!(quota.running_workspaces, expected as u32);
         assert_eq!(quota.total_workspaces, (ids.len() + expected) as u32);
-        for id in successful {
-            store.set_workspace_stopped(&id).await.unwrap();
-            ids.push(id);
+        for ws in successful {
+            store.set_workspace_stopped(&ws, None).await.unwrap();
+            ids.push(ws.id);
         }
     }
     let id = &ids[0];
-    let ws = store
-        .set_workspace_running(id, &owner, compute_initial_lease(now, 10, 480), 2)
+    let stopped = store.get_workspace_by_id(id).await.unwrap().unwrap();
+    let (ws, _) = store
+        .set_workspace_running(&stopped, compute_initial_lease(now, 10, 480), None, 2)
         .await
         .unwrap();
     let (stop, hard) = store
@@ -65,7 +67,7 @@ async fn concurrent_reservations_leases_and_audit_survive_reconnect() {
         .unwrap()
         .unwrap();
     assert_eq!(stop, now + Duration::minutes(30));
-    let read = PgStore::connect_and_migrate(&url).await.unwrap();
+    let read = common::open(&db.url).await.store;
     assert_eq!(
         read.get_workspace_by_id(id).await.unwrap().unwrap().stop_at,
         Some(stop)

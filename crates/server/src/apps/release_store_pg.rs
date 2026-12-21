@@ -1,11 +1,10 @@
-//! PostgreSQL [`ReleaseStore`]. Every method that decides authority runs in one
+//! The release half of [`AppStore`]. Every method that decides authority runs in one
 //! transaction and locks the app row first, so it serializes with every other change to
 //! the same app.
 
 use agent_devbox_protocol::{
     AppState, BuildStatus, ConfirmationState, ObservedReport, RequestedState, Target,
 };
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::postgres::PgRow;
@@ -14,11 +13,10 @@ use sqlx::{Postgres, Row, Transaction};
 use super::release_store::{
     apply_observed, check_bound, decided, new_release_record, text, BoundCheck, BuildUpdate,
     ConfirmEffect, ConfirmationRecord, DecideOutcome, DecideRequest, GrantRecord, NewRelease,
-    ObservedOutcome, ObservedUpdate, PauseInfo, ReleaseRecord, ReleaseStore, TargetRecord,
+    ObservedOutcome, ObservedUpdate, PauseInfo, ReleaseRecord, TargetRecord,
 };
 use super::store::{
-    app_state_to_str, is_unique_violation, row_to_app, to_u64, AppRecord, PgAppStore,
-    RollbackPrompt, APP_COLS,
+    app_state_to_str, is_unique_violation, row_to_app, to_u64, AppRecord, AppStore, APP_COLS,
 };
 use crate::store::StoreError;
 
@@ -336,21 +334,25 @@ async fn write_observed(
     Ok(())
 }
 
-async fn stamp_serving_prod(
+/// Every release requested to serve on `target` is re-requested at `revision`.
+async fn stamp_serving(
     tx: &mut Transaction<'_, Postgres>,
     app_id: &str,
+    target: Target,
     revision: i64,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    sqlx::query(
-        "UPDATE releases SET prod_revision = $2, updated_at = $3 \
-         WHERE app_id = $1 AND prod_requested = 'serve'",
-    )
-    .bind(app_id)
-    .bind(revision)
-    .bind(now)
-    .execute(&mut **tx)
-    .await?;
+    let t = target.as_str();
+    let sql = format!(
+        "UPDATE releases SET {t}_revision = $3, updated_at = $2 \
+         WHERE app_id = $1 AND {t}_requested = 'serve'"
+    );
+    sqlx::query(&sql)
+        .bind(app_id)
+        .bind(now)
+        .bind(revision)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -388,9 +390,13 @@ async fn suspend_all(
     rows.iter().map(row_to_grant).collect()
 }
 
-#[async_trait]
-impl ReleaseStore for PgAppStore {
-    async fn create_release(
+impl AppStore {
+    /// Inserts a release with the next number, requests `serve` on dev at the app's next dev
+    /// revision and, when another release of the app built the same commit and template
+    /// version, reuses its image. Refused (`Conflict`) while the app is paused. A release
+    /// ID that already exists returns that release and `false`. Records the number on
+    /// `op_id`'s progress.
+    pub async fn create_release(
         &self,
         new: NewRelease,
         op_id: &str,
@@ -451,7 +457,7 @@ impl ReleaseStore for PgAppStore {
         Ok((record, true))
     }
 
-    async fn get_release(
+    pub async fn get_release(
         &self,
         app_id: &str,
         number: u32,
@@ -465,7 +471,7 @@ impl ReleaseStore for PgAppStore {
         row.as_ref().map(row_to_release).transpose()
     }
 
-    async fn get_release_by_id(
+    pub async fn get_release_by_id(
         &self,
         release_id: &str,
     ) -> Result<Option<ReleaseRecord>, StoreError> {
@@ -477,7 +483,7 @@ impl ReleaseStore for PgAppStore {
         row.as_ref().map(row_to_release).transpose()
     }
 
-    async fn find_release_by_dev_host(
+    pub async fn find_release_by_dev_host(
         &self,
         host: &str,
     ) -> Result<Option<ReleaseRecord>, StoreError> {
@@ -489,20 +495,22 @@ impl ReleaseStore for PgAppStore {
         row.as_ref().map(row_to_release).transpose()
     }
 
-    async fn list_releases(&self, app_id: &str) -> Result<Vec<ReleaseRecord>, StoreError> {
+    /// One app's releases, oldest first.
+    pub async fn list_releases(&self, app_id: &str) -> Result<Vec<ReleaseRecord>, StoreError> {
         let sql =
             format!("SELECT {RELEASE_COLS} FROM releases WHERE app_id = $1 ORDER BY number ASC");
         let rows = sqlx::query(&sql).bind(app_id).fetch_all(&self.pool).await?;
         rows.iter().map(row_to_release).collect()
     }
 
-    async fn list_all_releases(&self) -> Result<Vec<ReleaseRecord>, StoreError> {
+    /// Every release, by app and number.
+    pub async fn list_all_releases(&self) -> Result<Vec<ReleaseRecord>, StoreError> {
         let sql = format!("SELECT {RELEASE_COLS} FROM releases ORDER BY app_id ASC, number ASC");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         rows.iter().map(row_to_release).collect()
     }
 
-    async fn update_build(
+    pub async fn update_build(
         &self,
         release_id: &str,
         update: BuildUpdate,
@@ -538,7 +546,9 @@ impl ReleaseStore for PgAppStore {
         row_to_release(&row)
     }
 
-    async fn record_built(
+    /// Marks the build `built` with its digest. Repeating it with the same digest is
+    /// accepted; another digest is `Conflict`.
+    pub async fn record_built(
         &self,
         release_id: &str,
         digest: &str,
@@ -595,7 +605,8 @@ impl ReleaseStore for PgAppStore {
         row_to_release(&row)
     }
 
-    async fn record_observed(
+    /// Records what a deployer observed, by the rules of [`apply_observed`].
+    pub async fn record_observed(
         &self,
         app_id: &str,
         number: u32,
@@ -623,23 +634,33 @@ impl ReleaseStore for PgAppStore {
         Ok(ObservedOutcome::Recorded(Box::new(r)))
     }
 
-    async fn raise_prod_revision(&self, app_id: &str, at_least: u64) -> Result<u64, StoreError> {
+    /// Recovery: raises the app's revision on `target` to at least `at_least` and re-requests
+    /// every release requested to serve there at it.
+    pub async fn raise_revision(
+        &self,
+        app_id: &str,
+        target: Target,
+        at_least: u64,
+    ) -> Result<(), StoreError> {
+        let t = target.as_str();
         let mut tx = self.pool.begin().await?;
         lock_app(&mut tx, app_id).await?;
-        let (rev,): (i64,) = sqlx::query_as(
-            "UPDATE apps SET prod_revision = GREATEST(prod_revision, $2), updated_at = NOW() \
-             WHERE id = $1 RETURNING prod_revision",
-        )
-        .bind(app_id)
-        .bind(at_least as i64)
-        .fetch_one(&mut *tx)
-        .await?;
-        stamp_serving_prod(&mut tx, app_id, rev, Utc::now()).await?;
+        let sql = format!(
+            "UPDATE apps SET {t}_revision = GREATEST({t}_revision, $2), updated_at = NOW() \
+             WHERE id = $1 RETURNING {t}_revision"
+        );
+        let (rev,): (i64,) = sqlx::query_as(&sql)
+            .bind(app_id)
+            .bind(at_least as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+        stamp_serving(&mut tx, app_id, target, rev, Utc::now()).await?;
         tx.commit().await?;
-        Ok(to_u64(rev))
+        Ok(())
     }
 
-    async fn mark_published(
+    /// `main` follows this release at `revision`.
+    pub async fn mark_published(
         &self,
         app_id: &str,
         number: u32,
@@ -659,7 +680,9 @@ impl ReleaseStore for PgAppStore {
         Ok(())
     }
 
-    async fn stop_expired_reviews(
+    /// Requests `stopped` on dev for every review that expired by `now` and deletes their
+    /// review grants. Returns the stopped releases.
+    pub async fn stop_expired_reviews(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<ReleaseRecord>, StoreError> {
@@ -705,7 +728,7 @@ impl ReleaseStore for PgAppStore {
         Ok(stopped)
     }
 
-    async fn save_observed_report(
+    pub async fn save_observed_report(
         &self,
         target: Target,
         report: &ObservedReport,
@@ -726,7 +749,7 @@ impl ReleaseStore for PgAppStore {
         Ok(())
     }
 
-    async fn get_observed_report(
+    pub async fn get_observed_report(
         &self,
         target: Target,
     ) -> Result<Option<(ObservedReport, DateTime<Utc>)>, StoreError> {
@@ -745,46 +768,27 @@ impl ReleaseStore for PgAppStore {
         }
     }
 
-    async fn insert_rediscovered_release(&self, record: ReleaseRecord) -> Result<bool, StoreError> {
+    /// Recovery: records a release a deployer observed. `false` when the number or release ID
+    /// is already taken.
+    pub async fn insert_rediscovered_release(
+        &self,
+        record: ReleaseRecord,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_app(&mut tx, &record.app_id).await?;
-        let (taken,): (bool,) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM releases WHERE release_id = $1 \
-                OR (app_id = $2 AND number = $3))",
-        )
-        .bind(&record.release_id)
-        .bind(&record.app_id)
-        .bind(record.number as i32)
-        .fetch_one(&mut *tx)
-        .await?;
-        if taken {
-            return Ok(false);
+        match insert_release_row(&mut tx, &record).await {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(true)
+            }
+            Err(StoreError::Conflict(_)) => Ok(false),
+            Err(err) => Err(err),
         }
-        if record.prod.requested == RequestedState::Serve {
-            stop_other_prod(
-                &mut tx,
-                &record.app_id,
-                record.number,
-                record.prod.revision as i64,
-                record.updated_at,
-            )
-            .await?;
-        }
-        insert_release_row(&mut tx, &record).await?;
-        sqlx::query(
-            "UPDATE apps SET dev_revision = GREATEST(dev_revision, $2), \
-                prod_revision = GREATEST(prod_revision, $3), updated_at = NOW() WHERE id = $1",
-        )
-        .bind(&record.app_id)
-        .bind(record.dev.revision as i64)
-        .bind(record.prod.revision as i64)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(true)
     }
 
-    async fn adopt_prod_release(
+    /// Recovery: the release of the last prod order a deployer obeyed becomes the requested
+    /// one, at least at the observed revision.
+    pub async fn adopt_prod_release(
         &self,
         app_id: &str,
         number: u32,
@@ -821,7 +825,11 @@ impl ReleaseStore for PgAppStore {
         Ok(())
     }
 
-    async fn set_app_paused(
+    /// Pauses (`Some`) or resumes (`None`) the app: both target revisions rise, every
+    /// release requested to serve is re-requested at the new revisions and, on pause,
+    /// pending confirmations are superseded. Returns the app, whether anything changed and
+    /// how many confirmations were superseded.
+    pub async fn set_app_paused(
         &self,
         app_id: &str,
         pause: Option<PauseInfo>,
@@ -852,24 +860,12 @@ impl ReleaseStore for PgAppStore {
             .fetch_one(&mut *tx)
             .await?;
         let app = row_to_app(&row)?;
-        sqlx::query(
-            "UPDATE releases SET dev_revision = $2, updated_at = $3 \
-             WHERE app_id = $1 AND dev_requested = 'serve'",
-        )
-        .bind(app_id)
-        .bind(app.dev_revision as i64)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE releases SET prod_revision = $2, updated_at = $3 \
-             WHERE app_id = $1 AND prod_requested = 'serve'",
-        )
-        .bind(app_id)
-        .bind(app.prod_revision as i64)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        for (target, revision) in [
+            (Target::Dev, app.dev_revision),
+            (Target::Prod, app.prod_revision),
+        ] {
+            stamp_serving(&mut tx, app_id, target, revision as i64, now).await?;
+        }
         let superseded = if pause.is_some() {
             sqlx::query(
                 "UPDATE confirmations SET state = 'superseded', decided_at = $2 \
@@ -887,26 +883,7 @@ impl ReleaseStore for PgAppStore {
         Ok((app, true, superseded))
     }
 
-    async fn set_rollback_prompt(
-        &self,
-        app_id: &str,
-        prompt: Option<RollbackPrompt>,
-    ) -> Result<(), StoreError> {
-        let done = sqlx::query(
-            "UPDATE apps SET rollback_release = $2, rollback_draft_commit = $3 WHERE id = $1",
-        )
-        .bind(app_id)
-        .bind(prompt.as_ref().map(|p| p.release as i32))
-        .bind(prompt.as_ref().map(|p| p.draft_commit.clone()))
-        .execute(&self.pool)
-        .await?;
-        if done.rows_affected() == 0 {
-            return Err(StoreError::Missing("app"));
-        }
-        Ok(())
-    }
-
-    async fn list_grants(&self, app_id: &str) -> Result<Vec<GrantRecord>, StoreError> {
+    pub async fn list_grants(&self, app_id: &str) -> Result<Vec<GrantRecord>, StoreError> {
         let sql = format!(
             "SELECT {GRANT_COLS} FROM grants WHERE app_id = $1 ORDER BY granted_at ASC, id ASC"
         );
@@ -914,7 +891,8 @@ impl ReleaseStore for PgAppStore {
         rows.iter().map(row_to_grant).collect()
     }
 
-    async fn remove_grants(&self, app_id: &str, ids: &[String]) -> Result<u64, StoreError> {
+    /// Deletes the grants and bumps the access revision. Returns the new revision.
+    pub async fn remove_grants(&self, app_id: &str, ids: &[String]) -> Result<u64, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_app(&mut tx, app_id).await?;
         sqlx::query("DELETE FROM grants WHERE app_id = $1 AND id = ANY($2)")
@@ -933,18 +911,8 @@ impl ReleaseStore for PgAppStore {
         Ok(to_u64(rev))
     }
 
-    async fn suspend_all_grants(
-        &self,
-        now: DateTime<Utc>,
-        reason: &str,
-    ) -> Result<Vec<GrantRecord>, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let grants = suspend_all(&mut tx, now, reason).await?;
-        tx.commit().await?;
-        Ok(grants)
-    }
-
-    async fn insert_confirmations(
+    /// Inserts all of them or none.
+    pub async fn insert_confirmations(
         &self,
         records: Vec<ConfirmationRecord>,
     ) -> Result<(), StoreError> {
@@ -995,7 +963,10 @@ impl ReleaseStore for PgAppStore {
         Ok(())
     }
 
-    async fn get_confirmation(&self, id: &str) -> Result<Option<ConfirmationRecord>, StoreError> {
+    pub async fn get_confirmation(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConfirmationRecord>, StoreError> {
         let sql = format!("SELECT {CONF_COLS} FROM confirmations WHERE id = $1");
         let row = sqlx::query(&sql)
             .bind(id)
@@ -1004,7 +975,8 @@ impl ReleaseStore for PgAppStore {
         row.as_ref().map(row_to_conf).transpose()
     }
 
-    async fn list_confirmations(
+    /// Oldest first.
+    pub async fn list_confirmations(
         &self,
         app_id: &str,
         pending_only: bool,
@@ -1021,7 +993,13 @@ impl ReleaseStore for PgAppStore {
         rows.iter().map(row_to_conf).collect()
     }
 
-    async fn decide_confirmation(&self, req: DecideRequest) -> Result<DecideOutcome, StoreError> {
+    /// Single use: decides a pending confirmation and applies its effect in one
+    /// transaction, after checking that it is unexpired, the app is active and every bound
+    /// value (access revision, prod revision, release digest) is unchanged.
+    pub async fn decide_confirmation(
+        &self,
+        req: DecideRequest,
+    ) -> Result<DecideOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
         // Lock order: app, then confirmation, as every other app change does.
         let (app_id,): (String,) = sqlx::query_as("SELECT app_id FROM confirmations WHERE id = $1")
@@ -1184,7 +1162,8 @@ impl ReleaseStore for PgAppStore {
         })
     }
 
-    async fn expire_confirmations(&self, now: DateTime<Utc>) -> Result<u32, StoreError> {
+    /// Marks pending confirmations past their expiry `expired`.
+    pub async fn expire_confirmations(&self, now: DateTime<Utc>) -> Result<u32, StoreError> {
         let done = sqlx::query(
             "UPDATE confirmations SET state = 'expired', decided_at = $1 \
              WHERE state = 'pending' AND expires_at <= $1",
@@ -1195,18 +1174,9 @@ impl ReleaseStore for PgAppStore {
         Ok(done.rows_affected() as u32)
     }
 
-    async fn supersede_pending_confirmations(
-        &self,
-        app_id: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<u32, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let n = supersede_all(&mut tx, app_id, now).await?;
-        tx.commit().await?;
-        Ok(n)
-    }
-
-    async fn invalidate_authority(
+    /// After a restore, in one transaction: supersedes every pending confirmation, then
+    /// suspends every grant. Returns the number superseded and the grants.
+    pub async fn invalidate_authority(
         &self,
         now: DateTime<Utc>,
         reason: &str,
@@ -1218,7 +1188,8 @@ impl ReleaseStore for PgAppStore {
         Ok((superseded, grants))
     }
 
-    async fn get_control_flag(&self, name: &str) -> Result<Option<DateTime<Utc>>, StoreError> {
+    /// When the flag was set, if it is set.
+    pub async fn get_control_flag(&self, name: &str) -> Result<Option<DateTime<Utc>>, StoreError> {
         let row: Option<(DateTime<Utc>,)> =
             sqlx::query_as("SELECT set_at FROM adb_control_flags WHERE name = $1")
                 .bind(name)
@@ -1227,7 +1198,7 @@ impl ReleaseStore for PgAppStore {
         Ok(row.map(|(at,)| at))
     }
 
-    async fn set_control_flag(&self, name: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
+    pub async fn set_control_flag(&self, name: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO adb_control_flags (name, set_at) VALUES ($1, $2) \
              ON CONFLICT (name) DO NOTHING",
@@ -1239,7 +1210,7 @@ impl ReleaseStore for PgAppStore {
         Ok(())
     }
 
-    async fn clear_control_flag(&self, name: &str) -> Result<(), StoreError> {
+    pub async fn clear_control_flag(&self, name: &str) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM adb_control_flags WHERE name = $1")
             .bind(name)
             .execute(&self.pool)
@@ -1247,7 +1218,8 @@ impl ReleaseStore for PgAppStore {
         Ok(())
     }
 
-    async fn use_token_once(
+    /// Records `id` as used. `false` when it was used before. Forgets IDs past expiry.
+    pub async fn use_token_once(
         &self,
         id: &str,
         expires_at: DateTime<Utc>,

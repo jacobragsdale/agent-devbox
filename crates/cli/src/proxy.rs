@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{HeaderValue, AUTHORIZATION, ORIGIN};
+use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -78,26 +79,12 @@ pub async fn run_ssh_proxy(client: &ApiClient, host_alias: &str) -> CliResult<()
     let ticket_resp = client
         .request_tunnel_ticket(ws_id, editor_session.as_deref())
         .await
-        .map_err(|err| {
-            if err.code == ErrorCode::WorkspaceStopped {
-                let name = err
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(ws_id);
-                let hint = err
-                    .hint
-                    .unwrap_or_else(|| format!("Run: agent-devbox open {name}"));
-                CliError {
-                    code: err.code,
-                    message: err.message,
-                    hint: Some(hint),
-                    details: err.details,
-                }
-            } else {
-                err
+        .map_err(|mut err| {
+            if err.code == ErrorCode::WorkspaceStopped && err.hint.is_none() {
+                let name = err.detail("name").unwrap_or(ws_id);
+                err.hint = Some(format!("Run: agent-devbox open {name}"));
             }
+            err
         })?;
 
     let (ws_url, req) = build_tunnel_ws_request(&ticket_resp.tunnel_ws_url, &ticket_resp.ticket)?;
@@ -163,7 +150,13 @@ pub async fn connect_ws(
 
 /// Opens an HTTP/1.1 `CONNECT host:port` tunnel through `proxy_raw`.
 pub async fn open_http_connect_tunnel(proxy_raw: &str, target: &Url) -> CliResult<TcpStream> {
-    let proxy = Url::parse(proxy_raw)
+    // Most tools accept `host:port` here, so this does too.
+    let proxy = if proxy_raw.contains("://") {
+        Url::parse(proxy_raw)
+    } else {
+        Url::parse(&format!("http://{proxy_raw}"))
+    };
+    let proxy = proxy
         .map_err(|e| CliError::new(ErrorCode::InvalidInput, format!("invalid proxy URL: {e}")))?;
     let proxy_host = proxy
         .host_str()
@@ -191,9 +184,11 @@ pub async fn open_http_connect_tunnel(proxy_raw: &str, target: &Url) -> CliResul
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
     );
     if !proxy.username().is_empty() || proxy.password().is_some() {
-        let user = proxy.username();
-        let pass = proxy.password().unwrap_or("");
-        let encoded = BASE64.encode(format!("{user}:{pass}").as_bytes());
+        // The URL holds them percent-encoded; the header takes the plain bytes.
+        let mut userpass: Vec<u8> = percent_decode_str(proxy.username()).collect();
+        userpass.push(b':');
+        userpass.extend(percent_decode_str(proxy.password().unwrap_or_default()));
+        let encoded = BASE64.encode(userpass);
         req_buf.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
     req_buf.push_str("\r\n");

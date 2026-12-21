@@ -81,7 +81,7 @@ Call `save` with `app` and a short `message` in the user's words, such as "Highl
   - `secret_detected`: line `line` looks like a password, key or token. Remove it; pilot apps take no credentials. If it is only sample text, reword it so it no longer looks like one.
   - `file_too_large`: over 512 KB. Shrink it or remove it.
   - `binary_not_allowed`: only small images (png, jpg, webp, ico) and woff2 fonts may be binary. Remove the file.
-  - `path_not_allowed`: environment files, keys, spreadsheets, databases, archives, logs and generated folders (`node_modules`, `dist`, `build`) are never saved. Remove the file, or put sample values in source code.
+  - `path_not_allowed`: environment files, keys, spreadsheets, databases, archives, logs and generated folders (`node_modules`, `dist`, `build`) are never saved, and neither are links; an earlier saved version of the path stays in the draft. Remove the file, or put sample values in source code.
   - `workflow_file`: `.github/` belongs to the platform. Remove it.
 - `dependencies_frozen`: nothing was saved, because a dependency file differs from the template (`rejected` names it). Put it back exactly. If an edit changed it, reverse the edit. If a command changed it and you cannot reverse it exactly: read and keep the other files you changed (`workspace_status` lists them), ask the user, `sync` with `force` to return the workspace to the saved draft, then redo the other changes. Then tell the user that packages are fixed in the pilot: offer something the template already has, or explain that a newer template is a request to the platform team.
 - `save_parent_mismatch`: nothing was saved, because a newer version was saved elsewhere (another chat, or a restore). Use `app_history` to see what and who, and tell the user. To continue: read and keep your changed files (`workspace_status`), ask the user, `sync` with `force` to load the newer version, redo your changes on top, `check`, `save`.
@@ -123,7 +123,7 @@ Call `save` with `app` and a short `message` in the user's words, such as "Highl
 
 ## A11. Stop, and held disks
 
-- Save first (A5) and deal with every rejected file. Then call `app_stop` with a `message`: it saves once more and stops the workspace. If that save is partial or refused, the workspace stops anyway and its disk is held. The live app keeps running; only the editing workspace stops.
+- Save first (A5) and deal with every rejected file. Then call `app_stop` with a `message`: it saves once more and stops the workspace. If that save is partial or refused, the workspace stops anyway and its disk is held. The live app keeps running; only the editing workspace stops. `writer_session_replaced` means another chat has the app now and nothing was stopped.
 - A workspace that stops with unsaved changes, or stops on its own when its time runs out, has its disk held. `app_status` lists it under `held` with `held_until`, 14 days after it was held. Only a platform administrator can return the disk to the owner, keep it longer, or discard it, and the platform deletes it after `held_until`. Say: "Your unsaved changes from <held_at> are kept until <held_until>. If you need them, ask the platform team to return them before then. Otherwise we carry on from your last saved version."
 
 ## A12. Requests outside the pilot
@@ -249,7 +249,7 @@ agent-devbox ws rm <name> --yes --json                       # deletes the works
 
 # Appendix A: CLI for apps, without the MCP tools
 
-Use this only when the agent-devbox MCP tools are missing. The CLI manages apps but has no file tools: without the MCP tools you cannot edit an app from the desktop. Tell the user and send them to the platform team.
+Use this only when the agent-devbox MCP tools are missing. The CLI manages apps but cannot open one: without the MCP tools you cannot edit, check, preview or save an app from the desktop. Tell the user and send them to the platform team.
 
 On a desktop with the managed OpenCode profile you cannot run these yourself (rule 8). If the person wants to check their app meanwhile, give them the command to run in their own PowerShell window, without `--json`.
 
@@ -259,10 +259,6 @@ Every verb takes `--json` and returns the B2 envelope; branch on `error.details.
 agent-devbox app list --json
 agent-devbox app create --json
 agent-devbox app status <app> --json
-agent-devbox app open <app> --json
-agent-devbox app check <app> --json
-agent-devbox app preview <app> --json
-agent-devbox app save <app> --json
 agent-devbox app history <app> --json
 agent-devbox app restore <app> --json
 agent-devbox app stop <app> --json

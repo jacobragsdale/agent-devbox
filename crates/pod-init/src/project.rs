@@ -18,15 +18,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_devbox_protocol::{
-    is_valid_project_path, limits, reasons, tree_digest, PodAppContext, RejectedFile, SaveRequest,
-    SaveResponse, SaveStatus, SkippedFile, SourceFile, SourceSnapshot, ToolError, ToolResult,
+    is_at_or_below, is_valid_project_path, limits, reasons, tree_digest, PodAppContext,
+    RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, SourceSnapshot, ToolError,
+    ToolResult, PREVIEW_PORT,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 use crate::api::{name_list, ApiError, PodApi};
 use crate::files::{is_ignored_dir, resolve_file_for_change};
@@ -94,6 +95,8 @@ pub struct AppWorkspace {
     pub child_env: Arc<Vec<(OsString, OsString)>>,
     /// How long a preview start waits for the health URL.
     pub preview_wait: Duration,
+    /// Always `PREVIEW_PORT`; tests, which share a host, use a free one.
+    pub(crate) preview_port: u16,
 }
 
 impl AppWorkspace {
@@ -108,6 +111,7 @@ impl AppWorkspace {
             api,
             child_env: Arc::new(child_env_from(std::env::vars_os())),
             preview_wait: DEFAULT_PREVIEW_WAIT,
+            preview_port: PREVIEW_PORT,
         }
     }
 
@@ -117,11 +121,6 @@ impl AppWorkspace {
         I: IntoIterator<Item = (OsString, OsString)>,
     {
         self.child_env = Arc::new(child_env_from(vars));
-        self
-    }
-
-    pub fn with_preview_wait(mut self, wait: Duration) -> Self {
-        self.preview_wait = wait;
         self
     }
 
@@ -199,20 +198,6 @@ impl AppWorkspace {
     /// Serializes hydrate, sync and save across helper processes (the tool server and a
     /// one-shot `workspace-ctl app` run by a command).
     pub(crate) async fn lock(&self) -> Result<StateLock, ToolError> {
-        self.lock_within(LOCK_WAIT).await?.ok_or_else(|| {
-            tool_err(
-                reason::TIMEOUT,
-                "another save, sync or hydrate is still running",
-            )
-        })
-    }
-
-    /// The lock when it is free now. `None` while a save, sync or hydrate holds it.
-    pub(crate) async fn try_lock(&self) -> Result<Option<StateLock>, ToolError> {
-        self.lock_within(Duration::ZERO).await
-    }
-
-    async fn lock_within(&self, wait: Duration) -> Result<Option<StateLock>, ToolError> {
         self.ensure_state_dir()?;
         let file = OpenOptions::new()
             .create(true)
@@ -220,14 +205,19 @@ impl AppWorkspace {
             .write(true)
             .open(self.state_path(LOCK_FILE))
             .map_err(|e| internal("cannot open the helper lock", e))?;
-        let deadline = tokio::time::Instant::now() + wait;
+        let deadline = tokio::time::Instant::now() + LOCK_WAIT;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(StateLock(file))),
+                Ok(()) => return Ok(StateLock(file)),
                 Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(tool_err(
+                        reason::TIMEOUT,
+                        "another save, sync or hydrate is still running",
+                    ))
+                }
                 Err(fs::TryLockError::Error(e)) => {
                     return Err(internal("cannot take the helper lock", e))
                 }
@@ -309,15 +299,23 @@ pub struct ScannedFile {
 pub struct Scan {
     pub files: Vec<ScannedFile>,
     /// Entries that can never be saved (links, special files, invalid names), with why.
-    pub skipped: Vec<(String, &'static str)>,
+    pub skipped: Vec<(PathBuf, &'static str)>,
 }
 
 impl Scan {
+    /// `tree_digest` of the disk. Entries that cannot be saved count too, so a disk that has
+    /// any never looks equal to a saved draft.
     pub fn digest(&self) -> String {
+        let skipped: Vec<_> = self
+            .skipped
+            .iter()
+            .map(|(path, why)| (path.to_string_lossy(), *why))
+            .collect();
         tree_digest(
             self.files
                 .iter()
-                .map(|f| (f.path.as_str(), f.executable, f.sha256.as_str())),
+                .map(|f| (f.path.as_str(), f.executable, f.sha256.as_str()))
+                .chain(skipped.iter().map(|(path, why)| (&**path, false, *why))),
         )
     }
 
@@ -345,59 +343,46 @@ fn hash_file(path: &Path) -> io::Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), size))
 }
 
-/// Walks the project: skips ignored directories at any depth, never follows a link, and
-/// hashes every regular file. With `keep_content`, file bytes are kept while they fit
-/// the save limits.
+/// Everything in the project but folders. Links are not followed, and ignored directories,
+/// links in the place of one and the helper's temporary files are left out.
+fn entries(root: &Path) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+    WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let ignored = is_ignored_dir(&name) && !entry.file_type().is_file();
+            !ignored && !name.starts_with(TEMP_PREFIX)
+        })
+        .filter(|entry| !entry.as_ref().is_ok_and(|e| e.file_type().is_dir()))
+}
+
+/// Hashes every regular file of the project and notes what cannot be saved. With
+/// `keep_content`, file bytes are kept while they fit the save limits.
 pub fn scan_tree(root: &Path, keep_content: bool) -> io::Result<Scan> {
     let mut scan = Scan::default();
     if !root.exists() {
         return Ok(scan);
     }
     let mut kept_total = 0usize;
-    let mut walker = WalkDir::new(root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .min_depth(1)
-        .into_iter();
-    while let Some(entry) = walker.next() {
+    for entry in entries(root) {
         let entry = entry.map_err(io::Error::other)?;
         let file_type = entry.file_type();
-        let name = entry.file_name().to_string_lossy();
-        if file_type.is_dir() {
-            if is_ignored_dir(&name) {
-                walker.skip_current_dir();
-            }
-            continue;
-        }
-        if name.starts_with(TEMP_PREFIX) {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .map_err(io::Error::other)?
-            .to_str()
-            .map(str::to_string);
-        let Some(rel) = rel.filter(|r| is_valid_project_path(r)) else {
-            scan.skipped.push((
-                entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .into_owned(),
-                "not a valid project path",
-            ));
+        let rel = entry.path().strip_prefix(root).map_err(io::Error::other)?;
+        let valid = rel.to_str().filter(|r| is_valid_project_path(r));
+        let (Some(path), true) = (valid, file_type.is_file()) else {
+            let why = if file_type.is_symlink() {
+                "symbolic links are not saved"
+            } else if valid.is_none() {
+                "not a valid project path"
+            } else {
+                "not a regular file"
+            };
+            scan.skipped.push((rel.to_path_buf(), why));
             continue;
         };
-        if file_type.is_symlink() {
-            scan.skipped.push((rel, "symbolic links are not saved"));
-            continue;
-        }
-        if !file_type.is_file() {
-            scan.skipped.push((rel, "not a regular file"));
-            continue;
-        }
         let meta = entry.metadata().map_err(io::Error::other)?;
         let executable = meta.permissions().mode() & 0o100 != 0;
         let fits = keep_content
@@ -412,7 +397,7 @@ pub fn scan_tree(root: &Path, keep_content: bool) -> io::Result<Scan> {
             (sha, size, None)
         };
         scan.files.push(ScannedFile {
-            path: rel,
+            path: path.to_string(),
             executable,
             size,
             sha256,
@@ -433,29 +418,32 @@ pub fn has_content(root: &Path) -> io::Result<bool> {
     if !root.exists() {
         return Ok(false);
     }
-    let mut walker = WalkDir::new(root)
-        .follow_links(false)
-        .min_depth(1)
-        .into_iter();
-    while let Some(entry) = walker.next() {
-        let entry = entry.map_err(io::Error::other)?;
-        if entry.file_type().is_dir() {
-            if is_ignored_dir(&entry.file_name().to_string_lossy()) {
-                walker.skip_current_dir();
-            }
-            continue;
-        }
-        return Ok(true);
+    match entries(root).next() {
+        Some(entry) => entry.map(|_| true).map_err(io::Error::other),
+        None => Ok(false),
     }
-    Ok(false)
 }
 
 /// `A path`, `M path` and `D path` lines for the difference between the disk and the base,
-/// sorted by path. Without a base every file is added.
+/// sorted by path. Without a base every file is added. An entry that cannot be saved is
+/// always a difference; it is listed with the reason, in place of the base files it hides.
 pub fn changes(base: Option<&BaseState>, scan: &Scan) -> Vec<String> {
     let empty = BTreeMap::new();
     let base_files = base.map_or(&empty, |b| &b.files);
     let mut out: Vec<(String, char)> = Vec::new();
+    let mut hidden: HashSet<&str> = HashSet::new();
+    for (path, why) in &scan.skipped {
+        let path = path.to_string_lossy();
+        let before = hidden.len();
+        hidden.extend(
+            base_files
+                .keys()
+                .filter(|p| is_at_or_below(p, &path))
+                .map(String::as_str),
+        );
+        let kind = if hidden.len() > before { 'M' } else { 'A' };
+        out.push((format!("{path} ({why})"), kind));
+    }
     for file in &scan.files {
         match base_files.get(&file.path) {
             None => out.push((file.path.clone(), 'A')),
@@ -466,7 +454,7 @@ pub fn changes(base: Option<&BaseState>, scan: &Scan) -> Vec<String> {
         }
     }
     for path in base_files.keys() {
-        if scan.get(path).is_none() {
+        if scan.get(path).is_none() && !hidden.contains(path.as_str()) {
             out.push((path.clone(), 'D'));
         }
     }
@@ -515,7 +503,7 @@ pub fn behind_note(status: &ToolResult) -> Option<String> {
 /// against the saved draft (`behind`, `draft_commit`). `changed` holds at most fifty `A`, `M`
 /// or `D` lines and then one `... and N more` line; `tree_digest` is the disk as it is now,
 /// which is what a stop reports. A draft equal to what a save of this disk would make it
-/// becomes the base: that save already happened, so the disk is not behind.
+/// counts as the base: that save already happened, so the disk is not behind.
 pub async fn status(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
     let mut base = ws.load_base()?;
     let root = ws.project_root.clone();
@@ -531,10 +519,7 @@ pub async fn status(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
             ws.store_app(&ctx);
             if ctx.draft_commit != current.commit {
                 match adoptable(&ctx, &current, &scan) {
-                    Some(adopted) => {
-                        adopt_if_unchanged(ws, &current, &adopted).await;
-                        base = Some(adopted);
-                    }
+                    Some((adopted, _)) => base = Some(adopted),
                     None => behind = true,
                 }
             }
@@ -553,63 +538,84 @@ pub async fn status(ws: &AppWorkspace) -> Result<ToolResult, ToolError> {
     })
 }
 
-/// Records `adopted` as the base unless a save or sync is running or already moved it.
-async fn adopt_if_unchanged(ws: &AppWorkspace, expected: &BaseState, adopted: &BaseState) {
-    let Ok(Some(_lock)) = ws.try_lock().await else {
-        return;
-    };
-    if ws.load_base().ok().flatten().as_ref() == Some(expected) {
-        if let Err(err) = ws.store_base(adopted) {
-            eprintln!("warning: {}", err.message);
-        }
-    }
-}
-
 fn frozen_paths(ctx: &PodAppContext) -> HashSet<&str> {
     ctx.frozen_files.iter().map(|f| f.path.as_str()).collect()
 }
 
-/// Over the per-file limit, so a save names it instead of sending it. Never a frozen file:
-/// the frozen check covers those, and the server exempts them from the per-file limit.
-fn is_oversize(file: &ScannedFile, frozen: &HashSet<&str>, max_file_bytes: u64) -> bool {
-    file.size > max_file_bytes && !frozen.contains(file.path.as_str())
-}
-
-/// The tree a save of this disk would leave as the draft: every file on disk, except that a
-/// file too large to send keeps its version in `base`, or stays absent.
-fn saved_view(base: &BaseState, scan: &Scan, frozen: &HashSet<&str>) -> BTreeMap<String, BaseFile> {
-    scan.files
-        .iter()
-        .filter_map(|file| {
-            if is_oversize(file, frozen, limits::MAX_SAVE_FILE_BYTES as u64) {
-                base.files
-                    .get(&file.path)
-                    .map(|previous| (file.path.clone(), previous.clone()))
-            } else {
-                Some((
-                    file.path.clone(),
-                    BaseFile {
-                        sha256: file.sha256.clone(),
-                        executable: file.executable,
-                    },
-                ))
-            }
-        })
-        .collect()
-}
-
-/// The base to record when the saved draft moved to exactly what a save of this disk would
-/// make it (the server finished a save whose answer was lost, or another chat saved the
-/// same files). `None` when the draft is the base or holds something else.
-fn adoptable(ctx: &PodAppContext, base: &BaseState, scan: &Scan) -> Option<BaseState> {
-    if ctx.draft_commit == base.commit {
-        return None;
+/// Splits the disk into the files a save sends and the entries it only names, with why:
+/// links, special files, invalid names and files over the per-file limit. A frozen file is
+/// always sent: the frozen check covers it, and the server exempts it from that limit.
+fn split_scan(
+    scan: Scan,
+    frozen: &HashSet<&str>,
+    max_file_bytes: u64,
+) -> (Vec<ScannedFile>, Vec<RejectedFile>) {
+    let unsaveable = |(path, why): (PathBuf, &str)| RejectedFile {
+        path: path.to_string_lossy().into_owned(),
+        reason: reasons::FILE_PATH_NOT_ALLOWED.to_string(),
+        detail: why.to_string(),
+        line: None,
+    };
+    let mut skipped: Vec<RejectedFile> = scan.skipped.into_iter().map(unsaveable).collect();
+    let mut send = Vec::with_capacity(scan.files.len());
+    for file in scan.files {
+        if file.size > max_file_bytes && !frozen.contains(file.path.as_str()) {
+            skipped.push(RejectedFile {
+                detail: format!(
+                    "{} bytes; a saved file holds at most {max_file_bytes} bytes, so the saved version is kept",
+                    file.size
+                ),
+                path: file.path,
+                reason: reasons::FILE_TOO_LARGE.to_string(),
+                line: None,
+            });
+        } else {
+            send.push(file);
+        }
     }
+    (send, skipped)
+}
+
+/// The draft after a save, as the server builds it: what was sent, except that a path left
+/// out keeps what `parent` has at or below it.
+fn tree_after_save(
+    parent: &BTreeMap<String, BaseFile>,
+    mut sent: BTreeMap<String, BaseFile>,
+    left_out: &[RejectedFile],
+) -> BTreeMap<String, BaseFile> {
+    let is_left_out = |path: &str| left_out.iter().any(|r| is_at_or_below(path, &r.path));
+    sent.retain(|path, _| !is_left_out(path));
+    for (path, file) in parent.iter().filter(|(path, _)| is_left_out(path)) {
+        sent.insert(path.clone(), file.clone());
+    }
+    sent
+}
+
+/// The base to record, with what a save would leave out, when the saved draft moved to
+/// exactly what a save of this disk would make it (the server finished a save whose answer
+/// was lost, or another chat saved the same files). `None` when it holds something else.
+fn adoptable(
+    ctx: &PodAppContext,
+    base: &BaseState,
+    scan: &Scan,
+) -> Option<(BaseState, Vec<RejectedFile>)> {
+    let limit = limits::MAX_SAVE_FILE_BYTES as u64;
+    let (send, left_out) = split_scan(scan.clone(), &frozen_paths(ctx), limit);
+    let sent = send
+        .into_iter()
+        .map(|file| {
+            let saved = BaseFile {
+                sha256: file.sha256,
+                executable: file.executable,
+            };
+            (file.path, saved)
+        })
+        .collect();
     let view = BaseState::new(
         ctx.draft_commit.clone(),
-        saved_view(base, scan, &frozen_paths(ctx)),
+        tree_after_save(&base.files, sent, &left_out),
     );
-    (view.tree_digest == ctx.draft_tree_digest).then_some(view)
+    (view.tree_digest == ctx.draft_tree_digest).then_some((view, left_out))
 }
 
 // ---------------------------------------------------------------------------
@@ -725,8 +731,8 @@ fn base_from_decoded(commit: &str, files: &[DecodedFile]) -> BaseState {
 }
 
 /// Removes now-empty folders above a deleted file, stopping at the project root.
-fn prune_empty_parents(root: &Path, rel: &str) {
-    let mut current = Path::new(rel).parent();
+fn prune_empty_parents(root: &Path, rel: &Path) {
+    let mut current = rel.parent();
     while let Some(dir) = current.filter(|d| !d.as_os_str().is_empty()) {
         if fs::remove_dir(root.join(dir)).is_err() {
             break;
@@ -810,7 +816,7 @@ pub async fn sync(ws: &AppWorkspace, force: bool) -> Result<ToolResult, ToolErro
     replace_with_draft(ws, api, scan).await
 }
 
-/// Makes the disk equal to the saved draft head: writes what differs, deletes tracked files
+/// Makes the disk equal to the saved draft head: writes what differs, deletes everything
 /// the draft does not have, leaves ignored directories alone and records the new base. The
 /// caller holds the lock and has decided that the edits in `scan` may go. An unanswered
 /// save is dropped with them: the disk no longer holds what it sent.
@@ -825,15 +831,17 @@ async fn replace_with_draft(
     let files = blocking(move || {
         let wanted: HashMap<&str, &DecodedFile> =
             files.iter().map(|f| (f.path.as_str(), f)).collect();
-        // Every tracked file the draft does not have goes; with `force` that includes
-        // files added on this disk, so the disk ends equal to the draft.
-        for file in &scan.files {
-            if !wanted.contains_key(file.path.as_str()) {
-                let path = root.join(&file.path);
-                fs::remove_file(&path)
-                    .map_err(|e| internal(&format!("cannot delete `{}`", file.path), e))?;
-                prune_empty_parents(&root, &file.path);
-            }
+        // Links go first: a draft file may belong where one is now.
+        let unsaveable = scan.skipped.iter().map(|(path, _)| path.as_path());
+        let unwanted = scan
+            .files
+            .iter()
+            .filter(|f| !wanted.contains_key(f.path.as_str()))
+            .map(|f| Path::new(&f.path));
+        for rel in unsaveable.chain(unwanted) {
+            fs::remove_file(root.join(rel))
+                .map_err(|e| internal(&format!("cannot delete `{}`", rel.display()), e))?;
+            prune_empty_parents(&root, rel);
         }
         for file in &files {
             match scan.get(&file.path) {
@@ -894,16 +902,6 @@ impl SaveLimits {
     };
 }
 
-/// What one save sends and what it only names.
-#[derive(Debug, Default)]
-struct SavePlan {
-    send: Vec<ScannedFile>,
-    /// Over the per-file limit: named in the request so the server keeps the saved version.
-    skipped: Vec<SkippedFile>,
-    /// Entries that can never be saved (links, special files, invalid names).
-    unsaveable: Vec<(String, &'static str)>,
-}
-
 fn too_large(message: String, label: &str, names: &[String]) -> ToolError {
     with_hint(
         tool_err(
@@ -951,39 +949,26 @@ fn busiest_folders(files: &[ScannedFile]) -> Vec<String> {
         .collect()
 }
 
-/// Splits the disk into files to send and files too large to send, then applies the limits
-/// that still refuse the whole save, counted over what is sent.
+/// What a save of this disk sends and what it only names, unless a limit on the whole save,
+/// counted over what is sent, refuses it.
 fn plan_save(
     scan: Scan,
     frozen: &HashSet<&str>,
     limits: SaveLimits,
-) -> Result<SavePlan, ToolError> {
-    let mut plan = SavePlan {
-        unsaveable: scan.skipped,
-        ..SavePlan::default()
-    };
-    for file in scan.files {
-        if is_oversize(&file, frozen, limits.file_bytes) {
-            plan.skipped.push(SkippedFile {
-                path: file.path,
-                size_bytes: file.size,
-            });
-        } else {
-            plan.send.push(file);
-        }
-    }
-    if plan.send.len() > limits.files {
+) -> Result<(Vec<ScannedFile>, Vec<RejectedFile>), ToolError> {
+    let (send, skipped) = split_scan(scan, frozen, limits.file_bytes);
+    if send.len() > limits.files {
         return Err(too_large(
             format!(
                 "the project has {} files to save; a save holds at most {}",
-                plan.send.len(),
+                send.len(),
                 limits.files
             ),
             "Folders with the most files",
-            &busiest_folders(&plan.send),
+            &busiest_folders(&send),
         ));
     }
-    let total: u64 = plan.send.iter().map(|f| f.size).sum();
+    let total: u64 = send.iter().map(|f| f.size).sum();
     if total > limits.total_bytes {
         return Err(too_large(
             format!(
@@ -991,10 +976,10 @@ fn plan_save(
                 limits.total_bytes
             ),
             "Largest files",
-            &largest_files(&plan.send),
+            &largest_files(&send),
         ));
     }
-    Ok(plan)
+    Ok((send, skipped))
 }
 
 /// A save that went out, or is about to, with what applying its answer needs.
@@ -1005,9 +990,6 @@ struct PendingSave {
     parent: BaseState,
     /// Hash and mode of every file in `request.files`.
     sent: BTreeMap<String, BaseFile>,
-    /// Entries the helper can never send, reported with the answer.
-    #[serde(default)]
-    unsaveable: Vec<RejectedFile>,
 }
 
 /// `save.json` as read.
@@ -1032,30 +1014,6 @@ enum SaveRecordRef<'a> {
         request_id: &'a str,
         result: &'a ToolResult,
     },
-}
-
-fn too_large_rejection(path: &str, size_bytes: u64) -> RejectedFile {
-    RejectedFile {
-        path: path.to_string(),
-        reason: reasons::FILE_TOO_LARGE.to_string(),
-        detail: format!(
-            "{size_bytes} bytes; a saved file holds at most {} bytes, so the saved version is kept",
-            limits::MAX_SAVE_FILE_BYTES
-        ),
-        line: None,
-    }
-}
-
-fn unsaveable_rejections(entries: &[(String, &'static str)]) -> Vec<RejectedFile> {
-    entries
-        .iter()
-        .map(|(path, detail)| RejectedFile {
-            path: path.clone(),
-            reason: reasons::FILE_PATH_NOT_ALLOWED.to_string(),
-            detail: (*detail).to_string(),
-            line: None,
-        })
-        .collect()
 }
 
 /// Keeps a refused-file list inside the tool text bound: long paths and details are cut,
@@ -1092,47 +1050,20 @@ fn bound_rejected(rejected: Vec<RejectedFile>) -> Vec<RejectedFile> {
     out
 }
 
-/// The base after a save's answer, and the answer as the caller sees it. A refused or
-/// skipped path keeps its version in the parent, as the server keeps it, so the disk stays
-/// dirty for it. Every skipped file is named even when the server did not list it.
-fn apply_response(pending: &PendingSave, mut response: SaveResponse) -> (BaseState, SaveResponse) {
-    let refused: HashSet<String> = response.rejected.iter().map(|r| r.path.clone()).collect();
-    let parent = &pending.parent.files;
-    let mut next = BTreeMap::new();
-    for (path, file) in &pending.sent {
-        let kept = if refused.contains(path) {
-            parent.get(path)
-        } else {
-            Some(file)
-        };
-        if let Some(kept) = kept {
-            next.insert(path.clone(), kept.clone());
-        }
-    }
-    for skipped in &pending.request.skipped {
-        if let Some(previous) = parent.get(&skipped.path) {
-            next.insert(skipped.path.clone(), previous.clone());
-        }
-        if !refused.contains(&skipped.path) {
-            response
-                .rejected
-                .push(too_large_rejection(&skipped.path, skipped.size_bytes));
-        }
-    }
-    let next = BaseState::new(response.commit.clone(), next);
+/// The base after a save's answer, and the answer as the caller sees it. A path left out
+/// keeps its version in the parent, as the server keeps it, so the disk stays dirty for it.
+fn apply_response(pending: PendingSave, mut response: SaveResponse) -> (BaseState, SaveResponse) {
+    let next = BaseState::new(
+        response.commit.clone(),
+        tree_after_save(&pending.parent.files, pending.sent, &response.rejected),
+    );
     if next.tree_digest != response.tree_digest {
         eprintln!(
             "warning: the saved draft digest {} differs from the helper's {}; status may report edits as saved",
             response.tree_digest, next.tree_digest
         );
     }
-    response.rejected.extend(pending.unsaveable.iter().cloned());
-    // Any file left out makes the save partial, with or without a new commit, as the server
-    // reports it.
-    if !response.rejected.is_empty() {
-        response.status = SaveStatus::SavedPartial;
-    }
-    response.rejected = bound_rejected(std::mem::take(&mut response.rejected));
+    response.rejected = bound_rejected(response.rejected);
     (next, response)
 }
 
@@ -1248,8 +1179,8 @@ pub async fn save(
     send_save(ws, api, &base, pending).await
 }
 
-/// Builds the request for the disk as it is: frozen files checked, files too large to send
-/// named instead, the whole-save limits applied.
+/// Builds the request for the disk as it is: frozen files checked, what cannot be sent named
+/// instead, the whole-save limits applied.
 async fn prepare_save(
     ws: &AppWorkspace,
     api: &PodApi,
@@ -1287,10 +1218,9 @@ async fn prepare_save(
             "Dependencies are fixed by the template version. Restore these files (undo the edit, or sync), then offer a supported alternative or a template upgrade request.",
         ));
     }
-    let plan = plan_save(scan, &frozen_paths(&ctx), SaveLimits::PILOT)?;
+    let (send, skipped) = plan_save(scan, &frozen_paths(&ctx), SaveLimits::PILOT)?;
 
     let root = ws.project_root.clone();
-    let send = plan.send;
     let (files, sent) = blocking(move || {
         let mut files = Vec::with_capacity(send.len());
         let mut sent = BTreeMap::new();
@@ -1327,11 +1257,10 @@ async fn prepare_save(
             message,
             expected_parent: base.commit.clone(),
             files,
-            skipped: plan.skipped,
+            skipped,
         },
         parent: base.clone(),
         sent,
-        unsaveable: unsaveable_rejections(&plan.unsaveable),
     })
 }
 
@@ -1347,7 +1276,7 @@ async fn send_save(
     ws.store_save_record(&SaveRecordRef::Pending(&pending))?;
     let result = match api.save(&pending.request).await {
         Ok(response) => {
-            let (next, response) = apply_response(&pending, response);
+            let (next, response) = apply_response(pending, response);
             ws.store_base(&next)?;
             ToolResult::Saved(response)
         }
@@ -1356,7 +1285,6 @@ async fn send_save(
         Err(err) => {
             // The server refused it and changed nothing: the save is settled.
             ws.clear_save_record();
-            drop(pending);
             let err = err.into_tool_error();
             if err.reason != reasons::SAVE_PARENT_MISMATCH {
                 return Err(refused_for_now(err));
@@ -1384,7 +1312,7 @@ async fn settle_unanswered(
 ) -> Result<BaseState, ToolError> {
     match api.save(&pending.request).await {
         Ok(response) => {
-            let (next, _) = apply_response(&pending, response);
+            let (next, _) = apply_response(pending, response);
             ws.store_base(&next)?;
             ws.clear_save_record();
             Ok(next)
@@ -1430,16 +1358,8 @@ async fn reconcile_mismatch(
         scan_tree(&root, false).map_err(|e| internal("cannot read the project", e))
     })
     .await?;
-    if let Some(adopted) = adoptable(&ctx, base, &scan) {
+    if let Some((adopted, rejected)) = adoptable(&ctx, base, &scan) {
         ws.store_base(&adopted)?;
-        let frozen = frozen_paths(&ctx);
-        let mut rejected: Vec<RejectedFile> = scan
-            .files
-            .iter()
-            .filter(|f| is_oversize(f, &frozen, SaveLimits::PILOT.file_bytes))
-            .map(|f| too_large_rejection(&f.path, f.size))
-            .collect();
-        rejected.extend(unsaveable_rejections(&scan.skipped));
         // As the server answers a save with nothing new: `saved_partial` while files are
         // still not saved, `unchanged` otherwise. No commit is made either way.
         let status = if rejected.is_empty() {
@@ -1451,8 +1371,6 @@ async fn reconcile_mismatch(
             status,
             commit: ctx.draft_commit.clone(),
             parent: ctx.draft_commit,
-            // An older server leaves the saved-at time out; then it is when the helper found
-            // the draft equal to the disk.
             saved_at: ctx.draft_saved_at.unwrap_or_else(Utc::now),
             tree_digest: ctx.draft_tree_digest,
             rejected: bound_rejected(rejected),
@@ -1528,9 +1446,8 @@ mod tests {
         }
     }
 
-    fn refused(response: &SaveResponse) -> Vec<(&str, &str)> {
-        response
-            .rejected
+    fn refused(entries: &[RejectedFile]) -> Vec<(&str, &str)> {
+        entries
             .iter()
             .map(|r| (r.path.as_str(), r.reason.as_str()))
             .collect()
@@ -1554,6 +1471,7 @@ mod tests {
         let (fx, _state) = app_fixture().await;
         // Ignored directories do not make a project occupied.
         fx.write("node_modules/left/index.js", b"x");
+        std::os::unix::fs::symlink("node_modules", fx.path("dist")).unwrap();
         let outcome = hydrate(&fx.ws).await.unwrap();
         assert_eq!(
             outcome,
@@ -1638,7 +1556,12 @@ mod tests {
         assert!(dirty);
         assert_eq!(
             changed,
-            ["M README.md", "A frontend/src/new.ts", "D scripts/dev.sh"]
+            [
+                "M README.md",
+                "A frontend/src/new.ts",
+                "A link (symbolic links are not saved)",
+                "D scripts/dev.sh"
+            ]
         );
         assert_ne!(digest, draft().tree_digest);
     }
@@ -1765,7 +1688,7 @@ mod tests {
         let resp = saved(&fx, "req-1", None).await;
         assert_eq!(resp.status, SaveStatus::SavedPartial);
         assert_eq!(
-            refused(&resp),
+            refused(&resp.rejected),
             [
                 ("data/big.json", reasons::FILE_TOO_LARGE),
                 ("frontend/src/App.tsx", reasons::FILE_TOO_LARGE)
@@ -1779,19 +1702,7 @@ mod tests {
                 paths,
                 ["README.md", "frontend/pnpm-lock.yaml", "scripts/dev.sh"]
             );
-            assert_eq!(
-                sent.skipped,
-                [
-                    SkippedFile {
-                        path: "data/big.json".into(),
-                        size_bytes: (limits::MAX_SAVE_FILE_BYTES + 1) as u64
-                    },
-                    SkippedFile {
-                        path: "frontend/src/App.tsx".into(),
-                        size_bytes: (limits::MAX_SAVE_FILE_BYTES + 10) as u64
-                    }
-                ]
-            );
+            assert_eq!(refused(&sent.skipped), refused(&resp.rejected));
             // The new README is saved; the saved App.tsx stays; big.json never arrives.
             let expected = draft_with("c2", b"# Bond tracker v2\n");
             assert_eq!(api.draft.commit, "c2");
@@ -1815,9 +1726,85 @@ mod tests {
         let again = saved(&fx, "req-2", None).await;
         assert_eq!(again.status, SaveStatus::SavedPartial);
         assert_eq!((again.commit.as_str(), again.parent.as_str()), ("c2", "c2"));
-        assert_eq!(refused(&again).len(), 2);
+        assert_eq!(refused(&again.rejected).len(), 2);
         assert_eq!(state.lock().unwrap().draft.commit, "c2");
         assert_eq!(fx.ws.load_base().unwrap().unwrap(), base);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_saved_is_reported_and_keeps_its_saved_version() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        let (fx, state) = app_fixture().await;
+        hydrate(&fx.ws).await.unwrap();
+        // A saved file and a saved folder are replaced by links; a new name is not UTF-8.
+        fs::remove_file(fx.path("README.md")).unwrap();
+        symlink("scripts/dev.sh", fx.path("README.md")).unwrap();
+        fs::rename(fx.path("frontend/src"), fx.tmp.path().join("src")).unwrap();
+        symlink(fx.tmp.path().join("src"), fx.path("frontend/src")).unwrap();
+        let odd = fx.root().join(OsString::from_vec(b"caf\xe9.txt".to_vec()));
+        fs::write(&odd, b"x").unwrap();
+        fx.write("notes.txt", b"new\n");
+        let left_out = [
+            "M README.md (symbolic links are not saved)",
+            "A caf\u{fffd}.txt (not a valid project path)",
+            "M frontend/src (symbolic links are not saved)",
+        ];
+
+        let (dirty, changed, digest, _) = status_of(&fx).await;
+        assert!(dirty);
+        assert_eq!(changed[..3], left_out);
+        assert_eq!(changed[3..], ["A notes.txt"]);
+
+        let resp = saved(&fx, "req-1", None).await;
+        assert_eq!(resp.status, SaveStatus::SavedPartial);
+        let not_allowed = reasons::FILE_PATH_NOT_ALLOWED;
+        assert_eq!(
+            refused(&resp.rejected),
+            [
+                ("README.md", not_allowed),
+                ("caf\u{fffd}.txt", not_allowed),
+                ("frontend/src", not_allowed)
+            ]
+        );
+        let paths = |api: &MockApi| -> Vec<String> {
+            api.draft.files.iter().map(|f| f.path.clone()).collect()
+        };
+        assert_eq!(
+            paths(&state.lock().unwrap()),
+            [
+                "README.md",
+                "frontend/pnpm-lock.yaml",
+                "frontend/src/App.tsx",
+                "notes.txt",
+                "scripts/dev.sh"
+            ]
+        );
+
+        // The new file is saved, the disk still is not, and a stop cannot take it for saved.
+        let (dirty, changed, after, base_commit) = status_of(&fx).await;
+        assert_eq!((dirty, base_commit.as_str()), (true, "c2"));
+        assert_eq!(changed, left_out);
+        assert_eq!(after, digest);
+        assert_ne!(after, resp.tree_digest);
+
+        // Without the entries nothing is unsaved; sync with force removes them.
+        sync(&fx.ws, false).await.unwrap_err();
+        sync(&fx.ws, true).await.unwrap();
+        assert!(!odd.exists());
+        assert_eq!(fx.read("README.md"), b"# Bond tracker\n");
+        assert_eq!(fx.read("frontend/src/App.tsx"), APP_V1);
+        assert!(!fs::symlink_metadata(fx.path("frontend/src"))
+            .unwrap()
+            .is_symlink());
+        let (dirty, _, digest, _) = status_of(&fx).await;
+        assert_eq!((dirty, &digest), (false, &resp.tree_digest));
+
+        // One extra link is enough for the server to see a disk that is not saved.
+        symlink("README.md", fx.path("extra")).unwrap();
+        let (dirty, _, digest, _) = status_of(&fx).await;
+        assert!(dirty && digest != resp.tree_digest);
     }
 
     // -- Server refusals: busy, and refused until an administrator acts ---------------
@@ -1936,7 +1923,7 @@ mod tests {
         };
 
         // An oversize file is skipped and counts toward neither limit.
-        let plan = plan_save(
+        let (send, skipped) = plan_save(
             scan(vec![
                 scanned("a.txt", 90),
                 scanned("b.bin", 5000),
@@ -1947,14 +1934,8 @@ mod tests {
             limits,
         )
         .unwrap();
-        assert_eq!(plan.send.len(), 3);
-        assert_eq!(
-            plan.skipped,
-            [SkippedFile {
-                path: "b.bin".into(),
-                size_bytes: 5000
-            }]
-        );
+        assert_eq!(send.len(), 3);
+        assert_eq!(refused(&skipped), [("b.bin", reasons::FILE_TOO_LARGE)]);
 
         // Over the total after skipping: refused, naming the largest files sent.
         let err = plan_save(
@@ -2001,9 +1982,10 @@ mod tests {
             total_bytes: 10_000,
             ..limits
         };
-        let plan = plan_save(scan(vec![scanned("b.bin", 5000)]), &frozen, roomy).unwrap();
-        assert!(plan.skipped.is_empty());
-        assert_eq!(plan.send.len(), 1);
+        let (send, skipped) =
+            plan_save(scan(vec![scanned("b.bin", 5000)]), &frozen, roomy).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(send.len(), 1);
     }
 
     #[test]
@@ -2027,8 +2009,7 @@ mod tests {
             assert!(entry.path.starts_with("gen/"));
             assert!(entry.detail.len() <= MAX_REJECTED_FIELD_BYTES + 3);
         }
-
-        let few = vec![too_large_rejection("data/big.json", 600_000)];
+        let few = listed[..2].to_vec();
         assert_eq!(bound_rejected(few.clone()), few);
     }
 
@@ -2059,7 +2040,10 @@ mod tests {
             assert_eq!(api.saves[1].skipped.len(), 1);
         }
         assert_eq!(resp.commit, "c2");
-        assert_eq!(refused(&resp), [("data/big.json", reasons::FILE_TOO_LARGE)]);
+        assert_eq!(
+            refused(&resp.rejected),
+            [("data/big.json", reasons::FILE_TOO_LARGE)]
+        );
         // Only what the first attempt sent is saved; the later edits are not.
         let (dirty, changed, _, base_commit) = status_of(&fx).await;
         assert_eq!(base_commit, "c2");
@@ -2147,7 +2131,10 @@ mod tests {
         assert_eq!((resp.commit.as_str(), resp.parent.as_str()), ("c9", "c9"));
         assert_eq!(resp.tree_digest, head.tree_digest);
         assert_eq!(resp.saved_at, saved_at);
-        assert_eq!(refused(&resp), [("data/big.json", reasons::FILE_TOO_LARGE)]);
+        assert_eq!(
+            refused(&resp.rejected),
+            [("data/big.json", reasons::FILE_TOO_LARGE)]
+        );
         assert_eq!(state.lock().unwrap().saves.len(), 1, "no second request");
 
         let (dirty, changed, _, base_commit) = status_of(&fx).await;
@@ -2220,7 +2207,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_says_when_the_draft_moved_on_and_adopts_an_equal_one() {
+    async fn status_says_when_the_draft_moved_on_unless_it_equals_the_disk() {
         let (fx, state) = app_fixture().await;
         hydrate(&fx.ws).await.unwrap();
         let digest = draft().tree_digest;
@@ -2280,7 +2267,11 @@ mod tests {
             ("c6", Some("c6"))
         );
         assert_eq!(behind_note(&result), None);
-        assert_eq!(fx.ws.load_base().unwrap().unwrap().commit, "c6");
+        assert_eq!(
+            fx.ws.load_base().unwrap().unwrap().commit,
+            "c1",
+            "status only reads"
+        );
     }
 
     #[tokio::test]

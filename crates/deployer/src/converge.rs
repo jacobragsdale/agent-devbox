@@ -5,30 +5,30 @@
 //! - A request below the highest revision stamped for the app changes nothing; one at a
 //!   stamped revision must carry the stamped content.
 //! - Only an explicit `absent` entry, an expired dev review or a prod replacement removes
-//!   anything. What the answer does not name is reported and left running.
-//! - Prod serves one release per app and keeps the previous one routed until the new one is
-//!   ready. Dev may serve several review releases of an app at once.
+//!   what runs, a few per pass. What the answer does not name is reported and left running.
+//! - Every object of an accepted release is applied on every pass, so an edit made by hand
+//!   does not last.
+//! - Prod serves one release per app. The previous one stays routed until the new one is
+//!   ready, and stays up for one pass after the route has moved. Dev may serve several review releases of an app at once.
 //! - Objects without this target's managed labels are never touched.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use agent_devbox_protocol::{
     stamps, DesiredDeployment, DesiredState, ObservedDeployment, ObservedReport, ObservedState,
     Target,
 };
-use anyhow::{bail, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Pod;
-use serde::Serialize;
 
 use crate::cluster::{Cluster, Kind, Object};
 use crate::manifests::{
     app_ingress_name, auth_ingress_name, build_deployment, build_ingresses, build_network_policy,
     build_service, host_in_domain, managed_selector, release_name, validate_desired,
-    ManifestConfig, ANN_APPLIED, ANN_STATE, AUTH_INGRESS_SUFFIX, LABEL_INSTANCE, STATE_PAUSED,
-    STATE_SERVE,
+    ManifestConfig, ANN_STATE, AUTH_INGRESS_SUFFIX, LABEL_INSTANCE, STATE_PAUSED, STATE_SERVE,
 };
 use crate::registry::{tail, Registry};
 
@@ -184,38 +184,11 @@ pub fn effective_state(d: &DesiredDeployment, now: DateTime<Utc>, target: Target
     }
 }
 
-/// True when `desired` differs from what was last applied, or the live Deployment drifted
-/// in the two fields that matter most (replicas, image).
-pub fn needs_apply(live: Option<&Object>, desired: &Object) -> bool {
-    let Some(live) = live else {
-        return true;
-    };
-    if live.annotation(ANN_APPLIED) != desired.annotation(ANN_APPLIED) {
-        return true;
-    }
-    match (live, desired) {
-        (Object::Deployment(l), Object::Deployment(d)) => {
-            let replicas = |x: &Deployment| x.spec.as_ref().and_then(|s| s.replicas);
-            let image = |x: &Deployment| {
-                x.spec
-                    .as_ref()
-                    .and_then(|s| s.template.spec.as_ref())
-                    .and_then(|p| p.containers.first())
-                    .and_then(|c| c.image.clone())
-            };
-            replicas(l) != replicas(d) || image(l) != image(d)
-        }
-        _ => false,
-    }
-}
-
-/// A dev release about to serve a new Deployment: its digest is checked against the
-/// registry and against what this process imported before anything is applied.
-#[derive(Debug, Clone)]
-pub struct DigestCheck {
-    pub release: String,
-    pub release_id: String,
-    pub digest: String,
+/// The release already runs this image, so nothing needs to be pulled for it.
+fn runs(snap: &Snapshot, name: &str, digest: &str) -> bool {
+    snap.deployment(name).is_some_and(|dep| {
+        replicas_of(dep) > 0 && annotation(dep, stamps::ANN_DIGEST) == Some(digest)
+    })
 }
 
 #[derive(Debug, Default)]
@@ -223,10 +196,9 @@ pub struct AppPlan {
     pub app_id: String,
     pub applies: Vec<Object>,
     pub deletes: Vec<(Kind, String)>,
-    /// Prod: the image must be in this target's registry before the Deployment is applied.
-    pub require_digest: Option<String>,
-    /// Dev: digests to verify before the releases' objects are applied.
-    pub verify_digests: Vec<DigestCheck>,
+    /// Requests that start an image, lowest revision first. The registry must hold the
+    /// image before anything of the release is applied.
+    pub starts: Vec<DesiredDeployment>,
     /// Prod Deployments removed because the app's newer serving release replaced them.
     /// They leave the app serving, so they do not count toward the removal limit.
     pub replaced: BTreeSet<String>,
@@ -235,21 +207,23 @@ pub struct AppPlan {
 #[derive(Debug, Default)]
 pub struct Plan {
     pub apps: Vec<AppPlan>,
-    pub refused: Vec<String>,
-    pub notes: Vec<String>,
-    pub errors: Vec<String>,
-    /// Stamped Deployments the desired list does not name. They are left as they are.
-    pub unlisted: Vec<String>,
+    /// NetworkPolicies whose release is gone.
+    pub orphans: Vec<String>,
+    pub report: ConvergeReport,
 }
 
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone)]
 pub struct ConvergeReport {
     pub applied: Vec<String>,
     pub deleted: Vec<String>,
     pub refused: Vec<String>,
     pub notes: Vec<String>,
     pub errors: Vec<String>,
+    /// Stamped Deployments the desired list does not name. They are left as they are.
     pub unlisted: Vec<String>,
+    /// Requests that need an image moved first: a build to import (dev) or a digest to copy
+    /// from the source registry (prod).
+    pub waiting: Vec<DesiredDeployment>,
 }
 
 fn keep_release(keep: &mut BTreeSet<(Kind, String)>, name: &str) {
@@ -271,29 +245,19 @@ fn ingress_objects(cfg: &ManifestConfig, d: &DesiredDeployment, name: &str) -> [
     [Object::Ingress(auth), Object::Ingress(app)]
 }
 
-/// Deletes every live object of the app that `in_scope` admits and that is not kept. A
-/// NetworkPolicy outlives its pods: it is removed on a later pass, once no pod of that
-/// release remains.
+/// Deletes every live object of the app that `in_scope` admits and that is not kept, except
+/// NetworkPolicies: those outlive their pods and are swept by [`plan`].
 fn delete_unkept(
     snap: &Snapshot,
     app_id: &str,
     keep: &BTreeSet<(Kind, String)>,
     in_scope: impl Fn(&str) -> bool,
     plan: &mut AppPlan,
-    notes: &mut Vec<String>,
 ) {
-    for (kind, name) in snap.app_objects(app_id) {
-        if keep.contains(&(kind, name.clone())) || !in_scope(&name) {
-            continue;
-        }
-        if kind == Kind::NetworkPolicy && !snap.pods_of(&name).is_empty() {
-            notes.push(format!(
-                "{name}: NetworkPolicy kept until the release's pods are gone"
-            ));
-            continue;
-        }
-        plan.deletes.push((kind, name));
-    }
+    let objects = snap.app_objects(app_id).into_iter();
+    plan.deletes.extend(objects.filter(|(kind, name)| {
+        *kind != Kind::NetworkPolicy && in_scope(name) && !keep.contains(&(*kind, name.clone()))
+    }));
 }
 
 fn replicas_of(dep: &Deployment) -> i32 {
@@ -325,18 +289,12 @@ fn same_content(e: &DesiredDeployment, dep: &Deployment) -> bool {
         DesiredState::Paused => STATE_PAUSED,
         DesiredState::Absent => return false,
     };
-    // Deployments stamped before the state annotation existed fall back to their replicas.
-    let stamped = annotation(dep, ANN_STATE).unwrap_or(if replicas_of(dep) > 0 {
-        STATE_SERVE
-    } else {
-        STATE_PAUSED
-    });
     let release = e.release_number.to_string();
     annotation(dep, stamps::ANN_RELEASE) == Some(release.as_str())
         && annotation(dep, stamps::ANN_RELEASE_ID) == Some(e.release_id.as_str())
         && e.image_digest.is_some()
         && annotation(dep, stamps::ANN_DIGEST) == e.image_digest.as_deref()
-        && stamped == wanted
+        && annotation(dep, ANN_STATE) == Some(wanted)
 }
 
 /// Whether `e` may change what runs. The floor is the highest revision stamped on any of
@@ -486,8 +444,8 @@ fn check_hosts(
 /// Plans one pass. Objects are removed only for an explicit `absent` entry, an expired dev
 /// review, or (prod) a release the app's accepted newer release replaces: an app or
 /// release missing from the answer is left as it is, because after a database restore or
-/// an empty answer "missing" means the API forgot, not "remove". Above `max_removals`
-/// running Deployments removed in one pass, the pass deletes nothing and fails.
+/// an empty answer "missing" means the API forgot, not "remove". At most `max_removals`
+/// running Deployments go in one pass; the rest wait for later passes.
 pub fn plan(
     cfg: &ManifestConfig,
     desired: &[DesiredDeployment],
@@ -500,13 +458,15 @@ pub fn plan(
     let mut invalid: BTreeSet<String> = BTreeSet::new();
     for d in desired {
         if let Err(e) = validate_desired(d) {
-            plan.errors.push(format!("invalid desired record: {e}"));
+            plan.report
+                .errors
+                .push(format!("invalid desired record: {e}"));
             invalid.insert(d.app_id.clone());
             continue;
         }
         // An absent entry creates nothing, so its host cannot take any traffic.
         if d.state != DesiredState::Absent && !host_in_domain(&d.host, &cfg.apps_domain) {
-            plan.errors.push(format!(
+            plan.report.errors.push(format!(
                 "{}: host {} is not one label under {}",
                 release_name(&d.app_id, d.release_number),
                 tail(&d.host, 80),
@@ -517,27 +477,30 @@ pub fn plan(
         }
         by_app.entry(d.app_id.clone()).or_default().push(d);
     }
-    for (app, entries) in &by_app {
+    for (app, entries) in &mut by_app {
+        // Lowest revision first: once a higher one is stamped, a lower one is refused.
+        entries.sort_by_key(|e| (e.revision, e.release_number));
         let mut seen = HashSet::new();
         if entries.iter().any(|e| !seen.insert(e.release_number)) {
-            plan.errors
+            plan.report
+                .errors
                 .push(format!("app {app}: desired list repeats a release number"));
             invalid.insert(app.clone());
         }
     }
-    check_hosts(cfg, &by_app, snap, &mut invalid, &mut plan.errors);
+    check_hosts(cfg, &by_app, snap, &mut invalid, &mut plan.report.errors);
 
     let apps: BTreeSet<String> = by_app.keys().cloned().chain(snap.app_ids()).collect();
     for app in apps {
         if invalid.contains(&app) {
-            plan.errors.push(format!(
+            plan.report.errors.push(format!(
                 "app {}: left unchanged because its desired record is invalid",
                 tail(&app, 40)
             ));
             continue;
         }
         let Some(entries) = by_app.get(&app) else {
-            plan.unlisted.extend(
+            plan.report.unlisted.extend(
                 snap.app_objects(&app)
                     .into_iter()
                     .filter(|(kind, _)| *kind == Kind::Deployment)
@@ -548,7 +511,9 @@ pub fn plan(
         let revisions = match app_revisions(snap, &app) {
             Ok(r) => r,
             Err(e) => {
-                plan.errors.push(format!("app {app}: {e}; left unchanged"));
+                plan.report
+                    .errors
+                    .push(format!("app {app}: {e}; left unchanged"));
                 continue;
             }
         };
@@ -580,34 +545,64 @@ pub fn plan(
         plan.apps.push(app_plan);
     }
 
-    // Many running apps removed at once is more likely an API fault than intent: keep
-    // everything and let a person look.
-    let removals: Vec<&str> = plan
+    limit_removals(&mut plan, snap, max_removals);
+
+    let applied: BTreeSet<(Kind, &str)> = plan
         .apps
         .iter()
-        .flat_map(|a| {
-            a.deletes
-                .iter()
-                .filter(|(kind, name)| {
-                    *kind == Kind::Deployment
-                        && !a.replaced.contains(name)
-                        && snap.deployment(name).is_some_and(|d| replicas_of(d) >= 1)
-                })
-                .map(|(_, name)| name.as_str())
-        })
+        .flat_map(|a| &a.applies)
+        .map(|o| (o.kind(), o.name()))
         .collect();
-    if removals.len() > max_removals {
-        let first: Vec<&str> = removals.iter().take(10).copied().collect();
-        plan.errors.push(format!(
-            "this pass would remove {} running Deployments, above --max-removals-per-pass {max_removals}; nothing was deleted (first: {})",
-            removals.len(),
-            first.join(", ")
-        ));
-        for app_plan in &mut plan.apps {
-            app_plan.deletes.clear();
+    // A policy goes once neither the Deployment nor a pod of its release is left. By then the
+    // API has seen the release stop and no longer names it, so this does not wait for it to.
+    plan.orphans = snap
+        .objects
+        .keys()
+        .filter(|(kind, name)| {
+            *kind == Kind::NetworkPolicy
+                && !applied.contains(&(*kind, name.as_str()))
+                && snap.deployment(name).is_none()
+                && snap.pods_of(name).is_empty()
+        })
+        .map(|(_, name)| name.clone())
+        .collect();
+    plan
+}
+
+/// Many running apps removed at once may be an API fault, so only `max` go per pass and a
+/// person has time to look. The next pass takes the next ones: a backlog always drains.
+fn limit_removals(plan: &mut Plan, snap: &Snapshot, max: usize) {
+    let mut left = max;
+    let mut held = Vec::new();
+    for app in &mut plan.apps {
+        let mut keep = BTreeSet::new();
+        for (kind, name) in &app.deletes {
+            if *kind != Kind::Deployment
+                || app.replaced.contains(name)
+                || snap.deployment(name).is_none_or(|d| replicas_of(d) == 0)
+            {
+                continue;
+            }
+            if left == 0 {
+                keep.insert(name.clone());
+            } else {
+                left -= 1;
+            }
+        }
+        if !keep.is_empty() {
+            // A release that stays keeps its routing, on prod the app's own Ingresses.
+            keep.insert(app_ingress_name(&app.app_id));
+            app.deletes.retain(|(_, n)| !keep.contains(base_name(n)));
+            held.extend(keep.into_iter().filter(|n| snap.deployment(n).is_some()));
         }
     }
-    plan
+    if !held.is_empty() {
+        held.truncate(10);
+        plan.report.errors.push(format!(
+            "more than --max-removals-per-pass {max} running Deployments are to be removed; the rest wait for later passes (next: {})",
+            held.join(", ")
+        ));
+    }
 }
 
 #[allow(
@@ -632,66 +627,49 @@ fn plan_dev(
         let state = effective_state(e, now, Target::Dev);
         if state == DesiredState::Absent {
             if let Err(why) = check_removal(e, &name, revisions) {
-                plan.refused.push(format!("{name}: {why}"));
+                plan.report.refused.push(format!("{name}: {why}"));
                 keep_release(&mut keep, &name);
             }
             continue;
         }
-        if let Err(why) = check_floor(Target::Dev, e, &name, revisions, snap) {
-            plan.refused.push(format!("{name}: {why}"));
-            keep_release(&mut keep, &name);
-            continue;
-        }
         let Some(digest) = &e.image_digest else {
             // The API lists a review from the request on, and adds the build only once it
-            // has succeeded: until then there is nothing to do, and nothing is wrong.
+            // has succeeded: until then there is nothing to do, and nothing is wrong. Not
+            // held to the floor: recording the build gives the review a new revision.
             if e.build.is_some() {
-                plan.notes
-                    .push(format!("{name}: waiting for its build to be imported"));
-            } else {
-                plan.notes
-                    .push(format!("{name}: waiting for its build to succeed"));
+                plan.report.waiting.push((*e).clone());
             }
+            plan.report
+                .notes
+                .push(format!("{name}: waiting for its build"));
             keep_release(&mut keep, &name);
             continue;
         };
+        if let Err(why) = check_floor(Target::Dev, e, &name, revisions, snap) {
+            plan.report.refused.push(format!("{name}: {why}"));
+            keep_release(&mut keep, &name);
+            continue;
+        }
         let replicas = i32::from(state == DesiredState::Serve);
-        let deployment = Object::Deployment(build_deployment(cfg, e, digest, replicas));
-        if state == DesiredState::Serve
-            && needs_apply(snap.get(Kind::Deployment, &name), &deployment)
-        {
-            app_plan.verify_digests.push(DigestCheck {
-                release: name.clone(),
-                release_id: e.release_id.clone(),
-                digest: digest.clone(),
-            });
+        if state == DesiredState::Serve && !runs(snap, &name, digest) {
+            app_plan.starts.push((*e).clone());
         }
         let mut objects = vec![
             Object::NetworkPolicy(build_network_policy(cfg, e)),
             Object::Service(build_service(cfg, e)),
-            deployment,
+            Object::Deployment(build_deployment(cfg, e, digest, replicas)),
         ];
         if state == DesiredState::Serve {
             objects.extend(ingress_objects(cfg, e, &name));
         }
-        for object in objects {
-            let key = (object.kind(), object.name().to_string());
-            if needs_apply(snap.get(key.0, &key.1), &object) {
-                app_plan.applies.push(object);
-            }
-            keep.insert(key);
-        }
+        keep.extend(objects.iter().map(|o| (o.kind(), o.name().to_string())));
+        app_plan.applies.extend(objects);
     }
     // Only releases the answer names are touched.
-    delete_unkept(
-        snap,
-        app,
-        &keep,
-        |name| listed.contains(base_name(name)),
-        app_plan,
-        &mut plan.notes,
-    );
-    plan.unlisted
+    let named = |name: &str| listed.contains(base_name(name));
+    delete_unkept(snap, app, &keep, named, app_plan);
+    plan.report
+        .unlisted
         .extend(revisions.keys().filter(|n| !listed.contains(*n)).cloned());
 }
 
@@ -729,7 +707,7 @@ fn plan_prod(
         .iter()
         .filter(|e| e.release_number != winner.release_number)
     {
-        plan.notes.push(format!(
+        plan.report.notes.push(format!(
             "{}: superseded on prod by release {}",
             release_name(app, other.release_number),
             winner.release_number
@@ -738,70 +716,59 @@ fn plan_prod(
 
     let name = release_name(app, winner.release_number);
     if let Err(why) = check_floor(Target::Prod, winner, &name, revisions, snap) {
-        plan.refused
+        plan.report
+            .refused
             .push(format!("{name}: {why}; what runs is left as is"));
         return;
     }
     let Some(digest) = &winner.image_digest else {
-        plan.errors
+        plan.report
+            .errors
             .push(format!("{name}: no image digest; prod never builds"));
         return;
     };
-    let state = winner.state;
-    let deployment = Object::Deployment(build_deployment(
-        cfg,
-        winner,
-        digest,
-        i32::from(state == DesiredState::Serve),
-    ));
-    let deployment_changes = needs_apply(snap.get(Kind::Deployment, &name), &deployment);
+    let serve = winner.state == DesiredState::Serve;
     // A pause pulls no image, so it never waits on the registry.
-    if deployment_changes && state == DesiredState::Serve {
-        app_plan.require_digest = Some(digest.clone());
+    let starting = serve && !runs(snap, &name, digest);
+    if starting {
+        app_plan.starts.push(winner.clone());
     }
     let mut keep = BTreeSet::new();
-    for object in [
+    keep_release(&mut keep, &name);
+    app_plan.applies.extend([
         Object::NetworkPolicy(build_network_policy(cfg, winner)),
         Object::Service(build_service(cfg, winner)),
-        deployment,
-    ] {
-        keep.insert((object.kind(), name.clone()));
-        if needs_apply(snap.get(object.kind(), &name), &object) {
-            app_plan.applies.push(object);
-        }
-    }
+        Object::Deployment(build_deployment(cfg, winner, digest, i32::from(serve))),
+    ]);
 
-    if state == DesiredState::Serve {
+    if serve {
         let ingress_name = app_ingress_name(app);
         let auth_name = auth_ingress_name(&ingress_name);
-        // A Deployment changed in this pass has stale status; decide on the next pass.
-        let ready = !deployment_changes && snap.is_ready(&name);
+        let ready = !starting && snap.is_ready(&name);
         let previous =
             routed_release(snap, app).filter(|r| *r != name && snap.deployment(r).is_some());
         keep.insert((Kind::Ingress, ingress_name.clone()));
         keep.insert((Kind::Ingress, auth_name));
+        // It goes on the pass after the route moved: the proxy takes a moment to follow, and
+        // would answer 502 for a release that is already gone.
+        if let Some(previous) = &previous {
+            keep_release(&mut keep, previous);
+        }
         match previous {
-            Some(previous) if !ready => {
-                for kind in [Kind::Deployment, Kind::Service, Kind::NetworkPolicy] {
-                    keep.insert((kind, previous.clone()));
-                }
-                plan.notes
-                    .push(format!("{name}: not ready yet; {previous} keeps serving"));
-            }
+            Some(previous) if !ready => plan
+                .report
+                .notes
+                .push(format!("{name}: not ready yet; {previous} keeps serving")),
             // Both Ingresses move together: they carry the same release stamp.
-            _ => {
-                for ingress in ingress_objects(cfg, winner, &ingress_name) {
-                    if needs_apply(snap.get(Kind::Ingress, ingress.name()), &ingress) {
-                        app_plan.applies.push(ingress);
-                    }
-                }
-            }
+            _ => app_plan
+                .applies
+                .extend(ingress_objects(cfg, winner, &ingress_name)),
         }
     }
     // Every other release of the app is older than the accepted winner (the floor check
     // proved it) and goes once routing no longer needs it.
-    delete_unkept(snap, app, &keep, |_| true, app_plan, &mut plan.notes);
-    if state == DesiredState::Serve {
+    delete_unkept(snap, app, &keep, |_| true, app_plan);
+    if serve {
         app_plan.replaced = app_plan
             .deletes
             .iter()
@@ -830,7 +797,7 @@ fn plan_prod_removal(
             Ok(()) => {
                 removing.insert(name);
             }
-            Err(why) => plan.refused.push(format!("{name}: {why}")),
+            Err(why) => plan.report.refused.push(format!("{name}: {why}")),
         }
     }
     let ingress = app_ingress_name(app);
@@ -848,13 +815,13 @@ fn plan_prod_removal(
             }
         })
         .collect();
-    delete_unkept(snap, app, &keep, |_| true, app_plan, &mut plan.notes);
-    plan.unlisted
+    delete_unkept(snap, app, &keep, |_| true, app_plan);
+    plan.report
+        .unlisted
         .extend(revisions.keys().filter(|n| !named.contains(*n)).cloned());
 }
 
-/// Policy before pods, routing last with the sign-in route ahead of the app route; on
-/// removal, routing first (app route, then sign-in, by name) and policy last.
+/// Policy before pods, routing last with the sign-in route ahead of the app route.
 fn apply_rank(object: &Object) -> u8 {
     match object.kind() {
         Kind::NetworkPolicy => 0,
@@ -865,11 +832,13 @@ fn apply_rank(object: &Object) -> u8 {
     }
 }
 
+/// Routing first, and the Deployment last: while it exists the API still names the release,
+/// so a pass that fails in between is finished by the next one.
 fn delete_rank(kind: Kind) -> u8 {
     match kind {
         Kind::Ingress => 0,
-        Kind::Deployment => 1,
-        Kind::Service => 2,
+        Kind::Service => 1,
+        Kind::Deployment => 2,
         Kind::NetworkPolicy => 3,
     }
 }
@@ -986,106 +955,10 @@ pub struct Converger {
     pub cfg: ManifestConfig,
     pub cluster: Arc<dyn Cluster>,
     pub registry: Arc<dyn Registry>,
-    known_digests: Mutex<HashSet<(String, String)>>,
-    /// Release ID to the digest this process pushed for it. Kept for the process lifetime:
-    /// it is what the API's digest for that release is checked against.
-    imported: Mutex<HashMap<String, String>>,
-    max_removals: usize,
+    pub max_removals: usize,
 }
 
 impl Converger {
-    pub fn new(
-        cfg: ManifestConfig,
-        cluster: Arc<dyn Cluster>,
-        registry: Arc<dyn Registry>,
-    ) -> Self {
-        Self {
-            cfg,
-            cluster,
-            registry,
-            known_digests: Mutex::new(HashSet::new()),
-            imported: Mutex::new(HashMap::new()),
-            max_removals: DEFAULT_MAX_REMOVALS_PER_PASS,
-        }
-    }
-
-    pub fn with_max_removals(mut self, max_removals: usize) -> Self {
-        self.max_removals = max_removals;
-        self
-    }
-
-    fn known(&self, key: &(String, String)) -> bool {
-        self.known_digests
-            .lock()
-            .map(|k| k.contains(key))
-            .unwrap_or(false)
-    }
-
-    fn remember(&self, key: (String, String)) {
-        if let Ok(mut k) = self.known_digests.lock() {
-            k.insert(key);
-        }
-    }
-
-    /// Records the digest this process pushed for a release.
-    pub fn record_import(&self, release_id: &str, digest: &str) {
-        if let Ok(mut imported) = self.imported.lock() {
-            imported.insert(release_id.to_string(), digest.to_string());
-        }
-    }
-
-    fn imported_digest(&self, release_id: &str) -> Option<String> {
-        self.imported
-            .lock()
-            .ok()
-            .and_then(|i| i.get(release_id).cloned())
-    }
-
-    /// Dev: the desired digest must be the one this process imported for the release (or,
-    /// for an import by an earlier process, the desired record's), and the registry must
-    /// hold exactly that digest.
-    async fn verify_dev_digest(&self, app_id: &str, check: &DigestCheck) -> Result<()> {
-        if let Some(imported) = self.imported_digest(&check.release_id) {
-            if imported != check.digest {
-                bail!(
-                    "desired digest {} is not {imported}, which this deployer imported for the release",
-                    check.digest
-                );
-            }
-        }
-        let key = (app_id.to_string(), check.digest.clone());
-        if self.known(&key) {
-            return Ok(());
-        }
-        if !self.registry.has_digest(app_id, &check.digest).await? {
-            bail!("image {} is not in the registry", check.digest);
-        }
-        self.remember(key);
-        Ok(())
-    }
-
-    /// Prod: copy the image by digest from the source registry unless already present,
-    /// then confirm the digest resolves. Never rebuilds and never retags by name.
-    async fn ensure_digest(&self, app_id: &str, digest: &str) -> Result<()> {
-        let key = (app_id.to_string(), digest.to_string());
-        if self.known(&key) {
-            return Ok(());
-        }
-        if !self.registry.has_digest(app_id, digest).await? {
-            tracing::info!(
-                app_id,
-                digest,
-                "copying image by digest into the target registry"
-            );
-            self.registry.copy_by_digest(app_id, digest).await?;
-            if !self.registry.has_digest(app_id, digest).await? {
-                bail!("digest is still missing after the copy");
-            }
-        }
-        self.remember(key);
-        Ok(())
-    }
-
     pub async fn converge(
         &self,
         desired: &[DesiredDeployment],
@@ -1101,112 +974,141 @@ impl Converger {
             }
         };
         let plan = plan(&self.cfg, desired, &snap, now, self.max_removals);
-        if !plan.unlisted.is_empty() {
-            let first: Vec<&str> = plan.unlisted.iter().take(20).map(String::as_str).collect();
+        let unlisted = &plan.report.unlisted;
+        if !unlisted.is_empty() {
             tracing::warn!(
-                count = plan.unlisted.len(),
-                deployments = %first.join(", "),
+                count = unlisted.len(),
+                deployments = %unlisted[..unlisted.len().min(20)].join(", "),
                 "stamped Deployments are missing from the desired list; left as they are"
             );
         }
         self.execute(plan, &snap).await
     }
 
-    pub async fn execute(&self, plan: Plan, snap: &Snapshot) -> ConvergeReport {
-        let mut report = ConvergeReport {
-            refused: plan.refused,
-            notes: plan.notes,
-            errors: plan.errors,
-            unlisted: plan.unlisted,
-            ..Default::default()
-        };
-        for app_plan in plan.apps {
-            let AppPlan {
-                app_id,
-                mut applies,
-                mut deletes,
-                require_digest,
-                verify_digests,
-                replaced: _,
-            } = app_plan;
-            if applies.is_empty() && deletes.is_empty() {
-                continue;
-            }
-            let mut unverified = BTreeSet::new();
-            for check in &verify_digests {
-                if let Err(e) = self.verify_dev_digest(&app_id, check).await {
-                    report
-                        .errors
-                        .push(format!("{}: {e:#}; not applied", check.release));
-                    unverified.insert(check.release.as_str());
+    /// The releases of `starts` whose image the registry does not hold, each reported.
+    async fn without_image(
+        &self,
+        starts: &[DesiredDeployment],
+        report: &mut ConvergeReport,
+    ) -> BTreeSet<String> {
+        let mut missing = BTreeSet::new();
+        for (at, d) in starts.iter().enumerate() {
+            let name = release_name(&d.app_id, d.release_number);
+            let digest = d.image_digest.as_deref().unwrap_or_default();
+            match self.registry.has_digest(&d.app_id, digest).await {
+                Ok(true) => continue,
+                Ok(false) if self.cfg.target == Target::Prod => {
+                    report.notes.push(format!("{name}: waiting for its image"));
+                    report.waiting.push(d.clone());
                 }
-            }
-            applies.retain(|o| !unverified.contains(base_name(o.name())));
-            if let Some(digest) = &require_digest {
-                if let Err(e) = self.ensure_digest(&app_id, digest).await {
-                    report.errors.push(format!(
-                        "app {app_id}: image {digest} is not available in the target registry: {e:#}"
-                    ));
-                    continue;
-                }
-            }
-            let mut blocked = None;
-            for object in &applies {
-                if snap.get(object.kind(), object.name()).is_some() {
-                    continue;
-                }
-                match self.cluster.get(object.kind(), object.name()).await {
-                    Ok(Some(_)) => {
-                        blocked = Some(format!(
-                            "{} {} exists without this target's managed labels; refusing to take it over",
-                            object.kind(),
-                            object.name()
-                        ));
-                        break;
+                Ok(false) => report
+                    .errors
+                    .push(format!("{name}: image {digest} is not in the registry")),
+                // Not an answer about this image. Newer reviews of the app wait as well:
+                // their higher revision, once stamped, would shut this one out for good.
+                Err(e) => {
+                    report.errors.push(format!("{name}: {e:#}"));
+                    // Copying by digest is safe to repeat, and works around a registry whose
+                    // "not found" was not understood.
+                    if self.cfg.target == Target::Prod {
+                        report.waiting.push(d.clone());
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        blocked = Some(format!("check {} {}: {e:#}", object.kind(), object.name()));
-                        break;
-                    }
+                    let rest = starts[at..].iter();
+                    missing.extend(rest.map(|d| release_name(&d.app_id, d.release_number)));
+                    break;
                 }
             }
-            if let Some(reason) = blocked {
-                report.errors.push(format!("app {app_id}: {reason}"));
-                continue;
-            }
+            missing.insert(name);
+        }
+        missing
+    }
 
-            applies.sort_by_key(apply_rank);
-            let mut applied_all = true;
-            for object in &applies {
-                match self.cluster.apply(object).await {
-                    Ok(()) => {
-                        tracing::info!(kind = %object.kind(), name = object.name(), "applied");
-                        report
-                            .applied
-                            .push(format!("{} {}", object.kind(), object.name()));
-                    }
-                    Err(e) => {
-                        report.errors.push(format!("app {app_id}: {e:#}"));
-                        applied_all = false;
-                        break;
-                    }
-                }
-            }
-            // Removing anything after a failed apply could take down the serving release.
-            if !applied_all {
+    /// Why an object the pass would create may not be: one of that name exists without this
+    /// target's labels.
+    async fn taken(&self, applies: &[Object], snap: &Snapshot) -> Option<String> {
+        for object in applies {
+            let (kind, name) = (object.kind(), object.name());
+            if snap.get(kind, name).is_some() {
                 continue;
             }
-            deletes.sort_by(|a, b| (delete_rank(a.0), &a.1).cmp(&(delete_rank(b.0), &b.1)));
-            for (kind, name) in deletes {
-                match self.cluster.delete(kind, &name).await {
-                    Ok(()) => {
-                        tracing::info!(kind = %kind, name, "deleted");
-                        report.deleted.push(format!("{kind} {name}"));
-                    }
-                    Err(e) => report.errors.push(format!("app {app_id}: {e:#}")),
+            match self.cluster.get(kind, name).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Some(format!(
+                        "{kind} {name} exists without this target's managed labels; refusing to take it over"
+                    ))
                 }
+                Err(e) => return Some(format!("check {kind} {name}: {e:#}")),
             }
+        }
+        None
+    }
+
+    /// Applies in order and stops at the first failure.
+    async fn apply_all(
+        &self,
+        applies: &[Object],
+        snap: &Snapshot,
+        report: &mut ConvergeReport,
+    ) -> Result<()> {
+        for object in applies {
+            let (kind, name) = (object.kind(), object.name());
+            let version = self.cluster.apply(object).await?;
+            let before = snap.get(kind, name).map(|o| &o.meta().resource_version);
+            if before != Some(&version) {
+                tracing::info!(%kind, name, "applied");
+                report.applied.push(format!("{kind} {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_all(
+        &self,
+        deletes: Vec<(Kind, String)>,
+        report: &mut ConvergeReport,
+    ) -> Result<()> {
+        for (kind, name) in deletes {
+            self.cluster.delete(kind, &name).await?;
+            tracing::info!(%kind, name, "deleted");
+            report.deleted.push(format!("{kind} {name}"));
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, plan: Plan, snap: &Snapshot) -> ConvergeReport {
+        let mut report = plan.report;
+        for mut app in plan.apps {
+            let missing = self.without_image(&app.starts, &mut report).await;
+            let prod = self.cfg.target == Target::Prod;
+            // Prod has one release to start, and what runs stays until it can.
+            if prod && !missing.is_empty() {
+                continue;
+            }
+            app.applies
+                .retain(|o| !missing.contains(base_name(o.name())));
+            app.applies.sort_by_key(apply_rank);
+            let applied = match self.taken(&app.applies, snap).await {
+                Some(why) => Err(anyhow::anyhow!(why)),
+                None => self.apply_all(&app.applies, snap, &mut report).await,
+            };
+            if let Err(e) = &applied {
+                report.errors.push(format!("app {}: {e:#}", app.app_id));
+            }
+            // On prod a removal after a failed apply could take down the serving release.
+            // Reviews are independent, and removing one may free the quota another needs.
+            if prod && applied.is_err() {
+                continue;
+            }
+            app.deletes
+                .sort_by(|a, b| (delete_rank(a.0), &a.1).cmp(&(delete_rank(b.0), &b.1)));
+            if let Err(e) = self.delete_all(app.deletes, &mut report).await {
+                report.errors.push(format!("app {}: {e:#}", app.app_id));
+            }
+        }
+        let orphans = plan.orphans.into_iter().map(|n| (Kind::NetworkPolicy, n));
+        if let Err(e) = self.delete_all(orphans.collect(), &mut report).await {
+            report.errors.push(format!("{e:#}"));
         }
         report
     }
@@ -1238,8 +1140,12 @@ mod tests {
     fn harness_with_limit(target: Target, max_removals: usize) -> Harness {
         let cluster = Arc::new(MemoryCluster::new());
         let registry = Arc::new(MemoryRegistry::new());
-        let converger = Converger::new(config(target), cluster.clone(), registry.clone())
-            .with_max_removals(max_removals);
+        let converger = Converger {
+            cfg: config(target),
+            cluster: cluster.clone(),
+            registry: registry.clone(),
+            max_removals,
+        };
         Harness {
             cluster,
             registry,
@@ -1326,13 +1232,37 @@ mod tests {
         let again = h.pass(std::slice::from_ref(&d)).await;
         assert!(again.applied.is_empty() && again.deleted.is_empty());
         assert!(h.cluster.writes().is_empty(), "{:?}", h.cluster.writes());
+    }
 
-        // Drift in replicas is corrected even though the applied hash matches.
-        let mut live = h.cluster.deployment("app-abc-r1").unwrap();
-        live.spec.as_mut().unwrap().replicas = Some(0);
-        h.cluster.insert(Object::Deployment(live));
-        let fixed = h.pass(std::slice::from_ref(&d)).await;
-        assert_eq!(fixed.applied, vec!["Deployment app-abc-r1"]);
+    #[tokio::test]
+    async fn edits_made_by_hand_do_not_last() {
+        let h = harness(Target::Dev).with_images(&["abc"]);
+        let d = desired("abc", 1, 1);
+        h.pass(std::slice::from_ref(&d)).await;
+        for kind in Kind::ALL {
+            let name = "app-abc-r1";
+            let original = h.cluster.object(kind, name).unwrap();
+            let mut edited = original.clone();
+            match &mut edited {
+                Object::Deployment(o) => o.spec.as_mut().unwrap().replicas = Some(0),
+                Object::Service(o) => o.spec.as_mut().unwrap().selector = None,
+                Object::NetworkPolicy(o) => {
+                    let spec = o.spec.as_mut().unwrap();
+                    (spec.ingress, spec.egress) = (Some(vec![]), Some(vec![Default::default()]));
+                }
+                Object::Ingress(o) => o.metadata.annotations = None,
+            }
+            // Without its stamps an Ingress still belongs to this target by its labels.
+            h.cluster.insert(edited);
+            let fixed = h.pass(std::slice::from_ref(&d)).await;
+            assert_eq!(fixed.applied, vec![format!("{kind} {name}")]);
+            let mut live = h.cluster.object(kind, name).unwrap();
+            live.meta_mut().resource_version = original.meta().resource_version.clone();
+            live.meta_mut().generation = original.meta().generation;
+            if kind != Kind::Deployment {
+                assert_eq!(live, original);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1426,11 +1356,10 @@ mod tests {
     #[tokio::test]
     async fn prod_switch_keeps_the_old_release_until_the_new_one_is_ready() {
         let h = harness(Target::Prod);
-        h.registry.add_source_image("abc", &digest('a'));
-        h.registry.add_source_image("abc", &digest('b'));
+        h.registry.add_image("abc", &digest('a'));
+        h.registry.add_image("abc", &digest('b'));
         let r1 = prod_desired("abc", 1, 1, 'a');
         h.pass(std::slice::from_ref(&r1)).await;
-        assert_eq!(h.registry.copies(), vec![format!("abc@{}", digest('a'))]);
         h.cluster.mark_ready("app-abc-r1");
         h.routes_to("app-abc", "1");
 
@@ -1440,7 +1369,6 @@ mod tests {
         assert!(h.cluster.deployment("app-abc-r1").is_some());
         assert!(h.cluster.deployment("app-abc-r2").is_some());
         h.routes_to("app-abc", "1");
-        assert_eq!(h.registry.copies().len(), 2);
 
         // Still not ready: nothing changes.
         h.cluster.clear_writes();
@@ -1454,6 +1382,11 @@ mod tests {
             vec!["Ingress app-abc-adb", "Ingress app-abc"]
         );
         h.routes_to("app-abc", "2");
+        // The proxy may still send requests to the old release, so it stays for this pass.
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert!(h.cluster.deployment("app-abc-r1").is_some());
+        assert!(h.cluster.object(Kind::Service, "app-abc-r1").is_some());
+        h.pass(std::slice::from_ref(&r2)).await;
         assert!(h.cluster.deployment("app-abc-r1").is_none());
         assert!(h.cluster.object(Kind::Service, "app-abc-r1").is_none());
         // The old policy goes once no pod of the old release is left.
@@ -1506,15 +1439,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prod_copy_failure_applies_nothing() {
+    async fn prod_changes_nothing_until_the_image_is_there() {
         let h = harness(Target::Prod);
-        h.registry.set_fail_copies(true);
-        let report = h
-            .converger
-            .converge(&[prod_desired("abc", 1, 1, 'a')], Utc::now())
-            .await;
+        h.registry.add_image("abc", &digest('a'));
+        h.pass(&[prod_desired("abc", 1, 1, 'a')]).await;
+        h.cluster.mark_ready("app-abc-r1");
+        h.cluster.clear_writes();
+
+        // A missing image is asked for, not a failure.
+        let r2 = prod_desired("abc", 2, 2, 'b');
+        let report = h.pass(std::slice::from_ref(&r2)).await;
+        assert_eq!(report.waiting, vec![r2.clone()]);
+        assert!(h.cluster.writes().is_empty(), "{:?}", h.cluster.writes());
+        // A registry that cannot say so is one. The copy is asked for all the same.
+        h.registry.set_unreachable(true);
+        let answer = std::slice::from_ref(&r2);
+        let report = h.converger.converge(answer, Utc::now()).await;
         assert_eq!(report.errors.len(), 1, "{report:?}");
-        assert!(h.cluster.writes().is_empty());
+        assert_eq!(report.waiting, vec![r2.clone()]);
+        assert!(h.cluster.writes().is_empty(), "{:?}", h.cluster.writes());
+
+        h.registry.set_unreachable(false);
+        h.registry.add_image("abc", &digest('b'));
+        h.pass(&[r2]).await;
+        assert!(h.cluster.deployment("app-abc-r2").is_some());
     }
 
     #[tokio::test]
@@ -1549,13 +1497,12 @@ mod tests {
     #[tokio::test]
     async fn a_prod_pause_never_waits_on_the_registry() {
         let h = harness(Target::Prod);
-        h.registry.set_fail_copies(true);
+        h.registry.set_unreachable(true);
         let mut d = prod_desired("abc", 1, 1, 'a');
         d.state = DesiredState::Paused;
         h.pass(&[d]).await;
         let dep = h.cluster.deployment("app-abc-r1").unwrap();
         assert_eq!(dep.spec.unwrap().replicas, Some(0));
-        assert!(h.registry.copies().is_empty());
         assert!(h.cluster.names(Kind::Ingress).is_empty());
     }
 
@@ -1585,6 +1532,26 @@ mod tests {
             h.cluster.names(Kind::Ingress),
             vec!["app-abc-r3", "app-abc-r3-adb"]
         );
+    }
+
+    #[tokio::test]
+    async fn an_ended_release_leaves_no_policy_once_the_answer_forgets_it() {
+        for target in [Target::Dev, Target::Prod] {
+            let h = harness(target).with_images(&["abc"]);
+            h.pass(&[prod_desired("abc", 1, 1, 'a')]).await;
+            h.cluster.mark_ready("app-abc-r1");
+            let mut gone = prod_desired("abc", 1, 1, 'a');
+            gone.state = DesiredState::Absent;
+            h.pass(&[gone]).await;
+            // Its pod may still be stopping, so the policy outlives the Deployment.
+            let policies = h.cluster.names(Kind::NetworkPolicy);
+            assert_eq!(policies, vec!["app-abc-r1"], "{target:?}");
+            // The API stops naming a release that is no longer observed.
+            h.pass(&[]).await;
+            for kind in Kind::ALL {
+                assert!(h.cluster.names(kind).is_empty(), "{target:?} {kind}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1723,34 +1690,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dev_refuses_a_digest_other_than_the_one_it_imported() {
+    async fn a_failure_does_not_strand_the_older_review() {
         let h = harness(Target::Dev).with_images(&["abc"]);
-        h.registry.add_image("abc", &digest('b'));
-        let d = desired("abc", 1, 1);
-        // This process pushed `b` for the release; the answer names `a`.
-        h.converger.record_import(&d.release_id, &digest('b'));
-        let report = h
-            .converger
-            .converge(std::slice::from_ref(&d), Utc::now())
-            .await;
+        let both = [desired("abc", 2, 2), desired("abc", 1, 1)];
+        h.registry.set_unreachable(true);
+        let report = h.converger.converge(&both, Utc::now()).await;
         assert_eq!(report.errors.len(), 1, "{report:?}");
-        assert!(
-            report.errors[0].contains("imported"),
-            "{}",
-            report.errors[0]
-        );
+        // Release 2 waits as well: stamped at revision 2, it would shut release 1 out.
         assert!(h.cluster.writes().is_empty(), "{:?}", h.cluster.writes());
-        // Another release of the same app is unaffected.
-        let other = desired("abc", 2, 2);
-        let report = h.converger.converge(&[d.clone(), other], Utc::now()).await;
+        h.registry.set_unreachable(false);
+        // The same when the cluster refuses release 1.
+        h.cluster.set_fail_apply(Some("app-abc-r1"));
+        let report = h.converger.converge(&both, Utc::now()).await;
         assert_eq!(report.errors.len(), 1, "{report:?}");
-        assert!(h.cluster.deployment("app-abc-r2").is_some());
+        assert!(h.cluster.names(Kind::Deployment).is_empty());
+        h.cluster.set_fail_apply(None);
+        let report = h.pass(&both).await;
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert_eq!(
+            h.cluster.names(Kind::Deployment),
+            vec!["app-abc-r1", "app-abc-r2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_build_below_a_newer_stamp_is_still_imported() {
+        let h = harness(Target::Dev).with_images(&["abc"]);
+        h.pass(&[desired("abc", 2, 5)]).await;
+        // Release 1 was asked for first and built last. Its import gives it a new revision.
+        let pending = crate::artifacts::tests::importing("abc", 1);
+        let report = h.pass(&[pending.clone(), desired("abc", 2, 5)]).await;
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert_eq!(report.waiting, vec![pending]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_review_does_not_keep_an_ended_one_running() {
+        let h = harness(Target::Dev).with_images(&["abc"]);
+        h.pass(&[desired("abc", 1, 1)]).await;
+        // The quota is full until release 1 goes.
+        h.cluster.set_fail_apply(Some("app-abc-r2"));
+        let mut ended = desired("abc", 1, 1);
+        ended.state = DesiredState::Absent;
+        let answer = [ended, desired("abc", 2, 2)];
+        let report = h.converger.converge(&answer, Utc::now()).await;
+        assert_eq!(report.errors.len(), 1, "{report:?}");
         assert!(h.cluster.deployment("app-abc-r1").is_none());
-        // With the digest it imported, the release is applied (at a revision above the
-        // one release 2 now holds).
-        h.converger.record_import(&d.release_id, &digest('a'));
-        h.pass(&[desired("abc", 1, 3), desired("abc", 2, 2)]).await;
-        assert!(h.cluster.deployment("app-abc-r1").is_some());
+        h.cluster.set_fail_apply(None);
+        h.pass(&answer).await;
+        assert!(h.cluster.deployment("app-abc-r2").is_some());
     }
 
     #[tokio::test]
@@ -1804,11 +1792,10 @@ mod tests {
     #[tokio::test]
     async fn pending_import_keeps_existing_objects_and_applies_nothing() {
         let h = harness(Target::Dev);
-        let mut d = desired("abc", 1, 1);
-        d.image_digest = None;
-        d.build = Some(crate::artifacts::tests::build_ref(&d.release_id));
-        let report = h.pass(&[d]).await;
+        let d = crate::artifacts::tests::importing("abc", 1);
+        let report = h.pass(std::slice::from_ref(&d)).await;
         assert_eq!(report.notes.len(), 1);
+        assert_eq!(report.waiting, vec![d]);
         assert!(h.cluster.writes().is_empty());
     }
 
@@ -1824,6 +1811,7 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("waiting for its build")));
+        assert!(report.waiting.is_empty());
         assert!(h.cluster.writes().is_empty());
     }
 
@@ -1838,41 +1826,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_removal_guard_counts_every_running_deployment_explicit_ones_included() {
-        let apps = ["aa", "bb", "cc", "dd"];
+    async fn removals_beyond_the_limit_wait_and_a_backlog_drains() {
+        let apps = ["aa", "bb", "cc", "dd", "ee", "ff"];
         let h = harness_with_limit(Target::Dev, 2).with_images(&apps);
         h.pass(&serving_apps(&apps)).await;
         // Ready or not, a Deployment with a replica counts.
         h.cluster.mark_ready("app-aa-r1");
-        h.cluster.clear_writes();
 
-        // Three explicit removals (one an expired review) are above the limit of two.
+        // Five removals, one of them an expired review, and one app that stays.
         let mut expired = desired("cc", 1, 1);
         expired.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
-        let answer = [
-            absent("aa", 2),
-            absent("bb", 2),
-            expired,
-            desired("dd", 1, 1),
-        ];
-        let report = h.converger.converge(&answer, Utc::now()).await;
-        assert_eq!(report.errors.len(), 1, "{report:?}");
-        assert!(
-            report.errors[0].contains("remove 3 running Deployments"),
-            "{}",
-            report.errors[0]
-        );
-        assert!(report.deleted.is_empty());
-        assert!(h.cluster.writes().is_empty(), "{:?}", h.cluster.writes());
-        assert_eq!(h.converger.observe().await.unwrap().deployments.len(), 4);
-
-        // Two are within it.
-        let report = h.pass(&[absent("aa", 2), absent("bb", 2)]).await;
-        assert!(!report.deleted.is_empty());
-        assert_eq!(
-            h.cluster.names(Kind::Deployment),
-            vec!["app-cc-r1", "app-dd-r1"]
-        );
+        let mut answer = vec![expired, desired("ff", 1, 1)];
+        answer.extend(["aa", "bb", "dd", "ee"].map(|app| absent(app, 2)));
+        for left in [4, 2] {
+            let report = h.converger.converge(&answer, Utc::now()).await;
+            assert_eq!(report.errors.len(), 1, "{report:?}");
+            assert!(
+                report.errors[0].contains("--max-removals-per-pass 2"),
+                "{}",
+                report.errors[0]
+            );
+            assert_eq!(h.cluster.names(Kind::Deployment).len(), left);
+            // A release that waits for its turn keeps its Service and routing.
+            assert_eq!(h.cluster.names(Kind::Service).len(), left);
+            assert_eq!(h.cluster.names(Kind::Ingress).len(), 2 * left);
+        }
+        h.pass(&answer).await;
+        assert_eq!(h.cluster.names(Kind::Deployment), vec!["app-ff-r1"]);
     }
 
     #[tokio::test]
@@ -1894,6 +1874,8 @@ mod tests {
         let r2 = prod_desired("abc", 2, 2, 'b');
         h.pass(std::slice::from_ref(&r2)).await;
         h.cluster.mark_ready("app-abc-r2");
+        // One pass moves the route, the next removes the old release.
+        h.pass(std::slice::from_ref(&r2)).await;
         h.pass(std::slice::from_ref(&r2)).await;
         assert_eq!(h.cluster.names(Kind::Deployment), vec!["app-abc-r2"]);
         h.routes_to("app-abc", "2");
@@ -1904,6 +1886,7 @@ mod tests {
         let report = h.converger.converge(&[gone], Utc::now()).await;
         assert_eq!(report.errors.len(), 1, "{report:?}");
         assert!(h.cluster.deployment("app-abc-r2").is_some());
+        h.routes_to("app-abc", "2");
     }
 
     fn unmanaged(name: &str) -> Object {

@@ -2,8 +2,7 @@
 //! a confirmation is decided, and the administrators' overview.
 //!
 //! Every response carries a strict Content Security Policy and no scripts; every
-//! interpolated value is HTML-escaped. Bearer tokens are refused here, so a script using
-//! the JSON API's credentials cannot reach these pages. A form post must look like a
+//! interpolated value is HTML-escaped. A form post must look like a
 //! top-level navigation from this origin (`Origin` and all four `Sec-Fetch-*` headers)
 //! and carry a CSRF token that is in a per-subject `__Host-` cookie and in the form,
 //! bound by HMAC to the subject, the actor and an expiry. These checks stop other sites
@@ -55,30 +54,7 @@ pub fn routes(state: ApiState) -> Router<ApiState> {
         .route(ADMIN_PAUSE, post(admin_pause_post))
         .route(ADMIN_RESUME, post(admin_resume_post))
         .route_layer(axum::middleware::from_fn_with_state(state, authenticate))
-        .route_layer(axum::middleware::from_fn(refuse_bearer))
         .layer(axum::middleware::map_response(portal_headers))
-}
-
-/// The portal takes browser credentials only (Kerberos, or the dev header in dev); a
-/// bearer token is how scripts and the CLI call the API.
-async fn refuse_bearer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let bearer = req
-        .headers()
-        .get_all(header::AUTHORIZATION)
-        .iter()
-        .any(|v| {
-            v.to_str()
-                .map(|v| v.trim_start().to_ascii_lowercase().starts_with("bearer"))
-                .unwrap_or(true)
-        });
-    if bearer {
-        return message_page(
-            StatusCode::FORBIDDEN,
-            "Not allowed",
-            "Open this page in a browser signed in to the management site.",
-        );
-    }
-    next.run(req).await
 }
 
 // ---------------------------------------------------------------------------------------

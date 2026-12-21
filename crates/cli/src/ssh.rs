@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_devbox_protocol::ErrorCode;
 use ssh_key::{Algorithm, Certificate, LineEnding, PrivateKey};
 use tempfile::NamedTempFile;
+use url::Url;
 
 use crate::config::{
     parse_host_alias, ssh_cert_path, ssh_certs_dir, ssh_config_path, ssh_dir, ssh_known_hosts_path,
@@ -142,34 +143,49 @@ fn set_owner_only_permissions(_path: &Path, _is_dir: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// Held while the managed keypair, `config` or `known_hosts` is read and rewritten: several
+/// chats, terminals and SSH clients share those files.
+fn lock_ssh_files(state_dir: &Path) -> CliResult<fs::File> {
+    let path = ssh_dir(state_dir).join("lock");
+    let fail = |e: std::io::Error| {
+        CliError::new(
+            ErrorCode::Internal,
+            format!("cannot lock `{}`: {e}", path.display()),
+        )
+    };
+    ensure_private_dir(&ssh_dir(state_dir))?;
+    let file = fs::File::create(&path).map_err(fail)?;
+    file.lock().map_err(fail)?;
+    Ok(file)
+}
+
+fn read_or_empty(path: &Path) -> CliResult<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.map_err(|e| {
+            CliError::new(
+                ErrorCode::Internal,
+                format!("failed to read `{}`: {e}", path.display()),
+            )
+        }),
+    }
+}
+
 /// Ensures an ed25519 SSH keypair exists under `<state_dir>/ssh/` and returns the OpenSSH public key line.
 pub fn ensure_keypair(state_dir: &Path) -> CliResult<String> {
-    ensure_private_dir(&ssh_dir(state_dir))?;
+    let _lock = lock_ssh_files(state_dir)?;
     ensure_private_dir(&ssh_certs_dir(state_dir))?;
 
     let priv_path = ssh_private_key_path(state_dir);
     let pub_path = ssh_public_key_path(state_dir);
 
-    if priv_path.exists() {
-        if pub_path.exists() {
-            let pub_text = fs::read_to_string(&pub_path).map_err(|e| {
-                CliError::new(
-                    ErrorCode::Internal,
-                    format!("failed to read `{}`: {e}", pub_path.display()),
-                )
-            })?;
-            let trimmed = pub_text.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_string());
-            }
+    let private = read_or_empty(&priv_path)?;
+    if !private.is_empty() {
+        let public = read_or_empty(&pub_path)?;
+        if !public.trim().is_empty() {
+            return Ok(public.trim().to_string());
         }
-        let priv_text = fs::read_to_string(&priv_path).map_err(|e| {
-            CliError::new(
-                ErrorCode::Internal,
-                format!("failed to read `{}`: {e}", priv_path.display()),
-            )
-        })?;
-        let key = PrivateKey::from_openssh(&priv_text).map_err(|e| {
+        let key = PrivateKey::from_openssh(&private).map_err(|e| {
             CliError::new(
                 ErrorCode::SetupRequired,
                 format!("invalid private key at `{}`: {e}", priv_path.display()),
@@ -261,26 +277,20 @@ pub fn upsert_known_hosts(
         ));
     }
 
+    let _lock = lock_ssh_files(state_dir)?;
     let path = ssh_known_hosts_path(state_dir);
+    let existing = read_or_empty(&path)?;
+    let line = format!("{host_alias} {key}");
+    if existing.lines().any(|l| l == line) {
+        return Ok(path);
+    }
     let prefix = format!("{host_alias} ");
-    let mut lines: Vec<String> = if path.exists() {
-        fs::read_to_string(&path)
-            .map_err(|e| {
-                CliError::new(
-                    ErrorCode::Internal,
-                    format!("failed to read `{}`: {e}", path.display()),
-                )
-            })?
-            .lines()
-            .filter(|l| !l.starts_with(&prefix) && !l.trim().is_empty())
-            .map(|l| l.to_string())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    lines.push(format!("{host_alias} {key}"));
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let mut out: String = existing
+        .lines()
+        .filter(|l| !l.starts_with(&prefix) && !l.trim().is_empty())
+        .map(|l| format!("{l}\n"))
+        .collect();
+    out.push_str(&format!("{line}\n"));
     write_private_file_atomic(&path, out.as_bytes())?;
     Ok(path)
 }
@@ -363,10 +373,12 @@ fn escape_exec_arg(s: &str) -> String {
 
 /// Renders the exact OpenSSH config stanza for a single `adb-<workspace_id>` alias.
 /// Uses synchronous `Match host adb-<id> exec ...` for certificate refresh and never
-/// interpolates raw `%n`.
+/// interpolates raw `%n`. SSH starts `agent-devbox` itself, so both commands name the
+/// control plane this workspace came from.
 pub fn render_ssh_config_stanza(
     host_alias: &str,
     exe_path: &Path,
+    base_url: &Url,
     identity_path: &Path,
     cert_path: &Path,
     known_hosts_path: &Path,
@@ -381,10 +393,15 @@ pub fn render_ssh_config_stanza(
             "unsafe SSH executable path",
         ));
     }
-    let exe_exec = if exe
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "/:._-".contains(c))
-    {
+    let url = base_url.as_str().trim_end_matches('/');
+    let shell_safe = |c: char| c.is_ascii_alphanumeric() || "/:._-".contains(c);
+    if !url.chars().all(shell_safe) {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            format!("control-plane URL `{url}` has characters an SSH config cannot hold safely"),
+        ));
+    }
+    let exe_exec = if exe.chars().all(shell_safe) {
         exe.clone()
     } else {
         escape_exec_arg(&format!("\"{exe}\""))
@@ -395,7 +412,7 @@ pub fn render_ssh_config_stanza(
 
     Ok(format!(
         "# BEGIN agent-devbox {host_alias}\n\
-Match host {host_alias} exec \"{exe_exec} ssh-cert {host_alias}\"\n\
+Match host {host_alias} exec \"{exe_exec} --url {url} ssh-cert {host_alias}\"\n\
 Host {host_alias}\n\
   User dev\n\
   IdentityFile \"{identity}\"\n\
@@ -405,7 +422,7 @@ Host {host_alias}\n\
   UserKnownHostsFile \"{known_hosts}\"\n\
   ServerAliveInterval 30\n\
   ServerAliveCountMax 3\n\
-  ProxyCommand \"{exe}\" ssh-proxy {host_alias}\n\
+  ProxyCommand \"{exe}\" --url {url} ssh-proxy {host_alias}\n\
 # END agent-devbox {host_alias}\n"
     ))
 }
@@ -415,29 +432,25 @@ pub fn upsert_ssh_config(
     state_dir: &Path,
     host_alias: &str,
     exe_path: &Path,
+    base_url: &Url,
 ) -> CliResult<PathBuf> {
     let config_path = ssh_config_path(state_dir);
     let stanza = render_ssh_config_stanza(
         host_alias,
         exe_path,
+        base_url,
         &ssh_private_key_path(state_dir),
         &ssh_cert_path(state_dir, host_alias),
         &ssh_known_hosts_path(state_dir),
     )?;
 
+    let _lock = lock_ssh_files(state_dir)?;
+    let existing = read_or_empty(&config_path)?;
+    if existing.contains(&stanza) {
+        return Ok(config_path);
+    }
     let begin_marker = format!("# BEGIN agent-devbox {host_alias}");
     let end_marker = format!("# END agent-devbox {host_alias}");
-
-    let existing = if config_path.exists() {
-        fs::read_to_string(&config_path).map_err(|e| {
-            CliError::new(
-                ErrorCode::Internal,
-                format!("failed to read `{}`: {e}", config_path.display()),
-            )
-        })?
-    } else {
-        String::new()
-    };
 
     let mut kept = Vec::new();
     let mut skipping = false;

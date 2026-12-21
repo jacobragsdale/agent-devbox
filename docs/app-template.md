@@ -92,7 +92,6 @@ The workspace helper reads it; every command runs with `bash -lc` in `/work/repo
 ```toml
 [preview]                 # optional; command is required when the section exists
 command = "scripts/dev.sh"
-port = 5173               # default 5173; PORT and ADB_PREVIEW_PORT are set to it
 health_path = "/"         # default "/"; healthy is a 2xx or 3xx from 127.0.0.1
 
 [screenshot]              # optional; gets ADB_SCREENSHOT_URL, _OUT, _WIDTH and _HEIGHT
@@ -104,7 +103,8 @@ command = "cd frontend && node_modules/.bin/tsc --noEmit"
 timeout_secs = 300        # default 120, 1-900
 ```
 
-Unknown keys are ignored; the file is at most 64 KiB. The template's checks are `install`, `typecheck`,
+The preview must serve port 5173; `PORT` and `ADB_PREVIEW_PORT` are set to it. Unknown keys are ignored; the file
+is at most 64 KiB. The template's checks are `install`, `typecheck`,
 `frontend tests`, `frontend build` and `backend tests`, the same steps the recipe runs.
 
 The template sets `[screenshot]` because the page renders after `load` and the chart draws in a worker. Chromium's
@@ -190,7 +190,7 @@ HEAD, or `local` when `pipeline/` or `templates/` has uncommitted changes.
 `.github/workflows/app-release.yml`, dispatched by the server with `release_id`, `app_id`, `repo_id`, `source_commit`
 and `template_version`. `run-name` is `adb-release <release_id>`, so the server finds its run; top-level permissions are
 `{}`; runs of one release are serialized; every action is pinned to a commit SHA; inputs reach shell only through
-`env:` and are checked against strict patterns first in every job.
+`env:`, and the fetch job checks them against strict patterns before anything else runs.
 
 It reads app repositories with the **fetch App**: a third GitHub App, separate from the content App the server writes
 with, that has contents read and nothing else, installed on the apps organization. Its key is the only secret this
@@ -204,13 +204,8 @@ private repository needs for the checkout). The build job gets the recipe as an 
 | --- | --- | --- |
 | `fetch` | the fetch App's `ADB_FETCH_APP_ID` and `ADB_FETCH_APP_KEY`; `permissions: contents: read` | Checks out the platform repository at the workflow's own commit and packs the recipe with `pipeline/recipe-bundle.sh` (`PIPELINE_COMMIT`, `pipeline/recipe/`, `pipeline/source-tree.py`, `template.toml`, `vendor.sha256` and the frozen files). Signs a fetch App JWT with openssl, mints an installation token for `repository_ids: [repo_id]` with `contents: read`, checks the repository is in `vars.ADB_APPS_ORG` and its `adb-app-id` custom property is `app_id`, downloads the commit's tarball, and `pipeline/source-tree.py` checks git's commit ID in it, refuses links, special files and paths outside the tree, and writes a normalized `source.tar`. Uploads `recipe-<release_id>` and `source-<release_id>` (1 day). Runs nothing from the tree. |
 | `build` | nothing: `permissions: {}`, no checkout, no secrets, no id-token, no registry login, no cache | Downloads `recipe-<release_id>` and `source-<release_id>`, checks the recipe's `PIPELINE_COMMIT` is `GITHUB_SHA`, unpacks the tree, fetches the Basis UI tarball from `vars.ADB_BASIS_UI_URL` and checks it, runs the recipe's `build.sh` with the run's ID, attempt and `GITHUB_SHA` (recorded as `pipeline_commit`). Uploads `image-<release_id>` holding exactly `image.tar` and `evidence.json` (3 days), and `build-logs-<release_id>`. |
-| `publish` | `id-token: write`; no environment | Only when `vars.ADB_PUBLISH == 'acr'`. No checkout, no recipe and no source artifact: downloads only `image-<release_id>`, checks it holds only the two files, the evidence matches the inputs, run, attempt and commit, every check passed and the archive's SHA-256; signs in with `azure/login` (OIDC); `skopeo copy --preserve-digests` to `<vars.ADB_REGISTRY>/apps/<app_id>@<digest>`; checks the pushed manifest's digest; writes it to the job summary and `published-<release_id>`. |
 
-Without `ADB_PUBLISH`, the dev deployer imports `image-<release_id>` itself (`crates/deployer/src/artifacts.rs`).
-
-The publish job's OIDC subject is `repo:<org>/<platform repository>:ref:refs/heads/<branch>`, so one federated
-credential covers it. GitHub's default subject does not name the workflow; to tie the credential to this workflow too,
-customize the repository's OIDC subject to include `job_workflow_ref`.
+No job can push an image. The dev deployer imports `image-<release_id>` (`crates/deployer/src/artifacts.rs`).
 
 ## Checks
 
@@ -218,7 +213,7 @@ customize the repository's OIDC subject to include `job_workflow_ref`.
 | --- | --- |
 | `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`adb-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `workspace-resource-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`ADB_BASIS_UI_TGZ`). |
 | `scripts/workspace-resource-test.sh [--cpus N] [--memory-mib N]` | A workspace's loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
-| `scripts/pipeline-check.py` | The workflow's rules: top-level and job keys from an allowlist (no top-level `env` or `defaults`, no job-level `uses`, `secrets`, `environment` or `container`), the expected `runs-on` per job, exact permissions per job (`id-token` only in publish), `secrets` only in fetch, no `github.token`, no content App secret names, the input check first in every job, an allowlist of SHA-pinned actions per job (so no checkout in build or publish), exactly the artifact names each job may download or upload, no expressions in `run:`, no YAML anchors and no flow collections. Then it runs 39 rule-breaking copies of the workflow and fails unless each is refused for its rule, then actionlint if it is installed. |
+| `scripts/pipeline-check.py` | The workflow's rules: top-level and job keys from an allowlist (no top-level `env` or `defaults`, no job-level `uses`, `secrets`, `environment` or `container`), the expected `runs-on` per job, exact permissions per job (`id-token` nowhere), `secrets` only in fetch, no `github.token`, no content App secret names, the input check first in fetch and `needs: fetch` on build, an allowlist of SHA-pinned actions per job (so no checkout in build), exactly the artifact names each job may download or upload, no expressions in `run:`, no YAML anchors and no flow collections. Then it runs 38 rule-breaking copies of the workflow and fails unless each is refused for its rule, then actionlint if it is installed. |
 
 ## Measured
 
@@ -250,8 +245,8 @@ frontend steps and 10001 for backend tests. As a `postinstall` script it never r
 so the recipe refused the tree at `frozen_files`.
 
 Not measured here: a workspace pod on the cluster (the numbers are from `docker run` with the same limits), GitHub
-Actions runs of the workflow (checked statically and with actionlint only), the publish job against a registry, and
-loading `image.tar` into a containerd image store.
+Actions runs of the workflow (checked statically and with actionlint only), and loading `image.tar` into a containerd
+image store.
 
 ## PORT
 
@@ -265,21 +260,16 @@ loading `image.tar` into a containerd image store.
 - Base image: `BASE_IMAGE` in `examples/apps-dashboard/Dockerfile` (`contoso.azurecr.io/agent-devbox/base`).
 - Basis UI tarball source: the internal feed or artifact store that publishes it; `vars.ADB_BASIS_UI_URL` for the
   workflow (reachable without credentials from the build job), the `vendor` build context for the development image.
-- Registry: `vars.ADB_REGISTRY` (login server) and `vars.ADB_REGISTRY_NAME`; image name `apps/<app_id>`; keep untagged
-  manifests from retention purges, since releases are pushed by digest.
-- OIDC: `vars.ADB_AZURE_CLIENT_ID`, `vars.ADB_AZURE_TENANT_ID`, `vars.ADB_AZURE_SUBSCRIPTION_ID`, one federated
-  credential for the platform repository's branch (optionally the subject template with `job_workflow_ref`),
-  `AcrPush` on the registry; `vars.ADB_PUBLISH = acr` to turn the publish job on.
+- Registry retention: keep untagged manifests from purges, since releases run by digest.
 - Fetch App: a third GitHub App with repository contents read only, installed on `vars.ADB_APPS_ORG`; its client ID
   and private key as `ADB_FETCH_APP_ID` and `ADB_FETCH_APP_KEY` in the platform repository. The content App's key is
   never stored there. If the plan allows, also keep the two secrets in an environment limited to the dispatch ref
   (hardening on top; nothing relies on it). The `adb-app-id` custom property on app repositories.
 - Runners: ephemeral (just-in-time) runners only, since buildx's docker-container builder runs privileged on the
-  runner; a separate pool for the build job, which runs app code, apart from fetch (which holds the fetch App key)
-  and publish (which holds the OIDC token); the publish pool needs `az` and `skopeo`. Set the labels in `runs-on` and
-  in `RUNS_ON` in `scripts/pipeline-check.py`.
+  runner; a separate pool for the build job, which runs app code, apart from fetch, which holds the fetch App key. Set
+  the labels in `runs-on` and in `RUNS_ON` in `scripts/pipeline-check.py`.
 - Dispatch: run the workflow from a dedicated protected ref (branch protection or a ruleset on it), and have the
-  server dispatch only that ref, so the OIDC subject and the code that runs are the reviewed ones.
+  server dispatch only that ref, so the code that runs is the reviewed one.
 - Dockerfile frontend: both Dockerfiles pin `docker/dockerfile:1.7@sha256:a57df69d…a33e` in their syntax line (it
   is what honours `RUN --network=none`); mirror that digest internally and point the syntax lines at the mirror.
 - Image scanning when a template version is cut.

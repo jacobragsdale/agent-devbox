@@ -53,7 +53,7 @@ pub enum Command {
     },
     /// Ensure workspace is running, configure isolated SSH + cert, and open editor.
     Open(OpenArgs),
-    /// Managed apps: create, open, save, check, preview, history, restore, stop.
+    /// Managed apps: create, list, status, history, restore, stop. Editing happens in a chat (`mcp`).
     App {
         #[command(subcommand)]
         command: AppCommand,
@@ -235,33 +235,6 @@ pub enum AppCommand {
     },
     /// Everything needed to resume an app, with the next useful step.
     Status { app: String },
-    /// Take (or renew) this terminal's writer session and start the workspace.
-    Open {
-        app: String,
-        /// Replace another chat's writer session; its SSH connection is cut first.
-        #[arg(long)]
-        take_over: bool,
-    },
-    /// Save the workspace files as a draft checkpoint.
-    Save {
-        app: String,
-        #[arg(long)]
-        message: Option<String>,
-        #[arg(long)]
-        request_id: Option<String>,
-    },
-    /// Run the template's checks in the workspace.
-    Check { app: String },
-    /// Start (or stop) the development preview in the workspace.
-    Preview {
-        app: String,
-        /// Stop the preview instead of starting it.
-        #[arg(long, conflicts_with = "forward")]
-        stop: bool,
-        /// Keep running and forward the preview to 127.0.0.1 here until Ctrl-C.
-        #[arg(long)]
-        forward: bool,
-    },
     /// List draft checkpoints, newest first.
     History {
         app: String,
@@ -275,20 +248,8 @@ pub enum AppCommand {
         #[arg(long)]
         request_id: Option<String>,
     },
-    /// Save, then stop the workspace (the disk and the live app are kept).
-    Stop {
-        app: String,
-        /// Message for the save made before stopping.
-        #[arg(long)]
-        message: Option<String>,
-    },
-    /// Replace the workspace files with the saved draft (after a restore or rollback).
-    Sync {
-        app: String,
-        /// Discard unsaved edits in the workspace.
-        #[arg(long)]
-        force: bool,
-    },
+    /// Stop the workspace. Its disk is kept, with any unsaved work.
+    Stop { app: String },
 }
 
 #[derive(Debug, Subcommand)]

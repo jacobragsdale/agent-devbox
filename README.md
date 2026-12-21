@@ -80,7 +80,7 @@ All user-facing commands accept `--json` and emit `{ "ok": true, "data": ... }` 
 | `agent-devbox ssh-cert <alias>` | Hidden synchronous `Match exec` 5-min SSH certificate refresher |
 | `agent-devbox ssh-proxy <alias>` | Hidden `ProxyCommand` WebSocket relay (stdout = raw SSH bytes only) |
 
-By default, `open` prepends a global Include to `~/.ssh/config`. Set `AGENT_DEVBOX_USER_SSH_CONFIG` to use a different file or pass `--no-ssh-include` and point `remote.SSH.configFile` at the managed file printed by `open`. On Windows the CLI uses SSPI for the configured HTTPS API unless a bearer or dev override is set.
+By default, `open` prepends a global Include to `~/.ssh/config`. Set `AGENT_DEVBOX_USER_SSH_CONFIG` to use a different file or pass `--no-ssh-include` and point `remote.SSH.configFile` at the managed file printed by `open`. On Windows the CLI uses SSPI for the configured HTTPS API unless the dev identity override is set.
 
 Inside a pod, agents use `/opt/agent-devbox/bin/workspace-ctl status|extend|stop --json`.
 
@@ -96,7 +96,7 @@ A builder with no development background can describe a small tool to the deskto
 - **Containment:** every app runs with no egress, no credentials and a read-only root, behind a gateway that asks the API on every request.
 
 ```text
-agent-devbox app create|list|status|open|save|check|preview|history|restore|stop
+agent-devbox app create|list|status|history|restore|stop
 agent-devbox deploy dev|status           agent-devbox release request|rollback|history
 agent-devbox access list|check|grant|revoke   agent-devbox confirm status
 agent-devbox admin apps|pause|resume|held|held-release|reconcile
@@ -111,13 +111,13 @@ Run the full check suite:
 ./scripts/check.sh
 ```
 
-Run the reproducible local smoke test (starts `--role api` and `--role tunnel` in dev/memory mode against `catalog/envs.toml`, verifies Bob allowed vs. Carol denied, exercises the workspace lifecycle, and kills only its own PIDs):
+Run the reproducible local smoke test (starts `--role api` and `--role tunnel` with an in-memory cluster against `catalog/envs.toml`, verifies Bob allowed vs. Carol denied, exercises the workspace lifecycle, and kills only its own PIDs):
 
 ```sh
 ./scripts/phase0-smoke.sh
 ```
 
-The smoke script needs `jq` and free loopback ports 28080 and 28081. For live PostgreSQL, set `TEST_DATABASE_URL` to an isolated PostgreSQL 16 database and run `CARGO_BUILD_JOBS=2 cargo test --locked -p agent-devbox-server --test pg_store -- --test-threads=2`. Without the variable the test returns early.
+The smoke script needs `jq` and free loopback ports 28080 and 28081. Both scripts start a disposable PostgreSQL 16 in Docker. To use your own, set `TEST_DATABASE_URL` for the tests, which create one database each on that server, or `ADB_DATABASE_URL` for the smoke script, which needs an empty database.
 
 For the real container test, use a Linux Docker bridge and a UID 1000 checkout. Build from the repository root.
 

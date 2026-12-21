@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_devbox_protocol::{
-    app_routes, reasons, ErrorBody, ErrorCode, PodAppContext, SaveRequest, SaveResponse,
+    app_routes, reasons, Envelope, ErrorBody, ErrorCode, PodAppContext, SaveRequest, SaveResponse,
     SourceSnapshot, ToolError,
 };
 use serde::de::DeserializeOwned;
@@ -182,46 +182,24 @@ impl PodApi {
     }
 }
 
-/// Accepts the standard envelope and, for success, a bare body.
 fn parse_body<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, ApiError> {
-    let fallback = |message: String| ApiError::Server {
-        status,
-        error: ErrorBody {
-            code: crate::http_status_to_error_code(status),
-            message,
-            hint: None,
-            details: None,
-        },
-    };
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return Err(fallback(format!(
-            "unexpected response from the management API (HTTP {status})"
-        )));
-    };
-    if let Some(error) = value.get("error") {
-        if value.get("ok") != Some(&Value::Bool(true)) {
-            return Err(match serde_json::from_value::<ErrorBody>(error.clone()) {
-                Ok(error) => ApiError::Server { status, error },
-                Err(_) => fallback(format!(
-                    "the management API refused the request (HTTP {status})"
-                )),
-            });
-        }
+    let ok = (200..300).contains(&status);
+    match serde_json::from_str::<Envelope<T>>(body) {
+        Ok(Envelope::Ok { data, .. }) if ok => Ok(data),
+        Ok(Envelope::Err { error, .. }) => Err(ApiError::Server { status, error }),
+        _ if ok => Err(ApiError::Transport(
+            "the management API answered with an unexpected body".into(),
+        )),
+        _ => Err(ApiError::Server {
+            status,
+            error: ErrorBody {
+                code: crate::http_status_to_error_code(status),
+                message: format!("unexpected response from the management API (HTTP {status})"),
+                hint: None,
+                details: None,
+            },
+        }),
     }
-    if !(200..300).contains(&status) {
-        return Err(fallback(format!(
-            "the management API refused the request (HTTP {status})"
-        )));
-    }
-    let data = match value.get("data") {
-        Some(data) if value.get("ok") == Some(&Value::Bool(true)) => data.clone(),
-        _ => value,
-    };
-    serde_json::from_value(data).map_err(|e| {
-        ApiError::Transport(format!(
-            "the management API answered with an unexpected body: {e}"
-        ))
-    })
 }
 
 pub(crate) fn error_code_name(code: ErrorCode) -> String {
@@ -392,15 +370,15 @@ mod tests {
     }
 
     #[test]
-    fn bodies_parse_with_or_without_an_envelope() {
+    fn only_an_answer_from_the_api_settles_a_request() {
         let ctx: Value = parse_body(
             200,
             r#"{"ok":true,"data":{"commit":"c1","tree_digest":"d","files":[]}}"#,
         )
         .unwrap();
         assert_eq!(ctx["commit"], "c1");
-        let bare: Value = parse_body(200, r#"{"commit":"c2"}"#).unwrap();
-        assert_eq!(bare["commit"], "c2");
+        let err = parse_body::<Value>(200, "<html>login</html>").unwrap_err();
+        assert!(!err.is_definitive());
         let err = parse_body::<Value>(
             409,
             r#"{"ok":false,"error":{"code":"conflict","message":"moved","details":{"reason":"save_parent_mismatch"}}}"#,

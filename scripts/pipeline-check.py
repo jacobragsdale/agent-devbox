@@ -6,19 +6,18 @@
 It holds the workflow to these rules:
   - Shape: top-level keys only name, run-name, on, permissions, concurrency and jobs (no top-level env or
     defaults); run-name exactly `adb-release ${{ inputs.release_id }}`; top-level permissions `{}`; concurrency keyed
-    on inputs.release_id; workflow_dispatch only, with the five string inputs; jobs fetch, build and publish, each with
-    only the keys needs, if, runs-on, timeout-minutes, permissions and steps (so no job-level uses or secrets, no
+    on inputs.release_id; workflow_dispatch only, with the five string inputs; jobs fetch and build, each with only
+    the keys needs, runs-on, timeout-minutes, permissions and steps (so no job-level if, uses or secrets, no
     container, services, environment, env, strategy or outputs), and the expected runs-on label.
-  - Permissions: fetch exactly contents: read; build exactly {}; publish exactly id-token: write. `id-token` appears
-    nowhere but publish.
+  - Permissions: fetch exactly contents: read; build exactly {}. `id-token` appears nowhere.
   - Secrets: the word `secrets` appears nowhere but the fetch job, `github.token` nowhere at all, and the content
     App's secret names nowhere (not even in comments): the workflow uses the read-only fetch App.
-  - Steps: every job starts with the input check (env maps the five inputs, the run tests each against its pattern);
-    each job uses only its allowed actions, each pinned to a full commit SHA (fetch: checkout, upload-artifact;
-    build: download-artifact, upload-artifact, so no checkout; publish: download-artifact, azure/login,
-    upload-artifact); artifact steps name exactly the artifacts that job may download or upload, with no pattern,
-    run-id, github-token or overwrite; no run: holds a `${{ }}` expression, so inputs and event data reach shell only
-    through env:; build uses no registry login and no cache.
+  - Steps: fetch starts with the input check (env maps the five inputs, the run tests each against its pattern) and
+    build needs fetch, so it never sees an unchecked input; each job uses only its allowed actions, each pinned to a
+    full commit SHA (fetch: checkout, upload-artifact; build: download-artifact, upload-artifact, so no checkout);
+    artifact steps name exactly the artifacts that job may download or upload, with no pattern, run-id, github-token
+    or overwrite; no run: holds a `${{ }}` expression, so inputs and event data reach shell only through env:; build
+    uses no registry login and no cache.
   - Syntax: no YAML anchors or aliases and no flow collections except `{}`, so nothing can hide from the parser.
 
 With the default workflow it then runs its own fixtures: rule-breaking copies of that workflow, each of which must
@@ -47,29 +46,23 @@ INPUT_TESTS = [
     r'[[ "$TEMPLATE_VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || bad template_version',
 ]
 TOP_KEYS = {"name", "run-name", "on", "permissions", "concurrency", "jobs"}
-JOB_KEYS = {"needs", "if", "runs-on", "timeout-minutes", "permissions", "steps"}
+JOB_KEYS = {"needs", "runs-on", "timeout-minutes", "permissions", "steps"}
 # PORT: the runner labels of the platform pools (a separate pool for build).
-RUNS_ON = {"fetch": "ubuntu-24.04", "build": "ubuntu-24.04", "publish": "ubuntu-24.04"}
-PERMISSIONS = {
-    "fetch": {"contents": "read"},
-    "build": {},
-    "publish": {"id-token": "write"},
-}
+RUNS_ON = {"fetch": "ubuntu-24.04", "build": "ubuntu-24.04"}
+NEEDS = {"fetch": "", "build": "fetch"}
+PERMISSIONS = {"fetch": {"contents": "read"}, "build": {}}
 ACTIONS = {
     "fetch": {"actions/checkout", "actions/upload-artifact"},
     "build": {"actions/download-artifact", "actions/upload-artifact"},
-    "publish": {"actions/download-artifact", "azure/login", "actions/upload-artifact"},
 }
 R = "${{ inputs.release_id }}"
 DOWNLOADS = {
     "fetch": set(),
     "build": {f"recipe-{R}", f"source-{R}"},
-    "publish": {f"image-{R}"},
 }
 UPLOADS = {
     "fetch": {f"recipe-{R}", f"source-{R}"},
     "build": {f"image-{R}", f"build-logs-{R}"},
-    "publish": {f"published-{R}"},
 }
 ARTIFACT_KEYS = {
     "actions/download-artifact": {"name", "path"},
@@ -255,8 +248,8 @@ def check(source: str, name: str = "workflow") -> list[str]:
                 fail(f"input {node.key} must be a string", node.line)
 
     jobs = {n.key: n for n in top["jobs"].children()} if "jobs" in top else {}
-    if list(jobs) != ["fetch", "build", "publish"]:
-        fail(f"jobs must be fetch, build and publish, in order, not {list(jobs)}")
+    if list(jobs) != ["fetch", "build"]:
+        fail(f"jobs must be fetch and build, in order, not {list(jobs)}")
 
     for job_name, job in jobs.items():
         text = job.text()
@@ -267,6 +260,9 @@ def check(source: str, name: str = "workflow") -> list[str]:
                     f"job {job_name} must not set `{key}` (job-level uses, secrets and the like)",
                     node.line,
                 )
+        needs = keys["needs"].text().strip() if "needs" in keys else ""
+        if needs != NEEDS.get(job_name, ""):
+            fail(f"job {job_name} must need `{NEEDS.get(job_name, '')}`", job.line)
         runs_on = keys.get("runs-on")
         if job_name in RUNS_ON and (
             runs_on is None or runs_on.value != RUNS_ON[job_name] or runs_on.body
@@ -295,23 +291,16 @@ def check(source: str, name: str = "workflow") -> list[str]:
                 f"`secrets` appears in job {job_name}; only fetch holds a secret",
                 job.line,
             )
-        if job_name != "publish" and "id-token" in text:
-            fail(
-                f"id-token appears in job {job_name}; only publish may have one",
-                job.line,
-            )
+        if "id-token" in text:
+            fail(f"id-token appears in job {job_name}", job.line)
         if job_name == "build":
             for word in BUILD_FORBIDDEN:
                 if word in text:
                     fail(f"job build must not use {word}", job.line)
-        if job_name == "publish":
-            cond = keys.get("if")
-            if cond is None or cond.value != "vars.ADB_PUBLISH == 'acr'":
-                fail("job publish must run only if vars.ADB_PUBLISH == 'acr'", job.line)
 
         job_steps = steps(job)
-        if not job_steps or not is_input_check(job_steps[0]):
-            fail(f"job {job_name} must start with the input check step", job.line)
+        if job_name == "fetch" and not (job_steps and is_input_check(job_steps[0])):
+            fail("job fetch must start with the input check step", job.line)
         for step in job_steps:
             step_keys = {n.key: n for n in children(step, step[0].indent)}
             uses = step_keys["uses"].value if "uses" in step_keys else ""
@@ -388,14 +377,8 @@ def is_input_check(step: list[Line]) -> bool:
 
 
 def section(source: str, job: str) -> tuple[int, int]:
-    start = source.index(f"\n  {job}:\n")
-    following = [
-        source.find(f"\n  {other}:\n", start + 1)
-        for other in ("fetch", "build", "publish")
-        if other != job
-    ]
-    ends = [i for i in following if i > start]
-    return start, min(ends) if ends else len(source)
+    build = source.index("\n  build:\n")
+    return (source.index("\n  fetch:\n"), build) if job == "fetch" else (build, len(source))
 
 
 def mutate(source: str, old: str, new: str, job: str | None = None) -> str:
@@ -417,7 +400,6 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
     up = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
     down = "37930b1c2abaa49bbe596cd826c3c89aef350131"
     build_first = "      - name: Download the recipe\n"
-    publish_first = "      - name: Download the image\n"
     t = "timeout-minutes: 30\n"
     return [
         (
@@ -471,14 +453,9 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "`secrets` appears in job build",
         ),
         (
-            "secrets: inherit on publish",
-            mutate(
-                src,
-                "    timeout-minutes: 15\n",
-                "    timeout-minutes: 15\n    secrets: inherit\n",
-                "publish",
-            ),
-            "`secrets` appears in job publish",
+            "secrets: inherit on build",
+            mutate(src, "    " + t, f"    {t}    secrets: inherit\n", "build"),
+            "`secrets` appears in job build",
         ),
         (
             "job-level reusable workflow",
@@ -491,13 +468,8 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "must not set `uses`",
         ),
         (
-            "job environment on publish",
-            mutate(
-                src,
-                "    timeout-minutes: 15\n",
-                "    timeout-minutes: 15\n    environment: prod\n",
-                "publish",
-            ),
+            "job environment on build",
+            mutate(src, "    " + t, f"    {t}    environment: prod\n", "build"),
             "must not set `environment`",
         ),
         (
@@ -519,13 +491,9 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "flow-style with",
             mutate(
                 src,
-                "        with:\n          name: image-" + R + "\n",
-                "        with: { name: source-"
-                + R
-                + ", path: x }\n        x:\n          name: image-"
-                + R
-                + "\n",
-                "publish",
+                f"        with:\n          name: recipe-{R}\n",
+                f"        with: {{ name: image-{R} }}\n        x:\n",
+                "build",
             ),
             "flow-style",
         ),
@@ -542,42 +510,32 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "must run on",
         ),
         (
-            "runs-on list for publish",
+            "runs-on list for build",
             mutate(
                 src,
                 "    runs-on: ubuntu-24.04",
                 "    runs-on:\n      - ubuntu-24.04\n      - large",
-                "publish",
+                "build",
             ),
             "must run on",
         ),
         (
-            "publish without input check",
-            mutate(src, check_step, "", "publish"),
+            "no input check",
+            mutate(src, check_step, "", "fetch"),
             "must start with the input check",
         ),
         (
             "input check missing a pattern",
-            mutate(src, "          " + INPUT_TESTS[3] + "\n", "", "build"),
+            mutate(src, "          " + INPUT_TESTS[3] + "\n", "", "fetch"),
             "must start with the input check",
         ),
         (
-            "publish downloads the source",
-            mutate(src, f"name: image-{R}", f"name: source-{R}", "publish"),
-            "names 'source-",
-        ),
-        (
-            "publish downloads the recipe",
-            mutate(src, f"name: image-{R}", f"name: recipe-{R}", "publish"),
-            "names 'recipe-",
-        ),
-        (
-            "publish downloads by pattern",
+            "build downloads by pattern",
             mutate(
                 src,
-                f"          name: image-{R}\n",
+                f"          name: recipe-{R}\n",
                 "          pattern: '*'\n",
-                "publish",
+                "build",
             ),
             "must not set `pattern`",
         ),
@@ -585,9 +543,9 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "download from another run",
             mutate(
                 src,
-                f"          name: image-{R}\n",
-                f"          name: image-{R}\n          run-id: '1'\n",
-                "publish",
+                f"          name: recipe-{R}\n",
+                f"          name: recipe-{R}\n          run-id: '1'\n",
+                "build",
             ),
             "must not set `run-id`",
         ),
@@ -625,16 +583,6 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
                 "build",
             ),
             "job build must not use actions/checkout",
-        ),
-        (
-            "publish checks out",
-            mutate(
-                src,
-                publish_first,
-                f"      - uses: actions/checkout@{pin}\n" + publish_first,
-                "publish",
-            ),
-            "job publish must not use actions/checkout",
         ),
         (
             "id-token on fetch",
@@ -719,9 +667,25 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "top-level permissions",
         ),
         (
-            "publish without its condition",
-            mutate(src, "    if: vars.ADB_PUBLISH == 'acr'\n", "", "publish"),
-            "only if vars.ADB_PUBLISH",
+            "build does not wait for fetch",
+            mutate(src, "    needs: fetch\n", "", "build"),
+            "job build must need `fetch`",
+        ),
+        (
+            "build runs whatever fetch did",
+            mutate(
+                src,
+                "    needs: fetch\n",
+                "    needs: fetch\n    if: always()\n",
+                "build",
+            ),
+            "must not set `if`",
+        ),
+        (
+            "a publishing job",
+            src
+            + "\n  publish:\n    needs: build\n    runs-on: ubuntu-24.04\n    permissions:\n      id-token: write\n    steps:\n      - run: az acr login\n",
+            "id-token appears in job publish",
         ),
         (
             "push trigger",

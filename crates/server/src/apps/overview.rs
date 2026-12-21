@@ -257,25 +257,19 @@ pub fn describe(
             .map(|(commit, _)| commit.clone())
             .unwrap_or_default();
         format!(
-            "Production went back to release {r}, but the draft has newer work. Ask whether to keep working on the newer draft, or to start from release {r} with `agent-devbox app restore {slug} {commit}`.",
+            "Production went back to release {r}, but the draft did not. Ask whether to keep working on the draft as it is, or to start from release {r} with `agent-devbox app restore {slug} {commit}`.",
             r = prompt.release,
             slug = app.slug,
         )
     } else if draft_moved && running {
-        format!(
-            "Sync the open workspace with the saved draft before editing: `agent-devbox app sync {slug}` (the sync tool). If the workspace has unsaved edits, ask which to keep first.",
-            slug = app.slug,
-        )
+        "Load the saved draft into the open workspace with `sync` before editing. If the workspace has unsaved edits, ask which to keep first.".to_string()
     } else if let Some(pending) = overview.pending_confirmations.first() {
         format!(
             "Ask the person who must confirm to open {} and decide: {}",
             pending.url, pending.summary
         )
     } else if !running || app.live_session(now).is_none() {
-        format!(
-            "Open it for editing with `agent-devbox app open {}`.",
-            app.slug
-        )
+        "Open it for editing with `app_open`.".to_string()
     } else {
         "Keep editing in the open workspace and save when a change works.".to_string()
     };

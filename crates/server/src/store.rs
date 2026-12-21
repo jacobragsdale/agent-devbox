@@ -1,16 +1,11 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use agent_devbox_protocol::{
     compute_heartbeat_stop_at, is_valid_workspace_id, DiskState, LeaseWindow, QuotaSummary,
     WorkspaceDesiredState,
 };
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use thiserror::Error;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -62,21 +57,6 @@ pub struct WorkspaceRecord {
 impl WorkspaceRecord {
     pub fn is_held(&self) -> bool {
         self.held_until.is_some()
-    }
-}
-
-/// Disk state after a stop that carries no helper report. `clean` survives only a stop
-/// where nothing could have changed since the clean report, i.e. one of a workspace that
-/// was not running. `dirty` stays `dirty`: it says more than `unknown`.
-pub fn disk_state_after_unreported_stop(ws: &WorkspaceRecord) -> Option<DiskState> {
-    if ws.app_id.is_none() {
-        return ws.disk_state;
-    }
-    match (ws.desired_state, ws.disk_state) {
-        (_, Some(DiskState::Dirty)) => Some(DiskState::Dirty),
-        (WorkspaceDesiredState::Running, _) => Some(DiskState::Unknown),
-        (_, None) => Some(DiskState::Unknown),
-        (_, state) => state,
     }
 }
 
@@ -183,126 +163,6 @@ pub fn generate_workspace_id() -> String {
     id
 }
 
-#[async_trait]
-pub trait Store: Send + Sync {
-    async fn upgrade_workspace(
-        &self,
-        previous: &WorkspaceRecord,
-        digest: &str,
-    ) -> Result<WorkspaceRecord, StoreError>;
-    async fn create_workspace_with_quota(
-        &self,
-        input: NewWorkspaceInput,
-        max_running_per_user: u32,
-        max_total_per_user: u32,
-    ) -> Result<WorkspaceRecord, StoreError>;
-
-    async fn get_workspace_by_id(&self, id: &str) -> Result<Option<WorkspaceRecord>, StoreError>;
-
-    async fn get_workspace_for_owner(
-        &self,
-        owner_id: &str,
-        id_or_name: &str,
-    ) -> Result<Option<WorkspaceRecord>, StoreError>;
-
-    async fn list_workspaces_for_owner(
-        &self,
-        owner_id: &str,
-    ) -> Result<Vec<WorkspaceRecord>, StoreError>;
-
-    async fn list_active_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError>;
-
-    async fn quota_for_owner(
-        &self,
-        owner_id: &str,
-        max_running_per_user: u32,
-        max_total_per_user: u32,
-    ) -> Result<QuotaSummary, StoreError>;
-
-    /// Atomically transitions a stopped workspace to `running` (incrementing `generation`)
-    /// if the user has available running quota.
-    async fn set_workspace_running(
-        &self,
-        id: &str,
-        owner_id: &str,
-        lease: LeaseWindow,
-        max_running_per_user: u32,
-    ) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Stops a workspace that carries no helper report. An app workspace that was
-    /// running ends `unknown` unless it was `dirty` ([`disk_state_after_unreported_stop`]).
-    async fn set_workspace_stopped(&self, id: &str) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Stops a workspace whose helper reported the state of its disk at the stop.
-    async fn set_workspace_stopped_reported(
-        &self,
-        id: &str,
-        disk_state: DiskState,
-    ) -> Result<WorkspaceRecord, StoreError>;
-
-    async fn set_workspace_deleted(&self, id: &str) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Records the disk state a save reported for a running app workspace.
-    async fn set_disk_state(&self, id: &str, disk_state: DiskState) -> Result<(), StoreError>;
-
-    /// Stops the workspace as [`Store::set_workspace_stopped`] does and holds its disk
-    /// until `held_until`.
-    async fn hold_workspace(
-        &self,
-        id: &str,
-        held_until: DateTime<Utc>,
-        reason: &str,
-        now: DateTime<Utc>,
-    ) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Moves the disposal date of a held disk.
-    async fn extend_hold(
-        &self,
-        id: &str,
-        held_until: DateTime<Utc>,
-    ) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Hands a held disk back to its owner as a stopped workspace. When the owner has
-    /// another live workspace of the same name, the returned one is renamed
-    /// `<name>-<id>` so both stay addressable.
-    async fn return_held(&self, id: &str) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Every held, not yet deleted disk (of one app when `app_id` is given), soonest
-    /// disposal first.
-    async fn list_held_workspaces(
-        &self,
-        app_id: Option<&str>,
-    ) -> Result<Vec<WorkspaceRecord>, StoreError>;
-
-    /// The app's current workspace: the newest one that is neither deleted nor held.
-    async fn get_app_workspace(&self, app_id: &str) -> Result<Option<WorkspaceRecord>, StoreError>;
-
-    async fn update_lease(
-        &self,
-        id: &str,
-        stop_at: DateTime<Utc>,
-        hard_end: DateTime<Utc>,
-    ) -> Result<WorkspaceRecord, StoreError>;
-
-    /// Extends `stop_at` on an active tunnel heartbeat only when the workspace is
-    /// still `running` and matches `generation`.
-    async fn heartbeat_extend(
-        &self,
-        id: &str,
-        generation: u64,
-        now: DateTime<Utc>,
-        extension_minutes: u32,
-    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, StoreError>;
-
-    async fn get_host_key(&self, workspace_id: &str) -> Result<Option<HostKeyRecord>, StoreError>;
-
-    async fn store_host_key(&self, record: HostKeyRecord) -> Result<(), StoreError>;
-
-    async fn record_audit(&self, event: AuditEventRecord) -> Result<(), StoreError>;
-
-    async fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRecord>, StoreError>;
-}
-
 fn state_to_str(state: WorkspaceDesiredState) -> &'static str {
     match state {
         WorkspaceDesiredState::Running => "running",
@@ -322,476 +182,13 @@ fn str_to_state(raw: &str) -> Result<WorkspaceDesiredState, StoreError> {
     }
 }
 
-#[derive(Default, Clone)]
-struct MemoryData {
-    workspaces: HashMap<String, WorkspaceRecord>,
-    host_keys: HashMap<String, HostKeyRecord>,
-    audit_events: Vec<AuditEventRecord>,
-}
-
-/// Thread-safe in-memory `Store` for fast tests and local development without PostgreSQL.
-#[derive(Clone, Default)]
-pub struct MemoryStore {
-    inner: Arc<RwLock<MemoryData>>,
-}
-
-/// A copy of every record of a [`MemoryStore`], for backup-and-restore drills.
-#[derive(Clone)]
-pub struct MemoryStoreSnapshot(MemoryData);
-
-impl MemoryStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Copies every record, as a backup would.
-    pub async fn snapshot(&self) -> MemoryStoreSnapshot {
-        MemoryStoreSnapshot(self.inner.read().await.clone())
-    }
-
-    /// Replaces every record with a snapshot, as restoring a backup would.
-    pub async fn restore(&self, snapshot: MemoryStoreSnapshot) {
-        *self.inner.write().await = snapshot.0;
-    }
-}
-
-#[async_trait]
-impl Store for MemoryStore {
-    async fn upgrade_workspace(
-        &self,
-        previous: &WorkspaceRecord,
-        digest: &str,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data
-            .workspaces
-            .get_mut(&previous.id)
-            .ok_or(StoreError::NotFound)?;
-        if ws.generation != previous.generation
-            || ws.desired_state != previous.desired_state
-            || ws.desired_state == WorkspaceDesiredState::Deleted
-        {
-            return Err(StoreError::Conflict(
-                "workspace changed during upgrade".into(),
-            ));
-        }
-        ws.generation += 1;
-        ws.pinned_digest = digest.to_owned();
-        Ok(ws.clone())
-    }
-
-    async fn create_workspace_with_quota(
-        &self,
-        input: NewWorkspaceInput,
-        max_running_per_user: u32,
-        max_total_per_user: u32,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-
-        let mut running = 0u32;
-        let mut total = 0u32;
-        for ws in data.workspaces.values() {
-            if ws.owner_id == input.owner_id
-                && ws.desired_state != WorkspaceDesiredState::Deleted
-                && !ws.is_held()
-            {
-                total += 1;
-                if ws.slug == input.slug {
-                    return Err(StoreError::Conflict(format!(
-                        "workspace `{}` already exists",
-                        input.slug
-                    )));
-                }
-                if ws.desired_state == WorkspaceDesiredState::Running {
-                    running += 1;
-                }
-            }
-        }
-
-        if total >= max_total_per_user {
-            return Err(StoreError::QuotaExceeded(format!(
-                "total workspace limit reached ({total}/{max_total_per_user})"
-            )));
-        }
-        if running >= max_running_per_user {
-            return Err(StoreError::QuotaExceeded(format!(
-                "running workspace limit reached ({running}/{max_running_per_user})"
-            )));
-        }
-
-        let record = WorkspaceRecord {
-            id: input.id.clone(),
-            slug: input.slug,
-            owner_id: input.owner_id,
-            owner_upn: input.owner_upn,
-            env_id: input.env_id,
-            namespace: input.namespace,
-            pinned_digest: input.pinned_digest,
-            repo_provider_id: input.repo_provider_id,
-            repo_url: input.repo_url,
-            generation: 1,
-            desired_state: WorkspaceDesiredState::Running,
-            started_at: Some(input.lease.started_at),
-            stop_at: Some(input.lease.stop_at),
-            hard_end: Some(input.lease.hard_end),
-            created_at: Utc::now(),
-            disk_state: input.app_id.as_ref().map(|_| DiskState::Clean),
-            app_id: input.app_id,
-            held_until: None,
-            held_reason: None,
-            held_at: None,
-        };
-
-        data.workspaces.insert(input.id.clone(), record.clone());
-        data.host_keys.insert(
-            input.id.clone(),
-            HostKeyRecord {
-                workspace_id: input.id,
-                host_pubkey: input.host_pubkey,
-                secret_name: input.secret_name,
-            },
-        );
-        Ok(record)
-    }
-
-    async fn get_workspace_by_id(&self, id: &str) -> Result<Option<WorkspaceRecord>, StoreError> {
-        let data = self.inner.read().await;
-        Ok(data
-            .workspaces
-            .get(id)
-            .filter(|w| w.desired_state != WorkspaceDesiredState::Deleted)
-            .cloned())
-    }
-
-    async fn get_workspace_for_owner(
-        &self,
-        owner_id: &str,
-        id_or_name: &str,
-    ) -> Result<Option<WorkspaceRecord>, StoreError> {
-        let data = self.inner.read().await;
-        // A held disk shares its name with the app's next workspace; the live one wins.
-        let found = data
-            .workspaces
-            .values()
-            .filter(|w| {
-                w.owner_id == owner_id
-                    && w.desired_state != WorkspaceDesiredState::Deleted
-                    && (w.id == id_or_name || w.slug == id_or_name)
-            })
-            .min_by_key(|w| (w.is_held(), std::cmp::Reverse(w.created_at)));
-        Ok(found.cloned())
-    }
-
-    async fn list_workspaces_for_owner(
-        &self,
-        owner_id: &str,
-    ) -> Result<Vec<WorkspaceRecord>, StoreError> {
-        let data = self.inner.read().await;
-        let mut items: Vec<_> = data
-            .workspaces
-            .values()
-            .filter(|w| w.owner_id == owner_id && w.desired_state != WorkspaceDesiredState::Deleted)
-            .cloned()
-            .collect();
-        items.sort_by_key(|a| a.created_at);
-        Ok(items)
-    }
-
-    async fn list_active_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
-        let data = self.inner.read().await;
-        Ok(data
-            .workspaces
-            .values()
-            .filter(|w| w.desired_state == WorkspaceDesiredState::Running)
-            .cloned()
-            .collect())
-    }
-
-    async fn quota_for_owner(
-        &self,
-        owner_id: &str,
-        max_running_per_user: u32,
-        max_total_per_user: u32,
-    ) -> Result<QuotaSummary, StoreError> {
-        let data = self.inner.read().await;
-        let mut running = 0u32;
-        let mut total = 0u32;
-        for ws in data.workspaces.values() {
-            if ws.owner_id == owner_id
-                && ws.desired_state != WorkspaceDesiredState::Deleted
-                && !ws.is_held()
-            {
-                total += 1;
-                if ws.desired_state == WorkspaceDesiredState::Running {
-                    running += 1;
-                }
-            }
-        }
-        Ok(QuotaSummary {
-            running_workspaces: running,
-            max_running_workspaces: max_running_per_user,
-            total_workspaces: total,
-            max_total_workspaces: max_total_per_user,
-        })
-    }
-
-    async fn set_workspace_running(
-        &self,
-        id: &str,
-        owner_id: &str,
-        lease: LeaseWindow,
-        max_running_per_user: u32,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let current = data.workspaces.get(id).ok_or(StoreError::NotFound)?;
-        if current.is_held() {
-            return Err(StoreError::Conflict(HELD_CONFLICT.into()));
-        }
-        let already_running = current.desired_state == WorkspaceDesiredState::Running;
-
-        if !already_running {
-            let running = data
-                .workspaces
-                .values()
-                .filter(|w| {
-                    w.owner_id == owner_id && w.desired_state == WorkspaceDesiredState::Running
-                })
-                .count() as u32;
-            if running >= max_running_per_user {
-                return Err(StoreError::QuotaExceeded(format!(
-                    "running workspace limit reached ({running}/{max_running_per_user})"
-                )));
-            }
-        }
-
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if ws.desired_state == WorkspaceDesiredState::Deleted {
-            return Err(StoreError::NotFound);
-        }
-        ws.desired_state = WorkspaceDesiredState::Running;
-        ws.generation += 1;
-        ws.started_at = Some(lease.started_at);
-        ws.stop_at = Some(lease.stop_at);
-        ws.hard_end = Some(lease.hard_end);
-        Ok(ws.clone())
-    }
-
-    async fn set_workspace_stopped(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if ws.desired_state == WorkspaceDesiredState::Deleted {
-            return Err(StoreError::NotFound);
-        }
-        ws.disk_state = disk_state_after_unreported_stop(ws);
-        ws.desired_state = WorkspaceDesiredState::Stopped;
-        ws.stop_at = None;
-        ws.hard_end = None;
-        Ok(ws.clone())
-    }
-
-    async fn set_workspace_stopped_reported(
-        &self,
-        id: &str,
-        disk_state: DiskState,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if ws.desired_state == WorkspaceDesiredState::Deleted {
-            return Err(StoreError::NotFound);
-        }
-        ws.disk_state = Some(disk_state);
-        ws.desired_state = WorkspaceDesiredState::Stopped;
-        ws.stop_at = None;
-        ws.hard_end = None;
-        Ok(ws.clone())
-    }
-
-    async fn set_disk_state(&self, id: &str, disk_state: DiskState) -> Result<(), StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if ws.desired_state == WorkspaceDesiredState::Deleted {
-            return Err(StoreError::NotFound);
-        }
-        ws.disk_state = Some(disk_state);
-        Ok(())
-    }
-
-    async fn hold_workspace(
-        &self,
-        id: &str,
-        held_until: DateTime<Utc>,
-        reason: &str,
-        now: DateTime<Utc>,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if ws.desired_state == WorkspaceDesiredState::Deleted {
-            return Err(StoreError::NotFound);
-        }
-        ws.disk_state = disk_state_after_unreported_stop(ws);
-        ws.desired_state = WorkspaceDesiredState::Stopped;
-        ws.stop_at = None;
-        ws.hard_end = None;
-        ws.held_until = Some(held_until);
-        ws.held_reason = Some(reason.to_string());
-        ws.held_at = Some(now);
-        Ok(ws.clone())
-    }
-
-    async fn extend_hold(
-        &self,
-        id: &str,
-        held_until: DateTime<Utc>,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data
-            .workspaces
-            .get_mut(id)
-            .filter(|w| w.desired_state != WorkspaceDesiredState::Deleted && w.is_held())
-            .ok_or(StoreError::NotFound)?;
-        ws.held_until = Some(held_until);
-        Ok(ws.clone())
-    }
-
-    async fn return_held(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data
-            .workspaces
-            .get(id)
-            .filter(|w| w.desired_state != WorkspaceDesiredState::Deleted && w.is_held())
-            .cloned()
-            .ok_or(StoreError::NotFound)?;
-        let name_taken = data.workspaces.values().any(|w| {
-            w.id != ws.id
-                && w.owner_id == ws.owner_id
-                && w.slug == ws.slug
-                && w.desired_state != WorkspaceDesiredState::Deleted
-                && !w.is_held()
-        });
-        let entry = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if name_taken {
-            entry.slug = returned_workspace_name(&ws.slug, &ws.id);
-        }
-        entry.held_until = None;
-        entry.held_reason = None;
-        entry.held_at = None;
-        Ok(entry.clone())
-    }
-
-    async fn list_held_workspaces(
-        &self,
-        app_id: Option<&str>,
-    ) -> Result<Vec<WorkspaceRecord>, StoreError> {
-        let data = self.inner.read().await;
-        let mut items: Vec<_> = data
-            .workspaces
-            .values()
-            .filter(|w| {
-                w.is_held()
-                    && w.desired_state != WorkspaceDesiredState::Deleted
-                    && app_id.is_none_or(|a| w.app_id.as_deref() == Some(a))
-            })
-            .cloned()
-            .collect();
-        items.sort_by_key(|w| (w.held_until, w.created_at));
-        Ok(items)
-    }
-
-    async fn get_app_workspace(&self, app_id: &str) -> Result<Option<WorkspaceRecord>, StoreError> {
-        let data = self.inner.read().await;
-        Ok(data
-            .workspaces
-            .values()
-            .filter(|w| {
-                w.app_id.as_deref() == Some(app_id)
-                    && w.desired_state != WorkspaceDesiredState::Deleted
-                    && !w.is_held()
-            })
-            .max_by_key(|w| w.created_at)
-            .cloned())
-    }
-
-    async fn set_workspace_deleted(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        ws.desired_state = WorkspaceDesiredState::Deleted;
-        ws.stop_at = None;
-        ws.hard_end = None;
-        Ok(ws.clone())
-    }
-
-    async fn update_lease(
-        &self,
-        id: &str,
-        stop_at: DateTime<Utc>,
-        hard_end: DateTime<Utc>,
-    ) -> Result<WorkspaceRecord, StoreError> {
-        let mut data = self.inner.write().await;
-        let ws = data.workspaces.get_mut(id).ok_or(StoreError::NotFound)?;
-        if ws.desired_state != WorkspaceDesiredState::Running {
-            return Err(StoreError::Conflict("workspace is not running".to_string()));
-        }
-        ws.stop_at = Some(stop_at);
-        ws.hard_end = Some(hard_end);
-        Ok(ws.clone())
-    }
-
-    async fn heartbeat_extend(
-        &self,
-        id: &str,
-        generation: u64,
-        now: DateTime<Utc>,
-        extension_minutes: u32,
-    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, StoreError> {
-        let mut data = self.inner.write().await;
-        let Some(ws) = data.workspaces.get_mut(id) else {
-            return Ok(None);
-        };
-        if ws.desired_state != WorkspaceDesiredState::Running || ws.generation != generation {
-            return Ok(None);
-        }
-        let (Some(stop_at), Some(hard_end)) = (ws.stop_at, ws.hard_end) else {
-            return Ok(None);
-        };
-        if now > hard_end || now > stop_at {
-            return Ok(None);
-        }
-        let new_stop = compute_heartbeat_stop_at(now, stop_at, hard_end, extension_minutes);
-        ws.stop_at = Some(new_stop);
-        Ok(Some((new_stop, hard_end)))
-    }
-
-    async fn get_host_key(&self, workspace_id: &str) -> Result<Option<HostKeyRecord>, StoreError> {
-        let data = self.inner.read().await;
-        Ok(data.host_keys.get(workspace_id).cloned())
-    }
-
-    async fn store_host_key(&self, record: HostKeyRecord) -> Result<(), StoreError> {
-        let mut data = self.inner.write().await;
-        data.host_keys.insert(record.workspace_id.clone(), record);
-        Ok(())
-    }
-
-    async fn record_audit(&self, event: AuditEventRecord) -> Result<(), StoreError> {
-        let mut data = self.inner.write().await;
-        data.audit_events.push(event);
-        Ok(())
-    }
-
-    async fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRecord>, StoreError> {
-        let data = self.inner.read().await;
-        let start = data.audit_events.len().saturating_sub(limit);
-        Ok(data.audit_events[start..].to_vec())
-    }
-}
-
 /// PostgreSQL-backed `Store` using runtime queries (no compile-time `query!` macros).
 #[derive(Clone)]
-pub struct PgStore {
+pub struct Store {
     pool: PgPool,
 }
 
-impl PgStore {
+impl Store {
     pub async fn connect_and_migrate(database_url: &str) -> Result<Self, StoreError> {
         let pool = PgPool::connect(database_url).await?;
         let store = Self { pool };
@@ -906,16 +303,18 @@ fn row_to_workspace(row: &sqlx::postgres::PgRow) -> Result<WorkspaceRecord, Stor
 
 const WS_SELECT_COLS: &str = "id, slug, owner_id, owner_upn, env_id, namespace, pinned_digest, repo_provider_id, repo_url, generation, desired_state, started_at, stop_at, hard_end, created_at, app_id, disk_state, held_until, held_reason, held_at";
 
-/// SQL twin of [`disk_state_after_unreported_stop`]. `SET` expressions read the old row.
+/// Disk state after a stop that carries no helper report. `clean` survives only a stop
+/// where nothing could have changed since the clean report, i.e. one of a workspace that
+/// was not running. `dirty` stays `dirty`: it says more than `unknown`. `SET` expressions
+/// read the old row.
 const UNREPORTED_STOP_DISK_STATE: &str = "CASE \
     WHEN app_id IS NULL THEN disk_state \
     WHEN disk_state = 'dirty' THEN 'dirty' \
     WHEN desired_state = 'running' OR disk_state IS NULL THEN 'unknown' \
     ELSE disk_state END";
 
-#[async_trait]
-impl Store for PgStore {
-    async fn upgrade_workspace(
+impl Store {
+    pub async fn upgrade_workspace(
         &self,
         previous: &WorkspaceRecord,
         digest: &str,
@@ -936,7 +335,7 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn create_workspace_with_quota(
+    pub async fn create_workspace_with_quota(
         &self,
         input: NewWorkspaceInput,
         max_running_per_user: u32,
@@ -1027,7 +426,10 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn get_workspace_by_id(&self, id: &str) -> Result<Option<WorkspaceRecord>, StoreError> {
+    pub async fn get_workspace_by_id(
+        &self,
+        id: &str,
+    ) -> Result<Option<WorkspaceRecord>, StoreError> {
         let sql = format!(
             "SELECT {WS_SELECT_COLS} FROM workspaces WHERE id = $1 AND desired_state <> 'deleted'"
         );
@@ -1038,7 +440,7 @@ impl Store for PgStore {
         row.as_ref().map(row_to_workspace).transpose()
     }
 
-    async fn get_workspace_for_owner(
+    pub async fn get_workspace_for_owner(
         &self,
         owner_id: &str,
         id_or_name: &str,
@@ -1057,7 +459,7 @@ impl Store for PgStore {
         row.as_ref().map(row_to_workspace).transpose()
     }
 
-    async fn list_workspaces_for_owner(
+    pub async fn list_workspaces_for_owner(
         &self,
         owner_id: &str,
     ) -> Result<Vec<WorkspaceRecord>, StoreError> {
@@ -1073,14 +475,14 @@ impl Store for PgStore {
         rows.iter().map(row_to_workspace).collect()
     }
 
-    async fn list_active_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
+    pub async fn list_active_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
         let sql =
             format!("SELECT {WS_SELECT_COLS} FROM workspaces WHERE desired_state = 'running'");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         rows.iter().map(row_to_workspace).collect()
     }
 
-    async fn quota_for_owner(
+    pub async fn quota_for_owner(
         &self,
         owner_id: &str,
         max_running_per_user: u32,
@@ -1105,37 +507,44 @@ impl Store for PgStore {
         })
     }
 
-    async fn set_workspace_running(
+    /// Marks `ws` running under a new generation if its owner has running quota left. When
+    /// another request started it since it was read, returns that start and `false`.
+    /// `new_host_key` replaces the public host key.
+    pub async fn set_workspace_running(
         &self,
-        id: &str,
-        owner_id: &str,
+        ws: &WorkspaceRecord,
         lease: LeaseWindow,
+        new_host_key: Option<&str>,
         max_running_per_user: u32,
-    ) -> Result<WorkspaceRecord, StoreError> {
+    ) -> Result<(WorkspaceRecord, bool), StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(owner_id)
+            .bind(&ws.owner_id)
             .execute(&mut *tx)
             .await?;
 
-        let cur = sqlx::query(
-            "SELECT desired_state, held_until FROM workspaces WHERE id = $1 AND desired_state <> 'deleted' FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        let cur_state: String = cur.try_get("desired_state")?;
-        let held_until: Option<DateTime<Utc>> = cur.try_get("held_until")?;
-        if held_until.is_some() {
+        let sql = format!(
+            "SELECT {WS_SELECT_COLS} FROM workspaces WHERE id = $1 AND desired_state <> 'deleted' FOR UPDATE"
+        );
+        let row = sqlx::query(&sql)
+            .bind(&ws.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let cur = row_to_workspace(&row)?;
+        if cur.is_held() {
             return Err(StoreError::Conflict(HELD_CONFLICT.into()));
         }
+        let running = cur.desired_state == WorkspaceDesiredState::Running;
+        if running && cur.generation != ws.generation {
+            return Ok((cur, false));
+        }
 
-        if cur_state != state_to_str(WorkspaceDesiredState::Running) {
+        if !running {
             let counts = sqlx::query(
                 "SELECT COUNT(*) AS running_count FROM workspaces WHERE owner_id = $1 AND desired_state = 'running'",
             )
-            .bind(owner_id)
+            .bind(&ws.owner_id)
             .fetch_one(&mut *tx)
             .await?;
             let running: i64 = counts.try_get("running_count")?;
@@ -1153,53 +562,49 @@ impl Store for PgStore {
              RETURNING {WS_SELECT_COLS}"
         );
         let row = sqlx::query(&sql)
-            .bind(id)
+            .bind(&ws.id)
             .bind(lease.started_at)
             .bind(lease.stop_at)
             .bind(lease.hard_end)
             .fetch_one(&mut *tx)
             .await?;
+        if let Some(key) = new_host_key {
+            sqlx::query("UPDATE workspace_host_keys SET host_pubkey = $2 WHERE workspace_id = $1")
+                .bind(&ws.id)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
-        row_to_workspace(&row)
+        Ok((row_to_workspace(&row)?, true))
     }
 
-    async fn set_workspace_stopped(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
-        let sql = format!(
-            "UPDATE workspaces \
-             SET desired_state = 'stopped', stop_at = NULL, hard_end = NULL, \
-                 disk_state = {UNREPORTED_STOP_DISK_STATE} \
-             WHERE id = $1 AND desired_state <> 'deleted' \
-             RETURNING {WS_SELECT_COLS}"
-        );
-        let row = sqlx::query(&sql)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(StoreError::NotFound)?;
-        row_to_workspace(&row)
-    }
-
-    async fn set_workspace_stopped_reported(
+    /// Stops `ws` unless it was started again since it was read. Without a reported `disk`
+    /// state, an app workspace that was running ends `unknown` unless it was `dirty`.
+    pub async fn set_workspace_stopped(
         &self,
-        id: &str,
-        disk_state: DiskState,
+        ws: &WorkspaceRecord,
+        disk: Option<DiskState>,
     ) -> Result<WorkspaceRecord, StoreError> {
         let sql = format!(
             "UPDATE workspaces \
-             SET desired_state = 'stopped', stop_at = NULL, hard_end = NULL, disk_state = $2 \
-             WHERE id = $1 AND desired_state <> 'deleted' \
+             SET desired_state = 'stopped', stop_at = NULL, hard_end = NULL, \
+                 disk_state = COALESCE($3, {UNREPORTED_STOP_DISK_STATE}) \
+             WHERE id = $1 AND generation = $2 AND desired_state <> 'deleted' \
              RETURNING {WS_SELECT_COLS}"
         );
         let row = sqlx::query(&sql)
-            .bind(id)
-            .bind(disk_state_to_str(disk_state))
+            .bind(&ws.id)
+            .bind(ws.generation as i64)
+            .bind(disk.map(disk_state_to_str))
             .fetch_optional(&self.pool)
             .await?
-            .ok_or(StoreError::NotFound)?;
+            .ok_or_else(|| StoreError::Conflict("the workspace changed while stopping".into()))?;
         row_to_workspace(&row)
     }
 
-    async fn set_disk_state(&self, id: &str, disk_state: DiskState) -> Result<(), StoreError> {
+    /// Records the disk state a save reported for a running app workspace.
+    pub async fn set_disk_state(&self, id: &str, disk_state: DiskState) -> Result<(), StoreError> {
         let done = sqlx::query(
             "UPDATE workspaces SET disk_state = $2 WHERE id = $1 AND desired_state <> 'deleted'",
         )
@@ -1213,7 +618,9 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn hold_workspace(
+    /// Stops the workspace as [`Store::set_workspace_stopped`] does and holds its disk
+    /// until `held_until`.
+    pub async fn hold_workspace(
         &self,
         id: &str,
         held_until: DateTime<Utc>,
@@ -1239,7 +646,8 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn extend_hold(
+    /// Moves the disposal date of a held disk.
+    pub async fn extend_hold(
         &self,
         id: &str,
         held_until: DateTime<Utc>,
@@ -1258,7 +666,10 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn return_held(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
+    /// Hands a held disk back to its owner as a stopped workspace. When the owner has
+    /// another live workspace of the same name, the returned one is renamed
+    /// `<name>-<id>` so both stay addressable.
+    pub async fn return_held(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "SELECT owner_id, slug FROM workspaces \
@@ -1302,7 +713,9 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn list_held_workspaces(
+    /// Every held, not yet deleted disk (of one app when `app_id` is given), soonest
+    /// disposal first.
+    pub async fn list_held_workspaces(
         &self,
         app_id: Option<&str>,
     ) -> Result<Vec<WorkspaceRecord>, StoreError> {
@@ -1316,7 +729,11 @@ impl Store for PgStore {
         rows.iter().map(row_to_workspace).collect()
     }
 
-    async fn get_app_workspace(&self, app_id: &str) -> Result<Option<WorkspaceRecord>, StoreError> {
+    /// The app's current workspace: the newest one that is neither deleted nor held.
+    pub async fn get_app_workspace(
+        &self,
+        app_id: &str,
+    ) -> Result<Option<WorkspaceRecord>, StoreError> {
         let sql = format!(
             "SELECT {WS_SELECT_COLS} FROM workspaces \
              WHERE app_id = $1 AND desired_state <> 'deleted' AND held_until IS NULL \
@@ -1329,7 +746,7 @@ impl Store for PgStore {
         row.as_ref().map(row_to_workspace).transpose()
     }
 
-    async fn set_workspace_deleted(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
+    pub async fn set_workspace_deleted(&self, id: &str) -> Result<WorkspaceRecord, StoreError> {
         let sql = format!(
             "UPDATE workspaces \
              SET desired_state = 'deleted', stop_at = NULL, hard_end = NULL \
@@ -1344,7 +761,7 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn update_lease(
+    pub async fn update_lease(
         &self,
         id: &str,
         stop_at: DateTime<Utc>,
@@ -1366,7 +783,9 @@ impl Store for PgStore {
         row_to_workspace(&row)
     }
 
-    async fn heartbeat_extend(
+    /// Extends `stop_at` on an active tunnel heartbeat only when the workspace is
+    /// still `running` and matches `generation`.
+    pub async fn heartbeat_extend(
         &self,
         id: &str,
         generation: u64,
@@ -1409,7 +828,10 @@ impl Store for PgStore {
         Ok(Some((new_stop, hard_end)))
     }
 
-    async fn get_host_key(&self, workspace_id: &str) -> Result<Option<HostKeyRecord>, StoreError> {
+    pub async fn get_host_key(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<HostKeyRecord>, StoreError> {
         let row = sqlx::query(
             "SELECT workspace_id, host_pubkey, secret_name FROM workspace_host_keys WHERE workspace_id = $1",
         )
@@ -1427,21 +849,7 @@ impl Store for PgStore {
             .transpose()?)
     }
 
-    async fn store_host_key(&self, record: HostKeyRecord) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO workspace_host_keys (workspace_id, host_pubkey, secret_name) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (workspace_id) DO UPDATE SET host_pubkey = EXCLUDED.host_pubkey, secret_name = EXCLUDED.secret_name",
-        )
-        .bind(&record.workspace_id)
-        .bind(&record.host_pubkey)
-        .bind(&record.secret_name)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn record_audit(&self, event: AuditEventRecord) -> Result<(), StoreError> {
+    pub async fn record_audit(&self, event: AuditEventRecord) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO audit_events (id, actor_id, actor_upn, workspace_id, action, allowed, detail_json, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -1459,7 +867,10 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRecord>, StoreError> {
+    pub async fn list_audit_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AuditEventRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, actor_id, actor_upn, workspace_id, action, allowed, detail_json, created_at \
              FROM audit_events ORDER BY created_at DESC LIMIT $1",

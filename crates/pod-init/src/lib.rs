@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -165,7 +165,7 @@ pub async fn run_init(cfg: &InitConfig) -> Result<InitSummary> {
     // sshd starts sessions with a clean environment. Keep endpoint discovery
     // on the read-only runtime volume, separate from the projected token.
     if let Some(url) = &cfg.api_url {
-        write_file_atomic(&cfg.runtime_dir.join("api_url"), url.as_bytes(), 0o644)?;
+        write_runtime_file(&cfg.runtime_dir.join("api_url"), url.as_bytes())?;
     }
     let mut installed_skills = Vec::new();
     if !cfg.skills.is_empty() {
@@ -377,7 +377,7 @@ pub fn write_sshd_runtime(
 
     let principal = workspace_ssh_principal(workspace_id, generation);
     let principals_path = runtime_dir.join("authorized_principals");
-    write_file_atomic(&principals_path, format!("{principal}\n").as_bytes(), 0o644)?;
+    write_runtime_file(&principals_path, format!("{principal}\n").as_bytes())?;
 
     let sshd_config = render_sshd_config(
         ssh_port,
@@ -388,9 +388,14 @@ pub fn write_sshd_runtime(
         home_dir,
     )?;
     let sshd_config_path = runtime_dir.join("sshd_config");
-    write_file_atomic(&sshd_config_path, sshd_config.as_bytes(), 0o644)?;
+    write_runtime_file(&sshd_config_path, sshd_config.as_bytes())?;
 
     Ok((sshd_config_path, principals_path, principal))
+}
+
+fn write_runtime_file(path: &Path, contents: &[u8]) -> Result<()> {
+    util::write_atomic(path, contents, 0o644, true)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn validate_ssh_user(user: &str) -> Result<()> {
@@ -413,41 +418,6 @@ fn safe_config_path(path: &Path, label: &str) -> Result<String> {
         bail!("{label} contains invalid characters");
     }
     Ok(s.to_string())
-}
-
-fn write_file_atomic(path: &Path, contents: &[u8], _mode: u32) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("path {} has no parent directory", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .with_context(|| format!("path {} has invalid file name", path.display()))?;
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-
-    let mut file = File::create(&tmp_path)
-        .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-    file.write_all(contents)
-        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(_mode))
-            .with_context(|| format!("failed to set permissions on {}", tmp_path.display()))?;
-    }
-
-    fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to rename {} -> {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
-    Ok(())
 }
 
 /// Downloads a skill zip archive from `api_url`, verifies its SHA-256 digest before extracting,

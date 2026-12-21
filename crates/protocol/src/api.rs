@@ -215,6 +215,12 @@ pub struct TunnelTicketResponse {
 pub struct TunnelHeartbeatRequest {
     pub workspace_id: String,
     pub generation: u64,
+    /// Set on the check before a connection is relayed; periodic heartbeats leave it false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connecting: bool,
+    /// The writer session the ticket names, on the check before a connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

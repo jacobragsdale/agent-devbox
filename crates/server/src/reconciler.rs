@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::api_routes::ApiState;
+use crate::apps::disks::{stop_revoked, stop_workspace};
 use crate::auth::{evaluate_access, DirectoryError};
 use crate::store::AuditEventRecord;
 
@@ -26,9 +27,9 @@ pub struct RevocationReport {
 
 /// Runs one lease-reaper + runtime-reconciliation pass at `now`.
 ///
-/// Any running workspace where `now > stop_at` or `now > hard_end` is immediately
-/// marked stopped, revoked on `tunnel`, and scaled to zero on the runtime. Held disks past
-/// their `held_until` are deleted.
+/// Any running workspace where `now > stop_at` or `now > hard_end` is stopped; one that
+/// could not be scaled down stays `running` and is tried again on the next pass. Held
+/// disks past their `held_until` are deleted.
 pub async fn reconcile_once(state: &ApiState, now: DateTime<Utc>) -> ReconcileReport {
     let apps = crate::apps::maintenance::apps_tick(state, now).await;
     if apps != crate::apps::maintenance::AppsTickReport::default() {
@@ -51,10 +52,9 @@ pub async fn reconcile_once(state: &ApiState, now: DateTime<Utc>) -> ReconcileRe
         let expired = ws.stop_at.is_some_and(|s| now > s) || ws.hard_end.is_some_and(|h| now > h);
         if expired {
             tracing::info!(workspace_id = %ws.id, owner = %ws.owner_upn, "reaping expired workspace lease");
-            let _ = state.store.set_workspace_stopped(&ws.id).await;
-            state.notify_tunnel_revoke(&ws.id, "lease expired").await;
-            if let Err(err) = state.runtime.scale_to_zero(&ws).await {
-                tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero failed during reap");
+            if let Err(err) = stop_workspace(state, &ws, "lease expired", None).await {
+                tracing::warn!(workspace_id = %ws.id, error = %err.message, "could not stop an expired workspace; retried on the next pass");
+                continue;
             }
             let _ = state
                 .store
@@ -77,8 +77,8 @@ pub async fn reconcile_once(state: &ApiState, now: DateTime<Utc>) -> ReconcileRe
 /// Runs one live directory revocation sweep bypassing the 60-second request cache.
 ///
 /// On group removal, disabled account, or deleted account:
-/// immediately notifies `tunnel` to sever open WebSockets, scales the pod to `0`,
-/// and marks the workspace stopped.
+/// severs open WebSockets, scales the pod to `0` and marks the workspace stopped. A sweep
+/// that could not scale the pod down tries again on the next pass.
 pub async fn revocation_sweep_once(state: &ApiState) -> RevocationReport {
     let mut report = RevocationReport::default();
     let active = match state.store.list_active_workspaces().await {
@@ -145,12 +145,9 @@ pub async fn revocation_sweep_once(state: &ApiState) -> RevocationReport {
                 "revoking workspace due to directory entitlement change"
             );
             // An app disk that is not known clean is held, never left to a later delete.
-            if let Err(err) = crate::apps::disks::stop_revoked(state, &ws, Utc::now()).await {
-                tracing::warn!(workspace_id = %ws.id, error = %err.message, "stopping a revoked workspace failed");
-            }
-            state.notify_tunnel_revoke(&ws.id, &reason).await;
-            if let Err(err) = state.runtime.scale_to_zero(&ws).await {
-                tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero failed during revocation");
+            if let Err(err) = stop_revoked(state, &ws, &reason, Utc::now()).await {
+                tracing::warn!(workspace_id = %ws.id, error = %err.message, "could not stop a revoked workspace; retried on the next sweep");
+                continue;
             }
             let _ = state
                 .store
@@ -170,32 +167,41 @@ pub async fn revocation_sweep_once(state: &ApiState) -> RevocationReport {
     report
 }
 
-/// Spawns background lease-reaper and directory revocation sweep tasks.
+fn every<F, Fut>(period: Duration, mut pass: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            pass().await;
+        }
+    })
+}
+
+/// Spawns the lease reaper and the directory revocation sweep.
 pub fn spawn_background_tasks(
     state: ApiState,
     reconcile_interval: Duration,
     revocation_interval: Duration,
-) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
-    let rec_state = state.clone();
-    let rec_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(reconcile_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            reconcile_once(&rec_state, Utc::now()).await;
-        }
-    });
-
-    let rev_handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(revocation_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            revocation_sweep_once(&state).await;
-        }
-    });
-
-    (rec_handle, rev_handle)
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let sweep_state = state.clone();
+    vec![
+        every(reconcile_interval, move || {
+            let state = state.clone();
+            async move {
+                reconcile_once(&state, Utc::now()).await;
+            }
+        }),
+        every(revocation_interval, move || {
+            let state = sweep_state.clone();
+            async move {
+                revocation_sweep_once(&state).await;
+            }
+        }),
+    ]
 }

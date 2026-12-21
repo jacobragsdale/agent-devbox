@@ -19,8 +19,6 @@ use k8s_openapi::api::networking::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 pub type Labels = BTreeMap<String, String>;
 
@@ -40,8 +38,6 @@ pub const AUTH_INGRESS_SUFFIX: &str = "-adb";
 /// Standard label naming one release's objects; selectors use it with the target label.
 pub const LABEL_INSTANCE: &str = "app.kubernetes.io/instance";
 pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
-/// SHA-256 of the manifest as last applied, so an unchanged pass writes nothing.
-pub const ANN_APPLIED: &str = "agent-devbox.io/applied-sha256";
 /// `serve` or `paused`: the requested state stamped with the revision, so a request at an
 /// already stamped revision can be compared without trusting live replicas.
 pub const ANN_STATE: &str = "agent-devbox.io/desired-state";
@@ -368,7 +364,7 @@ pub fn build_deployment(
             .collect()
     });
 
-    let mut deployment = Deployment {
+    Deployment {
         metadata: ObjectMeta {
             name: Some(name.clone()),
             namespace: Some(cfg.namespace.clone()),
@@ -417,15 +413,12 @@ pub fn build_deployment(
             ..Default::default()
         }),
         ..Default::default()
-    };
-    let hash = applied_hash(&deployment);
-    insert_applied(&mut deployment.metadata, hash);
-    deployment
+    }
 }
 
 pub fn build_service(cfg: &ManifestConfig, d: &DesiredDeployment) -> Service {
     let name = release_name(&d.app_id, d.release_number);
-    let mut service = Service {
+    Service {
         metadata: ObjectMeta {
             name: Some(name.clone()),
             namespace: Some(cfg.namespace.clone()),
@@ -446,10 +439,7 @@ pub fn build_service(cfg: &ManifestConfig, d: &DesiredDeployment) -> Service {
             ..Default::default()
         }),
         ..Default::default()
-    };
-    let hash = applied_hash(&service);
-    insert_applied(&mut service.metadata, hash);
-    service
+    }
 }
 
 /// Deny all egress (DNS included) and admit only the gateway on the app port.
@@ -472,7 +462,7 @@ pub fn build_network_policy(cfg: &ManifestConfig, d: &DesiredDeployment) -> Netw
         }),
         ..Default::default()
     };
-    let mut policy = NetworkPolicy {
+    NetworkPolicy {
         metadata: ObjectMeta {
             name: Some(name.clone()),
             namespace: Some(cfg.namespace.clone()),
@@ -494,12 +484,11 @@ pub fn build_network_policy(cfg: &ManifestConfig, d: &DesiredDeployment) -> Netw
                     ..Default::default()
                 }]),
             }]),
-            egress: None,
+            // Written out, not omitted: server-side apply resets only the fields it is given,
+            // so an egress rule added by hand would otherwise stay.
+            egress: Some(vec![]),
         }),
-    };
-    let hash = applied_hash(&policy);
-    insert_applied(&mut policy.metadata, hash);
-    policy
+    }
 }
 
 /// Name of the Ingress that carries `/_adb/` next to the app Ingress `app_ingress`.
@@ -554,7 +543,7 @@ fn build_ingress(
     if name == release || name == auth_ingress_name(&release) {
         labels.insert(LABEL_INSTANCE.into(), release);
     }
-    let mut ingress = Ingress {
+    Ingress {
         metadata: ObjectMeta {
             name: Some(name.to_string()),
             namespace: Some(cfg.namespace.clone()),
@@ -592,10 +581,7 @@ fn build_ingress(
             ..Default::default()
         }),
         ..Default::default()
-    };
-    let hash = applied_hash(&ingress);
-    insert_applied(&mut ingress.metadata, hash);
-    ingress
+    }
 }
 
 fn release_annotation(d: &DesiredDeployment) -> BTreeMap<String, String> {
@@ -603,19 +589,6 @@ fn release_annotation(d: &DesiredDeployment) -> BTreeMap<String, String> {
         stamps::ANN_RELEASE.to_string(),
         d.release_number.to_string(),
     )])
-}
-
-/// SHA-256 over the serialized manifest. Serialization is deterministic: struct fields in
-/// declaration order and `BTreeMap` keys sorted.
-pub fn applied_hash<T: Serialize>(object: &T) -> String {
-    let bytes = serde_json::to_vec(object).unwrap_or_default();
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn insert_applied(meta: &mut ObjectMeta, hash: String) {
-    meta.annotations
-        .get_or_insert_with(BTreeMap::new)
-        .insert(ANN_APPLIED.into(), hash);
 }
 
 #[cfg(test)]
@@ -689,7 +662,6 @@ pub(crate) mod tests {
         ] {
             assert_eq!(ann.get(key), Some(&value), "{key}");
         }
-        assert!(ann.contains_key(ANN_APPLIED));
         let labels = dep.metadata.labels.as_ref().unwrap();
         assert_eq!(labels[stamps::LABEL_MANAGED], "true");
         assert_eq!(labels[stamps::LABEL_APP_ID], "abc123def456");
@@ -825,7 +797,8 @@ pub(crate) mod tests {
             spec.policy_types,
             Some(vec!["Ingress".to_string(), "Egress".to_string()])
         );
-        assert!(spec.egress.unwrap_or_default().is_empty());
+        // Present and empty, so that an apply removes an egress rule added by hand.
+        assert_eq!(spec.egress, Some(vec![]));
         assert_eq!(
             spec.pod_selector.match_labels.unwrap()[LABEL_INSTANCE],
             "app-abc-r2"
@@ -874,7 +847,7 @@ pub(crate) mod tests {
     fn app_and_sign_in_routes_are_separate_ingresses_with_separate_annotations() {
         let mut cfg = config(Target::Dev);
         cfg.ingress_annotations.insert(
-            "nginx.ingress.kubernetes.io/auth-url".into(),
+            "example.com/app-only".into(),
             "https://devbox.example.com/gateway/v1/authz".into(),
         );
         cfg.auth_ingress_annotations
@@ -890,7 +863,7 @@ pub(crate) mod tests {
             app_ann["traefik.ingress.kubernetes.io/router.middlewares"],
             "adb-forward-auth@kubernetescrd"
         );
-        assert!(app_ann.contains_key("nginx.ingress.kubernetes.io/auth-url"));
+        assert!(app_ann.contains_key("example.com/app-only"));
         assert!(!app_ann.contains_key("example.com/callback-only"));
         let auth_ann = auth.metadata.annotations.as_ref().unwrap();
         assert_eq!(
@@ -898,12 +871,11 @@ pub(crate) mod tests {
             "adb-callback-headers@kubernetescrd"
         );
         assert_eq!(auth_ann["example.com/callback-only"], "yes");
-        assert!(!auth_ann.contains_key("nginx.ingress.kubernetes.io/auth-url"));
+        assert!(!auth_ann.contains_key("example.com/app-only"));
         for ingress in [&app, &auth] {
             let ann = ingress.metadata.annotations.as_ref().unwrap();
             assert_eq!(ann[stamps::ANN_RELEASE], "2");
             assert_eq!(ann[stamps::ANN_HOST], d.host);
-            assert!(ann.contains_key(ANN_APPLIED));
             let labels = ingress.metadata.labels.as_ref().unwrap();
             assert_eq!(labels[stamps::LABEL_MANAGED], "true");
             assert_eq!(labels[stamps::LABEL_APP_ID], "abc");
@@ -952,17 +924,6 @@ pub(crate) mod tests {
             .as_ref()
             .unwrap()
             .contains_key(LABEL_INSTANCE));
-    }
-
-    #[test]
-    fn applied_hash_tracks_content() {
-        let cfg = config(Target::Dev);
-        let a = build_deployment(&cfg, &desired("abc", 1, 1), &digest('a'), 1);
-        let b = build_deployment(&cfg, &desired("abc", 1, 1), &digest('a'), 1);
-        let c = build_deployment(&cfg, &desired("abc", 1, 2), &digest('a'), 1);
-        let hash = |d: &Deployment| d.metadata.annotations.as_ref().unwrap()[ANN_APPLIED].clone();
-        assert_eq!(hash(&a), hash(&b));
-        assert_ne!(hash(&a), hash(&c));
     }
 
     #[test]

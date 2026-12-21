@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_devbox_protocol::{
-    app_routes, limits, reasons, routes, tree_digest, Envelope, ErrorBody, ErrorCode, FrozenFile,
-    PodAppContext, PodStopRequest, RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile,
-    SourceSnapshot,
+    app_routes, is_at_or_below, reasons, routes, tree_digest, Envelope, ErrorBody, ErrorCode,
+    FrozenFile, PodAppContext, PodStopRequest, RejectedFile, SaveRequest, SaveResponse, SaveStatus,
+    SourceFile, SourceSnapshot,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -197,28 +197,10 @@ impl MockApi {
                 line: Some(1),
             })
             .collect();
-        rejected.extend(req.skipped.iter().map(|s| RejectedFile {
-            path: s.path.clone(),
-            reason: reasons::FILE_TOO_LARGE.into(),
-            detail: format!(
-                "{} bytes; a saved file holds at most {}",
-                s.size_bytes,
-                limits::MAX_SAVE_FILE_BYTES
-            ),
-            line: None,
-        }));
-        let kept: Vec<&str> = rejected.iter().map(|r| r.path.as_str()).collect();
-        let mut files: Vec<SourceFile> = req
-            .files
-            .iter()
-            .filter(|f| !kept.contains(&f.path.as_str()))
-            .cloned()
-            .collect();
-        for path in &kept {
-            if let Some(previous) = self.draft.files.iter().find(|f| f.path == *path) {
-                files.push(previous.clone());
-            }
-        }
+        rejected.extend(req.skipped.iter().cloned());
+        let kept = |f: &&SourceFile| rejected.iter().any(|r| is_at_or_below(&f.path, &r.path));
+        let mut files: Vec<SourceFile> = req.files.iter().filter(|f| !kept(f)).cloned().collect();
+        files.extend(self.draft.files.iter().filter(kept).cloned());
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let digest = digest_of(&files);
         let parent = self.draft.commit.clone();

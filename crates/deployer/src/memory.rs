@@ -1,11 +1,12 @@
-//! In-memory `Cluster` and `Registry` for tests. They model only what the converge logic
-//! reads: labels, annotations, generation, Deployment status and pod readiness.
+//! In-memory `Cluster` and `Registry` for the tests. They model only what the converge logic
+//! reads: labels, annotations, generation, resource version, Deployment status and pod
+//! readiness.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentCondition, DeploymentStatus};
 use k8s_openapi::api::core::v1::{
@@ -22,7 +23,9 @@ struct ClusterState {
     objects: BTreeMap<(Kind, String), Object>,
     pods: BTreeMap<String, Pod>,
     writes: Vec<String>,
+    version: u64,
     fail_reads: bool,
+    fail_apply: Option<String>,
 }
 
 #[derive(Default)]
@@ -47,6 +50,7 @@ impl MemoryCluster {
             .insert((object.kind(), object.name().to_string()), object);
     }
 
+    /// Applies that changed something, and deletes.
     pub fn writes(&self) -> Vec<String> {
         lock(&self.state).writes.clone()
     }
@@ -57,6 +61,11 @@ impl MemoryCluster {
 
     pub fn set_fail_reads(&self, fail: bool) {
         lock(&self.state).fail_reads = fail;
+    }
+
+    /// Refuses to apply the Deployment `name`, as a full quota does.
+    pub fn set_fail_apply(&self, name: Option<&str>) {
+        lock(&self.state).fail_apply = name.map(str::to_string);
     }
 
     pub fn object(&self, kind: Kind, name: &str) -> Option<Object> {
@@ -162,13 +171,21 @@ impl MemoryCluster {
     }
 }
 
-fn spec_json(object: &Object) -> serde_json::Value {
-    let mut v = serde_json::to_value(object).unwrap_or_default();
-    if let Some(map) = v.as_object_mut() {
-        map.remove("metadata");
-        map.remove("status");
+/// `object` without what the server owns.
+fn manifest(object: &Object) -> Object {
+    let mut object = object.clone();
+    object.meta_mut().generation = None;
+    object.meta_mut().resource_version = None;
+    if let Object::Deployment(d) = &mut object {
+        d.status = None;
     }
-    v
+    object
+}
+
+fn without_metadata(object: &Object) -> Object {
+    let mut object = manifest(object);
+    *object.meta_mut() = ObjectMeta::default();
+    object
 }
 
 #[async_trait]
@@ -194,22 +211,31 @@ impl Cluster for MemoryCluster {
         Ok(state.objects.get(&(kind, name.to_string())).cloned())
     }
 
-    async fn apply(&self, object: &Object) -> Result<()> {
+    async fn apply(&self, object: &Object) -> Result<Option<String>> {
         let mut state = lock(&self.state);
         let key = (object.kind(), object.name().to_string());
-        state.writes.push(format!("apply {} {}", key.0, key.1));
-        let mut next = object.clone();
-        match state.objects.get(&key) {
-            Some(existing) => {
-                let changed = spec_json(existing) != spec_json(object);
-                let generation = existing.meta().generation.unwrap_or(1);
-                next.meta_mut().generation =
-                    Some(if changed { generation + 1 } else { generation });
-                if let (Object::Deployment(prev), Object::Deployment(new)) = (existing, &mut next) {
-                    new.status = if changed { None } else { prev.status.clone() };
-                }
+        if key.0 == Kind::Deployment && state.fail_apply.as_ref() == Some(&key.1) {
+            bail!("apply {}: exceeded quota", key.1);
+        }
+        let existing = state.objects.get(&key).cloned();
+        if let Some(existing) = &existing {
+            if manifest(existing) == manifest(object) {
+                return Ok(existing.meta().resource_version.clone());
             }
-            None => next.meta_mut().generation = Some(1),
+        }
+        state.writes.push(format!("apply {} {}", key.0, key.1));
+        state.version += 1;
+        let version = Some(state.version.to_string());
+        let mut next = object.clone();
+        next.meta_mut().resource_version = version.clone();
+        next.meta_mut().generation = Some(1);
+        if let Some(existing) = existing {
+            let generation = existing.meta().generation.unwrap_or(1);
+            let changed = without_metadata(&existing) != without_metadata(object);
+            next.meta_mut().generation = Some(generation + i64::from(changed));
+            if let (Object::Deployment(prev), Object::Deployment(new)) = (existing, &mut next) {
+                new.status = prev.status.filter(|_| !changed);
+            }
         }
         let scaled_to_zero = matches!(&next, Object::Deployment(d)
             if d.spec.as_ref().and_then(|s| s.replicas) == Some(0));
@@ -224,7 +250,7 @@ impl Cluster for MemoryCluster {
             });
         }
         state.objects.insert(key, next);
-        Ok(())
+        Ok(version)
     }
 
     async fn delete(&self, kind: Kind, name: &str) -> Result<()> {
@@ -261,29 +287,22 @@ impl Cluster for MemoryCluster {
 #[derive(Default)]
 struct RegistryState {
     images: BTreeSet<(String, String)>,
-    source: BTreeSet<(String, String)>,
     pushes: Vec<String>,
     copies: Vec<String>,
-    fail_copies: bool,
-    import_digest: Option<String>,
+    unreachable: bool,
 }
 
-/// Fake registry. An imported archive must be an OCI layout; its digest is the manifest's,
-/// as `skopeo copy --preserve-digests` stores it.
+/// Fake registry. The digest of an imported archive is the SHA-256 of the whole archive.
 #[derive(Default)]
 pub struct MemoryRegistry {
     state: Mutex<RegistryState>,
+    /// Held by a test to keep pushes and copies from finishing.
+    pub transfers: tokio::sync::Mutex<()>,
 }
 
 impl MemoryRegistry {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn add_source_image(&self, app_id: &str, digest: &str) {
-        lock(&self.state)
-            .source
-            .insert((app_id.into(), digest.into()));
     }
 
     pub fn add_image(&self, app_id: &str, digest: &str) {
@@ -292,13 +311,9 @@ impl MemoryRegistry {
             .insert((app_id.into(), digest.into()));
     }
 
-    pub fn set_fail_copies(&self, fail: bool) {
-        lock(&self.state).fail_copies = fail;
-    }
-
-    /// Makes imports report `digest` instead of the archive's manifest digest.
-    pub fn set_import_digest(&self, digest: Option<String>) {
-        lock(&self.state).import_digest = digest;
+    /// Every call fails, as when the registry or the network is down.
+    pub fn set_unreachable(&self, unreachable: bool) {
+        lock(&self.state).unreachable = unreachable;
     }
 
     pub fn pushes(&self) -> Vec<String> {
@@ -307,6 +322,14 @@ impl MemoryRegistry {
 
     pub fn copies(&self) -> Vec<String> {
         lock(&self.state).copies.clone()
+    }
+
+    fn reach(&self) -> Result<std::sync::MutexGuard<'_, RegistryState>> {
+        let state = lock(&self.state);
+        if state.unreachable {
+            bail!("memory registry: connection refused");
+        }
+        Ok(state)
     }
 }
 
@@ -318,31 +341,24 @@ impl Registry for MemoryRegistry {
         app_id: &str,
         release_number: u32,
     ) -> Result<String> {
-        let summary = crate::oci::inspect_file(archive).map_err(|e| anyhow!("{e}"))?;
-        let mut state = lock(&self.state);
-        let digest = state
-            .import_digest
-            .clone()
-            .unwrap_or(summary.manifest_digest);
+        let _transfer = self.transfers.lock().await;
+        let digest = format!("sha256:{}", crate::artifacts::sha256_file(archive)?);
+        let mut state = self.reach()?;
         state.pushes.push(format!("{app_id}:r{release_number}"));
         state.images.insert((app_id.into(), digest.clone()));
         Ok(digest)
     }
 
     async fn copy_by_digest(&self, app_id: &str, digest: &str) -> Result<()> {
-        let mut state = lock(&self.state);
+        let _transfer = self.transfers.lock().await;
+        let mut state = self.reach()?;
         state.copies.push(format!("{app_id}@{digest}"));
-        let key = (app_id.to_string(), digest.to_string());
-        if state.fail_copies || !state.source.contains(&key) {
-            return Err(anyhow!("source registry has no {app_id}@{digest}"));
-        }
-        state.images.insert(key);
+        state.images.insert((app_id.into(), digest.into()));
         Ok(())
     }
 
     async fn has_digest(&self, app_id: &str, digest: &str) -> Result<bool> {
-        Ok(lock(&self.state)
-            .images
-            .contains(&(app_id.to_string(), digest.to_string())))
+        let state = self.reach()?;
+        Ok(state.images.contains(&(app_id.into(), digest.into())))
     }
 }

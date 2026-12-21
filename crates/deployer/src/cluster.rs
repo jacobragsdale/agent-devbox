@@ -1,8 +1,7 @@
-//! The four object kinds the deployer owns, the `Cluster` trait over them, the real
-//! Kubernetes implementation and a dry-run wrapper that records writes instead of making them.
+//! The four object kinds the deployer owns, the `Cluster` trait over them and its Kubernetes
+//! implementation.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -14,11 +13,10 @@ use k8s_openapi::NamespaceResourceScope;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::{json, Value};
 
 use crate::manifests::{Labels, FIELD_MANAGER};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Deployment,
     Service,
@@ -113,8 +111,10 @@ pub trait Cluster: Send + Sync {
     /// Objects of `kind` whose labels contain every pair in `selector`.
     async fn list(&self, kind: Kind, selector: &Labels) -> Result<Vec<Object>>;
     async fn get(&self, kind: Kind, name: &str) -> Result<Option<Object>>;
-    /// Server-side apply with the deployer's field manager, forcing conflicts.
-    async fn apply(&self, object: &Object) -> Result<()>;
+    /// Server-side apply with the deployer's field manager, forcing conflicts: every field
+    /// the manifest names returns to its value. Returns the resource version, which an apply
+    /// that changes nothing leaves as it was.
+    async fn apply(&self, object: &Object) -> Result<Option<String>>;
     /// Deletes by name. A missing object is not an error.
     async fn delete(&self, kind: Kind, name: &str) -> Result<()>;
     async fn pods(&self, selector: &Labels) -> Result<Vec<Pod>>;
@@ -173,15 +173,24 @@ impl KubeCluster {
         Ok(self.api::<K>().list(&params).await?.items)
     }
 
-    async fn get_typed<K>(&self, name: &str) -> Result<Option<K>>
+    async fn list_as<K>(&self, selector: &Labels, wrap: fn(K) -> Object) -> Result<Vec<Object>>
     where
         K: kube::Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned + fmt::Debug,
         <K as kube::Resource>::DynamicType: Default,
     {
-        Ok(self.api::<K>().get_opt(name).await?)
+        let items = self.list_typed::<K>(selector).await?;
+        Ok(items.into_iter().map(wrap).collect())
     }
 
-    async fn apply_typed<K>(&self, name: &str, object: &K) -> Result<()>
+    async fn get_as<K>(&self, name: &str, wrap: fn(K) -> Object) -> Result<Option<Object>>
+    where
+        K: kube::Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned + fmt::Debug,
+        <K as kube::Resource>::DynamicType: Default,
+    {
+        Ok(self.api::<K>().get_opt(name).await?.map(wrap))
+    }
+
+    async fn apply_typed<K>(&self, name: &str, object: &K) -> Result<Option<String>>
     where
         K: kube::Resource<Scope = NamespaceResourceScope>
             + Clone
@@ -191,10 +200,11 @@ impl KubeCluster {
         <K as kube::Resource>::DynamicType: Default,
     {
         let params = PatchParams::apply(FIELD_MANAGER).force();
-        self.api::<K>()
+        let applied = self
+            .api::<K>()
             .patch(name, &params, &Patch::Apply(object))
             .await?;
-        Ok(())
+        Ok(applied.meta().resource_version.clone())
     }
 
     async fn delete_typed<K>(&self, name: &str) -> Result<()>
@@ -217,50 +227,25 @@ impl KubeCluster {
 #[async_trait]
 impl Cluster for KubeCluster {
     async fn list(&self, kind: Kind, selector: &Labels) -> Result<Vec<Object>> {
-        Ok(match kind {
-            Kind::Deployment => self
-                .list_typed::<Deployment>(selector)
-                .await?
-                .into_iter()
-                .map(Object::Deployment)
-                .collect(),
-            Kind::Service => self
-                .list_typed::<Service>(selector)
-                .await?
-                .into_iter()
-                .map(Object::Service)
-                .collect(),
-            Kind::NetworkPolicy => self
-                .list_typed::<NetworkPolicy>(selector)
-                .await?
-                .into_iter()
-                .map(Object::NetworkPolicy)
-                .collect(),
-            Kind::Ingress => self
-                .list_typed::<Ingress>(selector)
-                .await?
-                .into_iter()
-                .map(Object::Ingress)
-                .collect(),
-        })
+        match kind {
+            Kind::Deployment => self.list_as(selector, Object::Deployment).await,
+            Kind::Service => self.list_as(selector, Object::Service).await,
+            Kind::NetworkPolicy => self.list_as(selector, Object::NetworkPolicy).await,
+            Kind::Ingress => self.list_as(selector, Object::Ingress).await,
+        }
+        .with_context(|| format!("list {kind} objects"))
     }
 
     async fn get(&self, kind: Kind, name: &str) -> Result<Option<Object>> {
-        Ok(match kind {
-            Kind::Deployment => self
-                .get_typed::<Deployment>(name)
-                .await?
-                .map(Object::Deployment),
-            Kind::Service => self.get_typed::<Service>(name).await?.map(Object::Service),
-            Kind::NetworkPolicy => self
-                .get_typed::<NetworkPolicy>(name)
-                .await?
-                .map(Object::NetworkPolicy),
-            Kind::Ingress => self.get_typed::<Ingress>(name).await?.map(Object::Ingress),
-        })
+        match kind {
+            Kind::Deployment => self.get_as(name, Object::Deployment).await,
+            Kind::Service => self.get_as(name, Object::Service).await,
+            Kind::NetworkPolicy => self.get_as(name, Object::NetworkPolicy).await,
+            Kind::Ingress => self.get_as(name, Object::Ingress).await,
+        }
     }
 
-    async fn apply(&self, object: &Object) -> Result<()> {
+    async fn apply(&self, object: &Object) -> Result<Option<String>> {
         let name = object.name().to_string();
         match object {
             Object::Deployment(o) => self.apply_typed(&name, o).await,
@@ -283,54 +268,6 @@ impl Cluster for KubeCluster {
 
     async fn pods(&self, selector: &Labels) -> Result<Vec<Pod>> {
         self.list_typed::<Pod>(selector).await
-    }
-}
-
-/// Reads pass through; writes are recorded as planned actions and never reach the cluster.
-pub struct DryRunCluster {
-    inner: Arc<dyn Cluster>,
-    planned: Arc<Mutex<Vec<Value>>>,
-}
-
-impl DryRunCluster {
-    pub fn new(inner: Arc<dyn Cluster>, planned: Arc<Mutex<Vec<Value>>>) -> Self {
-        Self { inner, planned }
-    }
-
-    fn record(&self, value: Value) {
-        if let Ok(mut planned) = self.planned.lock() {
-            planned.push(value);
-        }
-    }
-}
-
-#[async_trait]
-impl Cluster for DryRunCluster {
-    async fn list(&self, kind: Kind, selector: &Labels) -> Result<Vec<Object>> {
-        self.inner.list(kind, selector).await
-    }
-
-    async fn get(&self, kind: Kind, name: &str) -> Result<Option<Object>> {
-        self.inner.get(kind, name).await
-    }
-
-    async fn apply(&self, object: &Object) -> Result<()> {
-        self.record(json!({
-            "action": "apply",
-            "kind": object.kind(),
-            "name": object.name(),
-            "manifest": object,
-        }));
-        Ok(())
-    }
-
-    async fn delete(&self, kind: Kind, name: &str) -> Result<()> {
-        self.record(json!({ "action": "delete", "kind": kind, "name": name }));
-        Ok(())
-    }
-
-    async fn pods(&self, selector: &Labels) -> Result<Vec<Pod>> {
-        self.inner.pods(selector).await
     }
 }
 

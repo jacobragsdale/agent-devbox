@@ -18,56 +18,8 @@ set -euo pipefail
 
 prog="restore.sh"
 
-# --- libpq URL without its password (same block in backup.sh) ----------------------------
-# Every user on a host can read a process's arguments, so the password is split out of the
-# URL into a PGPASSFILE in a private directory, and only the rest goes on a command line.
-passdir=""
-conn_url=""
-remove_passdir() {
-  if [ -n "$passdir" ]; then
-    rm -rf -- "${passdir:?}"
-  fi
-}
-trap remove_passdir EXIT
-
-url_decode() {
-  local s="${1//\\/\\\\}"
-  printf '%b' "${s//%/\\x}"
-}
-
-# Sets conn_url, and PGPASSFILE when the URL carries a password. Call it directly, not in $(...).
-use_database_url() {
-  local url="${1:?}" scheme rest authority userinfo password escaped
-  case "$url" in
-    postgres://* | postgresql://*) ;;
-    *)
-      echo "$prog: the database URL must start with postgres:// or postgresql://" >&2
-      exit 2
-      ;;
-  esac
-  case "$url" in
-    *[?\&]password=*)
-      echo "$prog: put the password in the URL's user part, not in a password= parameter" >&2
-      exit 2
-      ;;
-  esac
-  scheme="${url%%://*}"
-  rest="${url#*://}"
-  authority="${rest%%[/?#]*}"
-  conn_url="$url"
-  case "$authority" in *@*) ;; *) return 0 ;; esac
-  userinfo="${authority%@*}"
-  case "$userinfo" in *:*) ;; *) return 0 ;; esac
-  password="$(url_decode "${userinfo#*:}")"
-  escaped="${password//\\/\\\\}"
-  escaped="${escaped//:/\\:}"
-  passdir="$(mktemp -d)"
-  printf '*:*:*:*:%s\n' "$escaped" >"$passdir/pgpass"
-  chmod 0600 "$passdir/pgpass"
-  export PGPASSFILE="$passdir/pgpass"
-  conn_url="${scheme}://${userinfo%%:*}@${authority##*@}${rest:${#authority}}"
-}
-# ------------------------------------------------------------------------------------------
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/database-url.sh"
 
 usage() {
   echo "usage: TARGET_DATABASE_URL=postgres://... $0 [--replace] DUMP_FILE" >&2
@@ -146,18 +98,15 @@ cat <<EOF
 $prog: restored $(basename "$dump") into $target_db and set the restore_pending marker.
 
 Next steps, in this order (docs/apps-operations.md, "Restore runbook"):
-  1. Keep both deployers at zero replicas until step 4. The restored desired state is
-     older than the cluster until reconcile has run.
-  2. Point the API at $target_db (ADB_DATABASE_URL in its Secret) and start it. While the
+  1. Point the API at $target_db (ADB_DATABASE_URL in its Secret) and start it. While the
      marker is set it admits only app owners and refuses new confirmations and grants.
-  3. Run:  agent-devbox admin reconcile --after-restore
-     (While the marker is set, every reconcile runs as after-restore.) It rediscovers
-     apps from the stamped repositories, moves draft pointers to the source host's heads,
-     records the releases in the last deployer reports, pauses apps that production
-     stopped after this dump, suspends every grant, invalidates every outstanding
-     confirmation and, once the pass completes, clears the marker. Read its report.
-  4. Scale both deployers back to one replica. After one pass, run
-     agent-devbox admin reconcile (without --after-restore) to record releases made
-     after this dump.
-  5. Owners add their grants again; other viewers are refused until then.
+  2. Keep both deployers running. They refuse the older requests of this dump and report
+     what really runs, which the next step needs.
+  3. Run:  agent-devbox admin reconcile
+     It is refused until every deployer has reported once. It rediscovers apps from the
+     stamped repositories, moves draft pointers to the source host's heads, records the
+     releases and pauses made after this dump, suspends every grant, invalidates every
+     outstanding confirmation and, once it has reached every app, clears the marker. Read
+     its report.
+  4. Owners add their grants again; other viewers are refused until then.
 EOF

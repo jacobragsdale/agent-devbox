@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use agent_devbox_protocol::stamps;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,22 @@ pub struct RepoRef {
 pub struct ProvisionRepo {
     pub app_id: String,
     pub slug: String,
+    pub env_id: String,
     pub description: String,
+}
+
+impl ProvisionRepo {
+    /// What the repository is stamped with, so a restored database can find its app again.
+    pub fn stamps(&self) -> BTreeMap<String, String> {
+        [
+            (stamps::REPO_APP_ID, &self.app_id),
+            (stamps::REPO_SLUG, &self.slug),
+            (stamps::REPO_ENV_ID, &self.env_id),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.clone()))
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +113,8 @@ pub enum RefAdvance {
     AlreadyAt,
     /// The branch points somewhere else. Nothing was changed.
     Conflict { actual: Option<String> },
+    /// `new` does not descend from `expected_old`. Nothing was changed.
+    NotFastForward,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,19 +160,12 @@ pub trait SourceHost: Send + Sync {
     /// Short name for logs and status: `github`, `local`, `memory`.
     fn kind(&self) -> &'static str;
 
-    /// Creates the private repository for an app and stamps it with the app ID, or returns
+    /// Creates the private repository for an app and stamps it, or returns
     /// the repository already stamped with that app ID. Workflows are disabled on it.
     /// Never adopts a repository by name alone.
     async fn provision_repo(&self, req: &ProvisionRepo) -> Result<RepoRef, SourceError>;
 
     async fn get_repo(&self, repo_id: u64) -> Result<Option<RepoRef>, SourceError>;
-
-    /// Merges `properties` into the repository's custom properties.
-    async fn stamp_repo(
-        &self,
-        repo_id: u64,
-        properties: &BTreeMap<String, String>,
-    ) -> Result<(), SourceError>;
 
     /// Every repository stamped with an app ID. Used to rebuild the mapping after a restore.
     async fn list_app_repos(&self) -> Result<Vec<RepoRef>, SourceError>;

@@ -1,6 +1,6 @@
 {{- /*
 Nightly pg_dump of the control-plane database to a volume of its own (docs/apps.md,
-"Recovery"). files/backup.sh is a copy of deploy/backup/backup.sh and must stay identical.
+"Recovery").
 */ -}}
 {{- if .Values.apps.backup.enabled }}
 {{- $b := .Values.apps.backup }}
@@ -28,8 +28,10 @@ metadata:
     app.kubernetes.io/name: agent-devbox
     app.kubernetes.io/component: db-backup
 data:
-  backup.sh: |-
-    {{- .Files.Get "files/backup.sh" | trimSuffix "\n" | nindent 4 }}
+  {{- range $file := list "backup.sh" "database-url.sh" }}
+  {{ $file }}: |-
+    {{- $.Files.Get (printf "files/%s" $file) | trimSuffix "\n" | nindent 4 }}
+  {{- end }}
 {{- if not $b.existingClaim }}
 ---
 apiVersion: v1

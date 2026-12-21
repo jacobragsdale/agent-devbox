@@ -120,7 +120,7 @@ fail_step() { step "$1" false "$2" "$3"; failed=1; }
 # 1. Cold start: the first preview of a fresh workspace, through the first-open install, until Vite answers / and
 #    proxies /api to FastAPI.
 preview_cmd="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["preview"]["command"])' "$work/repo/devbox.toml")"
-port="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["preview"].get("port", 5173))' "$work/repo/devbox.toml")"
+port=5173
 t0="$(now)"
 docker exec -d -w /work/repo -e "PORT=$port" -e "ADB_PREVIEW_PORT=$port" "$container" \
   setsid bash -c 'echo $$ > /work/.preview.pid; exec bash -lc "$0" > /work/preview.log 2>&1' "$preview_cmd"

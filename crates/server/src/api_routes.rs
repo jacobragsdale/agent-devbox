@@ -3,50 +3,54 @@ use std::sync::Arc;
 use agent_devbox_protocol::{
     compute_explicit_extend, compute_initial_lease, is_valid_workspace_name, routes,
     workspace_host_alias, workspace_ssh_principal, Catalog, EnvCheckResponse, EnvListResponse,
-    EnvShowResponse, EnvSummary, ErrorCode, PodStopRequest, SshCertRequest, SshCertResponse,
-    TunnelHeartbeatResponse, TunnelRevokeRequest, TunnelTicketResponse, WhoamiResponse,
-    WorkspaceDeleteResponse, WorkspaceDesiredState, WorkspaceExtendRequest, WorkspaceListResponse,
-    WorkspaceRuntimeStatus, WorkspaceUpRequest, WorkspaceUpResponse, WorkspaceView,
+    EnvShowResponse, EnvSpec, EnvSummary, ErrorCode, PodStopRequest, SshCertRequest,
+    SshCertResponse, TunnelHeartbeatRequest, TunnelHeartbeatResponse, TunnelRevokeRequest,
+    TunnelTicketResponse, WhoamiResponse, WorkspaceDeleteResponse, WorkspaceDesiredState,
+    WorkspaceExtendRequest, WorkspaceListResponse, WorkspaceRuntimeStatus, WorkspaceUpRequest,
+    WorkspaceUpResponse, WorkspaceView,
 };
 use agent_devbox_source::SourceHost;
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde_json::json;
 
+use crate::apps::disks::{stop_from_pod, stop_workspace};
 use crate::apps::templates::TemplateSet;
 use crate::apps::{AppSettings, AppStore};
 use crate::auth::{
-    authenticate_request, evaluate_access, extract_bearer_token, sign_pod_token,
-    sign_tunnel_ticket, verify_internal_secret, verify_pod_token, CallerIdentity, DirectoryClient,
+    authenticate_request, evaluate_access, extract_bearer_token, sign_token,
+    verify_internal_secret, verify_token, CallerIdentity, DirectoryClient, PodClaims, TicketClaims,
+    POD_TOKEN, TUNNEL_TICKET,
 };
 use crate::error::{ok_json, ApiError, ApiResult};
-use crate::git_proxy::git_proxy_handler;
 use crate::runtime::{secret_name as k8s_secret_name, WorkspaceRuntime};
 use crate::skills::{SkillCache, SkillError};
 use crate::ssh_ca::{generate_host_keypair, SshCa, DEFAULT_USER_CERT_TTL_SECS};
 use crate::store::{
     generate_workspace_id, AuditEventRecord, NewWorkspaceInput, Store, StoreError, WorkspaceRecord,
 };
-use crate::tunnel::{HeartbeatSink, RelayHeartbeat, TunnelState};
+use crate::tunnel::reject_origin;
 
+/// How long a workspace that was just started may have no pod.
+const START_GRACE_SECS: i64 = 60;
 pub const TUNNEL_TICKET_TTL_SECS: i64 = 60;
-pub const POD_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct ApiState {
     pub catalog: Arc<Catalog>,
-    pub store: Arc<dyn Store>,
+    pub store: Store,
     pub directory: Arc<dyn DirectoryClient>,
     pub runtime: Arc<dyn WorkspaceRuntime>,
     pub ssh_ca: Arc<SshCa>,
     pub skills: Arc<SkillCache>,
     pub jwt_secret: String,
+    /// Signs tunnel tickets only. The relay holds it too.
+    pub ticket_secret: String,
     pub internal_secret: String,
     pub dev_auth: bool,
     pub tunnel_public_ws_url: String,
@@ -54,13 +58,9 @@ pub struct ApiState {
     pub max_running_per_user: u32,
     pub max_total_per_user: u32,
     pub heartbeat_extension_minutes: u32,
-    pub git_upstream_base_url: Option<String>,
-    pub git_upstream_token: Option<String>,
     pub http_client: reqwest::Client,
-    /// Direct in-process tunnel handle used only in `--role all` dev mode.
-    pub in_process_tunnel: Option<TunnelState>,
     /// Managed application records and their operations.
-    pub apps: Arc<dyn AppStore>,
+    pub apps: AppStore,
     /// Where app source is stored and built. Holds source-host credentials only: the API
     /// never holds app-cluster or registry credentials.
     pub source: Arc<dyn SourceHost>,
@@ -71,10 +71,6 @@ pub struct ApiState {
 impl ApiState {
     /// Notifies `agent-devbox-tunnel` to immediately sever all open WebSockets for `workspace_id`.
     pub async fn notify_tunnel_revoke(&self, workspace_id: &str, reason: &str) {
-        if let Some(tunnel) = &self.in_process_tunnel {
-            tunnel.revoke_workspace(workspace_id, reason).await;
-            return;
-        }
         let url = format!("{}{}", self.tunnel_internal_url, routes::INTERNAL_REVOKE);
         let req = TunnelRevokeRequest {
             workspace_id: workspace_id.to_string(),
@@ -98,7 +94,7 @@ impl ApiState {
 
     pub async fn handle_heartbeat(
         &self,
-        req: RelayHeartbeat,
+        req: TunnelHeartbeatRequest,
     ) -> anyhow::Result<TunnelHeartbeatResponse> {
         let inactive = TunnelHeartbeatResponse {
             active: false,
@@ -225,13 +221,6 @@ impl ApiState {
     }
 }
 
-#[async_trait]
-impl HeartbeatSink for ApiState {
-    async fn heartbeat(&self, req: RelayHeartbeat) -> anyhow::Result<TunnelHeartbeatResponse> {
-        self.handle_heartbeat(req).await
-    }
-}
-
 pub fn api_router(state: ApiState) -> Router {
     let router = Router::new()
         .route(routes::WHOAMI, get(whoami_handler))
@@ -268,6 +257,9 @@ pub fn api_router(state: ApiState) -> Router {
             state.clone(),
             authenticate,
         ))
+        // A browser signs in to this origin with Kerberos by itself, so a page elsewhere
+        // must not be able to send it a change.
+        .route_layer(axum::middleware::from_fn(reject_origin))
         .route(routes::HEALTHZ, get(healthz_handler))
         .route(routes::POD_STATUS, get(pod_status_handler))
         .route(routes::POD_EXTEND, post(pod_extend_handler))
@@ -280,21 +272,13 @@ pub fn api_router(state: ApiState) -> Router {
     router = crate::apps::deployer_api::routes(router);
     router = crate::apps::gateway::public_routes(router);
     router = router.merge(crate::apps::portal::routes(state.clone()));
-
-    if state.git_upstream_base_url.is_some() {
-        router = router.route("/git/{workspace_id}/{*rest}", any(git_proxy_handler));
-    }
-
     router.with_state(state)
 }
 
 async fn healthz_handler() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(agent_devbox_protocol::Envelope::ok(
-            json!({ "status": "ok", "role": "api" }),
-        )),
-    )
+    Json(agent_devbox_protocol::Envelope::ok(
+        json!({ "status": "ok", "role": "api" }),
+    ))
 }
 
 pub(crate) async fn authenticate(
@@ -302,26 +286,22 @@ pub(crate) async fn authenticate(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let (caller, answer) = match authenticate_request(
-        req.headers(),
-        state.directory.as_ref(),
-        &state.jwt_secret,
-        state.dev_auth,
-    )
-    .await
-    {
-        Ok(auth) => auth,
-        Err(err) => {
-            let mut response = err.into_response();
-            if state.directory.accepts_kerberos() && response.status() == StatusCode::UNAUTHORIZED {
-                response.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    header::HeaderValue::from_static("Negotiate"),
-                );
+    let (caller, answer) =
+        match authenticate_request(req.headers(), state.directory.as_ref(), state.dev_auth).await {
+            Ok(auth) => auth,
+            Err(err) => {
+                let mut response = err.into_response();
+                if state.directory.accepts_kerberos()
+                    && response.status() == StatusCode::UNAUTHORIZED
+                {
+                    response.headers_mut().insert(
+                        header::WWW_AUTHENTICATE,
+                        header::HeaderValue::from_static("Negotiate"),
+                    );
+                }
+                return response;
             }
-            return response;
-        }
-    };
+        };
     req.extensions_mut().insert(caller);
     let mut response = next.run(req).await;
     if let Some(value) = answer.and_then(|s| s.parse().ok()) {
@@ -335,7 +315,7 @@ pub(crate) async fn authenticate(
 pub(crate) async fn check_env_access_or_err(
     state: &ApiState,
     caller: &CallerIdentity,
-    env: &agent_devbox_protocol::EnvSpec,
+    env: &EnvSpec,
 ) -> Result<(), ApiError> {
     let resolved = state
         .directory
@@ -374,6 +354,70 @@ pub(crate) fn map_store_err(err: StoreError) -> ApiError {
         StoreError::QuotaExceeded(msg) => ApiError::new(ErrorCode::QuotaExceeded, msg),
         other => ApiError::internal(other.to_string()),
     }
+}
+
+/// The caller's workspace named by ID or name.
+async fn owned_workspace(
+    state: &ApiState,
+    caller: &CallerIdentity,
+    id_or_name: &str,
+) -> Result<WorkspaceRecord, ApiError> {
+    state
+        .store
+        .get_workspace_for_owner(&caller.principal_id, id_or_name)
+        .await
+        .map_err(map_store_err)?
+        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))
+}
+
+/// The caller's running workspace, after checking that they still pass its environment's
+/// access rule. Never starts a stopped one.
+async fn owned_running_workspace<'a>(
+    state: &'a ApiState,
+    caller: &CallerIdentity,
+    id_or_name: &str,
+) -> Result<(WorkspaceRecord, &'a EnvSpec), ApiError> {
+    let ws = owned_workspace(state, caller, id_or_name).await?;
+    let env = state
+        .catalog
+        .get(&ws.env_id)
+        .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
+    check_env_access_or_err(state, caller, env).await?;
+    if ws.desired_state != WorkspaceDesiredState::Running {
+        return Err(not_running(&ws, "workspace is stopped"));
+    }
+    Ok((ws, env))
+}
+
+fn not_running(ws: &WorkspaceRecord, message: &str) -> ApiError {
+    ApiError::new(ErrorCode::WorkspaceStopped, message)
+        .with_hint(format!("Run: agent-devbox open {}", ws.slug))
+}
+
+/// Starts the workspace's pod at its current generation. An empty `host_key` keeps the one
+/// its Secret already holds.
+async fn start_pod(
+    state: &ApiState,
+    env: &EnvSpec,
+    ws: &WorkspaceRecord,
+    host_key: &str,
+) -> Result<(), ApiError> {
+    // No expiry: a stop or a new generation revokes it.
+    let token = sign_token(
+        &state.jwt_secret,
+        POD_TOKEN,
+        None,
+        PodClaims {
+            ws_id: ws.id.clone(),
+            generation: ws.generation,
+        },
+    )?;
+    state
+        .runtime
+        .ensure_running(ws, env, host_key, state.ssh_ca.public_key_openssh(), &token)
+        .await
+        .map(|_| ())
+        .map_err(|e| ApiError::runtime(e.to_string()))
 }
 
 async fn whoami_handler(
@@ -514,7 +558,7 @@ async fn workspace_up_handler(
 pub(crate) async fn bring_up_workspace(
     state: &ApiState,
     caller: &CallerIdentity,
-    env: &agent_devbox_protocol::EnvSpec,
+    env: &EnvSpec,
     name: &str,
     repo_url: Option<String>,
     app_id: Option<&str>,
@@ -541,7 +585,19 @@ pub(crate) async fn bring_up_workspace(
             )));
         }
 
-        let ws = if existing.desired_state == WorkspaceDesiredState::Running {
+        let running = existing.desired_state == WorkspaceDesiredState::Running;
+        // Kubernetes is the truth: a `running` record without a pod is started again, unless
+        // another request may still be starting it.
+        let lost = running
+            && existing.started_at < Some(Utc::now() - chrono::Duration::seconds(START_GRACE_SECS))
+            && state
+                .runtime
+                .inspect_status(&existing)
+                .await
+                .map_err(|e| ApiError::runtime(e.to_string()))?
+                .status
+                == WorkspaceRuntimeStatus::Stopped;
+        let ws = if running && !lost {
             existing
         } else {
             let lease = compute_initial_lease(
@@ -549,39 +605,33 @@ pub(crate) async fn bring_up_workspace(
                 env.runtime.default_lease_minutes,
                 env.runtime.max_lease_minutes,
             );
-            let woke = state
+            // Its Secret may be gone too, and with it the only copy of the host key.
+            let host_key = match lost {
+                true => {
+                    Some(generate_host_keypair().map_err(|e| ApiError::internal(e.to_string()))?)
+                }
+                false => None,
+            };
+            let (private, public) = host_key.unzip();
+            let (woke, ours) = state
                 .store
                 .set_workspace_running(
-                    &existing.id,
-                    &caller.principal_id,
+                    &existing,
                     lease,
+                    public.as_deref(),
                     state.max_running_per_user,
                 )
                 .await
                 .map_err(map_store_err)?;
-
-            let pod_token = sign_pod_token(
-                &state.jwt_secret,
-                &woke.id,
-                woke.generation,
-                &woke.owner_id,
-                POD_TOKEN_TTL_SECS,
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-
-            if let Err(err) = state
-                .runtime
-                .ensure_running(
-                    &woke,
-                    env,
-                    "",
-                    state.ssh_ca.public_key_openssh(),
-                    &pod_token,
-                )
-                .await
-            {
-                let _ = state.store.set_workspace_stopped(&woke.id).await;
-                return Err(ApiError::runtime(err.to_string()));
+            if !ours {
+                return Ok((woke, false));
+            }
+            let started = start_pod(state, env, &woke, &private.unwrap_or_default()).await;
+            if let Err(err) = started {
+                if let Err(stop) = stop_workspace(state, &woke, "start failed", None).await {
+                    tracing::warn!(workspace_id = %woke.id, error = %stop.message, "could not stop a workspace that failed to start");
+                }
+                return Err(err);
             }
             woke
         };
@@ -637,28 +687,19 @@ pub(crate) async fn bring_up_workspace(
             map_store_err(err)
         })?;
 
-    let pod_token = sign_pod_token(
-        &state.jwt_secret,
-        &ws.id,
-        ws.generation,
-        &ws.owner_id,
-        POD_TOKEN_TTL_SECS,
-    )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    if let Err(err) = state
-        .runtime
-        .ensure_running(
-            &ws,
-            env,
-            &host_priv_pem,
-            state.ssh_ca.public_key_openssh(),
-            &pod_token,
-        )
-        .await
-    {
-        let _ = state.store.set_workspace_deleted(&ws.id).await;
-        return Err(ApiError::runtime(err.to_string()));
+    if let Err(err) = start_pod(state, env, &ws, &host_priv_pem).await {
+        // Leave no claim without a record: nothing would ever delete it.
+        let cleaned = match state.runtime.delete_workspace(&ws).await {
+            Ok(()) => state.store.set_workspace_deleted(&ws.id).await,
+            Err(delete) => {
+                tracing::warn!(workspace_id = %ws.id, error = %delete, "could not clean up a workspace that failed to start; it stays, stopped");
+                state.store.set_workspace_stopped(&ws, ws.disk_state).await
+            }
+        };
+        if let Err(store) = cleaned {
+            tracing::warn!(workspace_id = %ws.id, error = %store, "could not record a workspace that failed to start");
+        }
+        return Err(err);
     }
 
     state
@@ -708,12 +749,7 @@ async fn workspace_show_handler(
     axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<WorkspaceView> {
-    let ws = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &id_or_name)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))?;
+    let ws = owned_workspace(&state, &caller, &id_or_name).await?;
     ok_json(state.build_workspace_view(&ws).await?)
 }
 
@@ -722,12 +758,7 @@ async fn workspace_upgrade_handler(
     axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(key): Path<String>,
 ) -> ApiResult<agent_devbox_protocol::WorkspaceUpgradeResponse> {
-    let old = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &key)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found("workspace not found"))?;
+    let old = owned_workspace(&state, &caller, &key).await?;
     let env = state
         .catalog
         .get(&old.env_id)
@@ -778,19 +809,7 @@ async fn workspace_upgrade_handler(
             }) {
                 return Err(ApiError::conflict("workspace changed during upgrade"));
             }
-            let token = sign_pod_token(
-                &state.jwt_secret,
-                &ws.id,
-                ws.generation,
-                &ws.owner_id,
-                POD_TOKEN_TTL_SECS,
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-            state
-                .runtime
-                .ensure_running(&ws, env, "", state.ssh_ca.public_key_openssh(), &token)
-                .await
-                .map_err(|e| ApiError::runtime(e.to_string()))?;
+            start_pod(&state, env, &ws, "").await?;
         }
         Ok(())
     }
@@ -811,16 +830,9 @@ async fn workspace_upgrade_handler(
         .await;
     if let Err(err) = result {
         if err.code != ErrorCode::Conflict {
-            state
-                .runtime
-                .scale_to_zero(&ws)
-                .await
-                .map_err(|e| ApiError::runtime(e.to_string()))?;
-            state
-                .store
-                .set_workspace_stopped(&ws.id)
-                .await
-                .map_err(map_store_err)?;
+            if let Err(stop) = stop_workspace(&state, &ws, "upgrade failed", None).await {
+                tracing::warn!(workspace_id = %ws.id, error = %stop.message, "could not stop a workspace whose upgrade failed");
+            }
         }
         return Err(err);
     }
@@ -836,25 +848,7 @@ async fn workspace_extend_handler(
     Path(id_or_name): Path<String>,
     Json(req): Json<WorkspaceExtendRequest>,
 ) -> ApiResult<WorkspaceView> {
-    let ws = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &id_or_name)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))?;
-
-    if ws.desired_state != WorkspaceDesiredState::Running {
-        return Err(
-            ApiError::new(ErrorCode::WorkspaceStopped, "workspace is stopped")
-                .with_hint(format!("Run: agent-devbox open {}", ws.slug)),
-        );
-    }
-    let env = state
-        .catalog
-        .get(&ws.env_id)
-        .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
-    check_env_access_or_err(&state, &caller, env).await?;
-
+    let (ws, env) = owned_running_workspace(&state, &caller, &id_or_name).await?;
     let now = Utc::now();
     let requested = req.minutes.unwrap_or(env.runtime.default_lease_minutes);
     let cur_stop = ws.stop_at.unwrap_or(now);
@@ -891,25 +885,9 @@ async fn workspace_stop_handler(
     axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<WorkspaceView> {
-    let ws = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &id_or_name)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))?;
+    let ws = owned_workspace(&state, &caller, &id_or_name).await?;
 
-    let stopped = state
-        .store
-        .set_workspace_stopped(&ws.id)
-        .await
-        .map_err(map_store_err)?;
-    state
-        .notify_tunnel_revoke(&ws.id, "workspace stopped")
-        .await;
-    if let Err(err) = state.runtime.scale_to_zero(&ws).await {
-        tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero returned error");
-    }
-
+    let stopped = stop_workspace(&state, &ws, "workspace stopped", None).await?;
     state
         .record_audit(
             &caller.principal_id,
@@ -929,12 +907,7 @@ async fn workspace_delete_handler(
     axum::Extension(caller): axum::Extension<CallerIdentity>,
     Path(id_or_name): Path<String>,
 ) -> ApiResult<WorkspaceDeleteResponse> {
-    let ws = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &id_or_name)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))?;
+    let ws = owned_workspace(&state, &caller, &id_or_name).await?;
 
     let response =
         crate::apps::disks::delete_workspace(&state, &ws, &caller.principal_id, &caller.upn)
@@ -949,25 +922,7 @@ async fn workspace_ssh_cert_handler(
     headers: HeaderMap,
     Json(req): Json<SshCertRequest>,
 ) -> ApiResult<SshCertResponse> {
-    let ws = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &id_or_name)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))?;
-
-    let env = state
-        .catalog
-        .get(&ws.env_id)
-        .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
-    check_env_access_or_err(&state, &caller, env).await?;
-
-    if ws.desired_state != WorkspaceDesiredState::Running {
-        return Err(
-            ApiError::new(ErrorCode::WorkspaceStopped, "workspace is stopped")
-                .with_hint(format!("Run: agent-devbox open {}", ws.slug)),
-        );
-    }
+    let (ws, _) = owned_running_workspace(&state, &caller, &id_or_name).await?;
     crate::apps::session::require_writer_session(&state, &ws, &headers).await?;
 
     let signed = state
@@ -1016,59 +971,32 @@ async fn workspace_tunnel_ticket_handler(
     Path(id_or_name): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<TunnelTicketResponse> {
-    let ws = state
-        .store
-        .get_workspace_for_owner(&caller.principal_id, &id_or_name)
-        .await
-        .map_err(map_store_err)?
-        .ok_or_else(|| ApiError::not_found(format!("workspace `{id_or_name}` not found")))?;
-
-    let env = state
-        .catalog
-        .get(&ws.env_id)
-        .ok_or_else(|| ApiError::not_found("workspace environment no longer in catalog"))?;
-    check_env_access_or_err(&state, &caller, env).await?;
-
-    // NEVER auto-wake a stopped pod on tunnel-ticket!
-    if ws.desired_state != WorkspaceDesiredState::Running {
-        return Err(
-            ApiError::new(ErrorCode::WorkspaceStopped, "workspace is stopped")
-                .with_hint(format!("Run: agent-devbox open {}", ws.slug)),
-        );
-    }
-
+    let (ws, _) = owned_running_workspace(&state, &caller, &id_or_name).await?;
     let inspect = state
         .runtime
         .inspect_status(&ws)
         .await
         .map_err(|e| ApiError::runtime(e.to_string()))?;
 
-    let Some(pod_addr) = inspect.pod_addr else {
-        return Err(
-            ApiError::new(ErrorCode::WorkspaceStopped, "workspace pod is not ready")
-                .with_hint(format!("Run: agent-devbox open {}", ws.slug)),
-        );
-    };
-    if inspect.status != WorkspaceRuntimeStatus::Running {
-        return Err(ApiError::new(
-            ErrorCode::WorkspaceStopped,
-            format!("workspace status is {:?}, not running", inspect.status),
-        )
-        .with_hint(format!("Run: agent-devbox open {}", ws.slug)));
-    }
+    let pod_addr = inspect
+        .pod_addr
+        .filter(|_| inspect.status == WorkspaceRuntimeStatus::Running)
+        .ok_or_else(|| not_running(&ws, "workspace pod is not ready"))?;
     let editor_session =
         crate::apps::session::require_writer_session(&state, &ws, &headers).await?;
 
-    let (ticket, expires_at) = sign_tunnel_ticket(
-        &state.jwt_secret,
-        &ws.id,
-        ws.generation,
-        &ws.owner_id,
-        &pod_addr.to_string(),
-        TUNNEL_TICKET_TTL_SECS,
-        editor_session.as_deref(),
-    )
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let expires_at = Utc::now() + chrono::Duration::seconds(TUNNEL_TICKET_TTL_SECS);
+    let ticket = sign_token(
+        &state.ticket_secret,
+        TUNNEL_TICKET,
+        Some(expires_at),
+        TicketClaims {
+            ws_id: ws.id.clone(),
+            generation: ws.generation,
+            pod_addr: pod_addr.to_string(),
+            editor_session,
+        },
+    )?;
 
     state
         .record_audit(
@@ -1100,7 +1028,9 @@ pub(crate) async fn require_pod_workspace(
 ) -> Result<WorkspaceRecord, ApiError> {
     let token = extract_bearer_token(headers)
         .ok_or_else(|| ApiError::unauthorized("missing pod workspace bearer token"))?;
-    let claims = verify_pod_token(&state.jwt_secret, token)?;
+    let claims: PodClaims = verify_token(&state.jwt_secret, POD_TOKEN, token)
+        .ok_or_else(|| ApiError::unauthorized("invalid pod workspace token"))?
+        .body;
     let ws = state
         .store
         .get_workspace_by_id(&claims.ws_id)
@@ -1153,25 +1083,11 @@ async fn pod_extend_handler(
 async fn pod_stop_handler(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    body: bytes::Bytes,
+    report: Option<Json<PodStopRequest>>,
 ) -> ApiResult<WorkspaceView> {
     let ws = require_pod_workspace(&state, &headers).await?;
-    // The body is optional: older helpers send none.
-    let report: Option<PodStopRequest> = if body.iter().all(u8::is_ascii_whitespace) {
-        None
-    } else {
-        Some(
-            serde_json::from_slice(&body)
-                .map_err(|e| ApiError::invalid_input(format!("invalid stop report: {e}")))?,
-        )
-    };
-    let stopped = crate::apps::disks::stop_from_pod(&state, &ws, report).await?;
-    state
-        .notify_tunnel_revoke(&ws.id, "pod requested stop")
-        .await;
-    if let Err(err) = state.runtime.scale_to_zero(&ws).await {
-        tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero returned error");
-    }
+    let report = report.map(|Json(r)| r).unwrap_or_default();
+    let stopped = stop_from_pod(&state, &ws, "pod requested stop", report).await?;
     ok_json(state.build_workspace_view(&stopped).await?)
 }
 
@@ -1220,7 +1136,7 @@ async fn pod_skill_handler(
 async fn internal_heartbeat_handler(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(req): Json<RelayHeartbeat>,
+    Json(req): Json<TunnelHeartbeatRequest>,
 ) -> ApiResult<TunnelHeartbeatResponse> {
     verify_internal_secret(&headers, &state.internal_secret)?;
     let resp = state

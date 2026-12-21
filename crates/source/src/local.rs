@@ -21,7 +21,7 @@
 //! one long-lived `git cat-file --batch` per repository, so reading a whole commit starts
 //! at most three processes, not two per file.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -624,32 +624,15 @@ impl Inner {
         // unstamped directory that nothing will ever adopt.
         let id = self.next_counter("next-id", FIRST_REPO_ID)?;
         self.init_bare(&self.repo_git_dir(id))?;
-        let mut properties = BTreeMap::new();
-        properties.insert(stamps::REPO_APP_ID.to_string(), req.app_id.clone());
-        properties.insert(stamps::REPO_SLUG.to_string(), req.slug.clone());
         let repo = RepoRef {
             id,
             full_name: format!("local/app-{}", req.app_id),
             private: true,
             actions_enabled: false,
-            properties,
+            properties: req.stamps(),
         };
         write_json(&self.repo_meta_path(id), &repo)?;
         Ok(repo)
-    }
-
-    fn stamp(
-        &self,
-        repo_id: u64,
-        properties: &BTreeMap<String, String>,
-    ) -> Result<(), SourceError> {
-        let mut repo = self
-            .load_repo(repo_id)?
-            .ok_or_else(|| SourceError::NotFound(format!("repository {repo_id}")))?;
-        for (k, v) in properties {
-            repo.properties.insert(k.clone(), v.clone());
-        }
-        write_json(&self.repo_meta_path(repo_id), &repo)
     }
 
     fn read_ref(&self, git_dir: &Path, branch: &str) -> Result<Option<String>, SourceError> {
@@ -826,11 +809,7 @@ impl Inner {
             )?;
             match out.code {
                 Some(0) => {}
-                Some(1) => {
-                    return Err(SourceError::Denied(format!(
-                        "refs/heads/{branch}: {new} does not descend from {old}; branches only fast-forward"
-                    )))
-                }
+                Some(1) => return Ok(RefAdvance::NotFastForward),
                 _ => return Err(out.failure("merge-base")),
             }
         }
@@ -1179,15 +1158,6 @@ impl SourceHost for LocalHost {
         self.run(move |h| h.load_repo(repo_id)).await
     }
 
-    async fn stamp_repo(
-        &self,
-        repo_id: u64,
-        properties: &BTreeMap<String, String>,
-    ) -> Result<(), SourceError> {
-        let properties = properties.clone();
-        self.run(move |h| h.stamp(repo_id, &properties)).await
-    }
-
     async fn list_app_repos(&self) -> Result<Vec<RepoRef>, SourceError> {
         self.run(|h| {
             Ok(h.all_repos()?
@@ -1324,6 +1294,7 @@ mod tests {
         host.provision_repo(&ProvisionRepo {
             app_id: "loc000000001".into(),
             slug: "local".into(),
+            env_id: "general-dev".into(),
             description: String::new(),
         })
         .await
@@ -1432,11 +1403,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             host.advance_ref(repo.id, "draft", Some(&second), &unrelated)
-                .await,
-            Err(SourceError::Denied(_))
-        ));
+                .await
+                .unwrap(),
+            RefAdvance::NotFastForward
+        );
         assert_eq!(host.read_ref(repo.id, "draft").await.unwrap(), Some(second));
 
         // A repository directory without its stamp file is never adopted.

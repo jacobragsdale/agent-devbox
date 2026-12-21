@@ -1,20 +1,17 @@
 //! Registry operations through `skopeo`. Nothing from an image is ever executed: the
 //! deployer only moves manifests and blobs between an archive and registries.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::config::RegistrySettings;
-use crate::manifests::{image_repository, is_image_digest};
+use crate::manifests::{image_ref, image_repository, is_image_digest};
 
 #[async_trait]
 pub trait Registry: Send + Sync {
@@ -30,7 +27,23 @@ pub trait Registry: Send + Sync {
     /// Copies `<source>/<app_id>@<digest>` to `<registry>/<app_id>@<digest>` unchanged.
     async fn copy_by_digest(&self, app_id: &str, digest: &str) -> Result<()>;
 
+    /// Whether the target registry holds the digest. `false` only when the registry said so:
+    /// an unreachable registry or a refused login is an error, never "missing".
     async fn has_digest(&self, app_id: &str, digest: &str) -> Result<bool>;
+}
+
+/// The registry must store the archive's own manifest: a copy that would change its digest
+/// fails instead of pushing.
+const COPY: [&str; 4] = ["copy", "--retry-times", "2", "--preserve-digests"];
+
+fn push_flags(prefix: &str, authfile: Option<&Path>, insecure: bool, args: &mut Vec<OsString>) {
+    if let Some(authfile) = authfile {
+        args.push(format!("{prefix}authfile").into());
+        args.push(authfile.as_os_str().to_owned());
+    }
+    if insecure {
+        args.push(format!("{prefix}tls-verify=false").into());
+    }
 }
 
 pub struct SkopeoRegistry {
@@ -54,32 +67,13 @@ impl SkopeoRegistry {
             .to_str()
             .filter(|p| !p.contains(':'))
             .ok_or_else(|| anyhow!("archive path must be UTF-8 without ':'"))?;
-        let s = &self.settings;
-        // The registry must store the archive's own manifest: its digest was checked against
-        // the layout before the push, and a converted manifest would not match it.
-        let mut args: Vec<OsString> = vec![
-            "copy".into(),
-            "--retry-times".into(),
-            "2".into(),
-            "--preserve-digests".into(),
-        ];
+        let mut args = COPY.map(OsString::from).to_vec();
         args.push("--digestfile".into());
         args.push(digest_file.as_os_str().to_owned());
-        if let Some(auth) = &s.authfile {
-            args.push("--dest-authfile".into());
-            args.push(auth.as_os_str().to_owned());
-        }
-        if s.insecure {
-            args.push("--dest-tls-verify=false".into());
-        }
+        self.target_flags("--dest-", &mut args);
         args.push(format!("oci-archive:{archive}").into());
-        args.push(
-            format!(
-                "docker://{}:r{release_number}",
-                image_repository(&s.registry, app_id)
-            )
-            .into(),
-        );
+        let repository = image_repository(&self.settings.registry, app_id);
+        args.push(format!("docker://{repository}:r{release_number}").into());
         Ok(args)
     }
 
@@ -89,61 +83,38 @@ impl SkopeoRegistry {
             .source_registry
             .as_deref()
             .ok_or_else(|| anyhow!("--source-registry is not configured"))?;
-        let mut args: Vec<OsString> = vec![
-            "copy".into(),
-            "--retry-times".into(),
-            "2".into(),
-            // A copy that would change the manifest digest fails instead of pushing.
-            "--preserve-digests".into(),
-        ];
-        if let Some(auth) = &s.source_authfile {
-            args.push("--src-authfile".into());
-            args.push(auth.as_os_str().to_owned());
-        }
-        if s.source_insecure {
-            args.push("--src-tls-verify=false".into());
-        }
-        if let Some(auth) = &s.authfile {
-            args.push("--dest-authfile".into());
-            args.push(auth.as_os_str().to_owned());
-        }
-        if s.insecure {
-            args.push("--dest-tls-verify=false".into());
-        }
-        args.push(format!("docker://{}@{digest}", image_repository(source, app_id)).into());
-        args.push(
-            format!(
-                "docker://{}@{digest}",
-                image_repository(&s.registry, app_id)
-            )
-            .into(),
+        let mut args = COPY.map(OsString::from).to_vec();
+        push_flags(
+            "--src-",
+            s.source_authfile.as_deref(),
+            s.source_insecure,
+            &mut args,
         );
+        self.target_flags("--dest-", &mut args);
+        for registry in [source, s.registry.as_str()] {
+            args.push(format!("docker://{}", image_ref(registry, app_id, digest)).into());
+        }
         Ok(args)
     }
 
     pub fn inspect_args(&self, app_id: &str, digest: &str) -> Vec<OsString> {
-        let s = &self.settings;
-        let mut args: Vec<OsString> = vec![
-            "inspect".into(),
-            "--no-tags".into(),
-            "--format".into(),
-            "{{.Digest}}".into(),
-        ];
-        if let Some(auth) = &s.authfile {
-            args.push("--authfile".into());
-            args.push(auth.as_os_str().to_owned());
-        }
-        if s.insecure {
-            args.push("--tls-verify=false".into());
-        }
+        let mut args = ["inspect", "--no-tags", "--format", "{{.Digest}}"]
+            .map(OsString::from)
+            .to_vec();
+        self.target_flags("--", &mut args);
         args.push(
             format!(
-                "docker://{}@{digest}",
-                image_repository(&s.registry, app_id)
+                "docker://{}",
+                image_ref(&self.settings.registry, app_id, digest)
             )
             .into(),
         );
         args
+    }
+
+    fn target_flags(&self, prefix: &str, args: &mut Vec<OsString>) {
+        let s = &self.settings;
+        push_flags(prefix, s.authfile.as_deref(), s.insecure, args);
     }
 
     async fn run(&self, args: Vec<OsString>) -> Result<SkopeoOutput> {
@@ -171,6 +142,14 @@ impl SkopeoRegistry {
         })
     }
 }
+
+/// How `skopeo inspect` reports that a registry has no such manifest or repository: the
+/// registry API's `MANIFEST_UNKNOWN` and `NAME_UNKNOWN` errors.
+const NOT_FOUND: &[&str] = &[
+    "manifest unknown",
+    "name unknown",
+    "repository name not known",
+];
 
 struct SkopeoOutput {
     success: bool,
@@ -235,94 +214,14 @@ impl Registry for SkopeoRegistry {
 
     async fn has_digest(&self, app_id: &str, digest: &str) -> Result<bool> {
         let out = self.run(self.inspect_args(app_id, digest)).await?;
-        if !out.success {
-            tracing::debug!(app_id, digest, stderr = %out.stderr, "digest not found in registry");
+        if out.success {
+            return Ok(out.stdout.trim() == digest);
+        }
+        let stderr = out.stderr.to_ascii_lowercase();
+        if NOT_FOUND.iter().any(|m| stderr.contains(m)) {
             return Ok(false);
         }
-        Ok(out.stdout.trim() == digest)
-    }
-}
-
-/// Records pushes and copies as planned actions. Lookups still reach the real registry.
-pub struct DryRunRegistry {
-    inner: Arc<dyn Registry>,
-    planned: Arc<Mutex<Vec<Value>>>,
-    assumed: Mutex<HashSet<(String, String)>>,
-    assume_all: bool,
-}
-
-impl DryRunRegistry {
-    pub fn new(inner: Arc<dyn Registry>, planned: Arc<Mutex<Vec<Value>>>) -> Self {
-        Self {
-            inner,
-            planned,
-            assumed: Mutex::new(HashSet::new()),
-            assume_all: false,
-        }
-    }
-
-    /// For a dry run without a registry: every image is assumed present, and the
-    /// assumption is recorded as an `assume_image` action.
-    pub fn assuming_images(mut self) -> Self {
-        self.assume_all = true;
-        self
-    }
-
-    fn record(&self, value: Value) {
-        if let Ok(mut planned) = self.planned.lock() {
-            planned.push(value);
-        }
-    }
-}
-
-#[async_trait]
-impl Registry for DryRunRegistry {
-    async fn import_archive(
-        &self,
-        archive: &Path,
-        app_id: &str,
-        release_number: u32,
-    ) -> Result<String> {
-        self.record(json!({
-            "action": "import",
-            "archive": archive.display().to_string(),
-            "app_id": app_id,
-            "tag": format!("r{release_number}"),
-        }));
-        bail!("dry run: nothing was pushed")
-    }
-
-    async fn copy_by_digest(&self, app_id: &str, digest: &str) -> Result<()> {
-        self.record(json!({ "action": "copy_image", "app_id": app_id, "digest": digest }));
-        if let Ok(mut assumed) = self.assumed.lock() {
-            assumed.insert((app_id.to_string(), digest.to_string()));
-        }
-        Ok(())
-    }
-
-    async fn has_digest(&self, app_id: &str, digest: &str) -> Result<bool> {
-        let assumed = self
-            .assumed
-            .lock()
-            .map(|a| a.contains(&(app_id.to_string(), digest.to_string())))
-            .unwrap_or(false);
-        if assumed {
-            return Ok(true);
-        }
-        if self.assume_all {
-            self.record(json!({ "action": "assume_image", "app_id": app_id, "digest": digest }));
-            if let Ok(mut assumed) = self.assumed.lock() {
-                assumed.insert((app_id.to_string(), digest.to_string()));
-            }
-            return Ok(true);
-        }
-        match self.inner.has_digest(app_id, digest).await {
-            Ok(found) => Ok(found),
-            Err(e) => {
-                tracing::warn!(error = %e, "dry run: registry lookup failed; assuming the image is absent");
-                Ok(false)
-            }
-        }
+        bail!("skopeo inspect failed: {}", out.stderr)
     }
 }
 
@@ -461,7 +360,11 @@ mod tests {
                 "#!/bin/sh\n\
                  case \"$1\" in\n\
                  copy) while [ $# -gt 0 ]; do if [ \"$1\" = --digestfile ]; then printf '%s\\n' {DIGEST} > \"$2\"; fi; shift; done; exit 0;;\n\
-                 inspect) printf '%s\\n' {DIGEST}; exit 0;;\n\
+                 inspect) case \"$*\" in\n\
+                   *{DIGEST}) printf '%s\\n' {DIGEST}; exit 0;;\n\
+                   *@sha256:b*) echo 'reading manifest: manifest unknown' >&2; exit 1;;\n\
+                   *) echo 'pinging container registry: connection refused' >&2; exit 1;;\n\
+                 esac;;\n\
                  esac\nexit 3\n"
             ),
         )
@@ -476,8 +379,12 @@ mod tests {
             DIGEST
         );
         assert!(reg.has_digest("abc", DIGEST).await.unwrap());
-        let other = format!("sha256:{}", "b".repeat(64));
-        assert!(!reg.has_digest("abc", &other).await.unwrap());
+        let missing = format!("sha256:{}", "b".repeat(64));
+        assert!(!reg.has_digest("abc", &missing).await.unwrap());
+        // A registry that did not answer has not said the image is missing.
+        let unknown = format!("sha256:{}", "c".repeat(64));
+        let err = reg.has_digest("abc", &unknown).await.unwrap_err();
+        assert!(err.to_string().contains("connection refused"), "{err}");
         // The scratch directory for the digest file is removed after use.
         assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 1);
     }

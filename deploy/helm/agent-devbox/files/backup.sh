@@ -15,62 +15,14 @@
 #                       never on a command line.
 #   ADB_BACKUP_RETAIN   dumps to keep (default 14).
 #
-# The Helm chart runs this same file (deploy/helm/agent-devbox/files/backup.sh) from a
-# CronJob; docs/apps-operations.md shows how to run it against deploy/compose.yaml.
+# The chart runs this from a CronJob; docs/apps-operations.md shows how to run it against
+# deploy/compose.yaml.
 set -euo pipefail
 
 prog="backup.sh"
 
-# --- libpq URL without its password (same block in restore.sh) ---------------------------
-# Every user on a host can read a process's arguments, so the password is split out of the
-# URL into a PGPASSFILE in a private directory, and only the rest goes on a command line.
-passdir=""
-conn_url=""
-remove_passdir() {
-  if [ -n "$passdir" ]; then
-    rm -rf -- "${passdir:?}"
-  fi
-}
-trap remove_passdir EXIT
-
-url_decode() {
-  local s="${1//\\/\\\\}"
-  printf '%b' "${s//%/\\x}"
-}
-
-# Sets conn_url, and PGPASSFILE when the URL carries a password. Call it directly, not in $(...).
-use_database_url() {
-  local url="${1:?}" scheme rest authority userinfo password escaped
-  case "$url" in
-    postgres://* | postgresql://*) ;;
-    *)
-      echo "$prog: the database URL must start with postgres:// or postgresql://" >&2
-      exit 2
-      ;;
-  esac
-  case "$url" in
-    *[?\&]password=*)
-      echo "$prog: put the password in the URL's user part, not in a password= parameter" >&2
-      exit 2
-      ;;
-  esac
-  scheme="${url%%://*}"
-  rest="${url#*://}"
-  authority="${rest%%[/?#]*}"
-  conn_url="$url"
-  case "$authority" in *@*) ;; *) return 0 ;; esac
-  userinfo="${authority%@*}"
-  case "$userinfo" in *:*) ;; *) return 0 ;; esac
-  password="$(url_decode "${userinfo#*:}")"
-  escaped="${password//\\/\\\\}"
-  escaped="${escaped//:/\\:}"
-  passdir="$(mktemp -d)"
-  printf '*:*:*:*:%s\n' "$escaped" >"$passdir/pgpass"
-  chmod 0600 "$passdir/pgpass"
-  export PGPASSFILE="$passdir/pgpass"
-  conn_url="${scheme}://${userinfo%%:*}@${authority##*@}${rest:${#authority}}"
-}
-# ------------------------------------------------------------------------------------------
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/database-url.sh"
 
 if [ "$#" -ne 1 ]; then
   echo "usage: DATABASE_URL=postgres://... $0 DEST_DIR" >&2

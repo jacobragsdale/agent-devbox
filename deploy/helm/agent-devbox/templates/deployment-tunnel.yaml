@@ -1,6 +1,6 @@
 {{- if .Values.tunnel.enabled }}
 # Tunnel deployment has ZERO Kubernetes RBAC, ZERO CA private keys, and no database credentials.
-# It validates short-lived tunnel JWTs and relays WebSocket traffic <-> pod :2222 only.
+# It validates short-lived tunnel tickets and relays WebSocket traffic <-> pod :2222 only.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -58,11 +58,11 @@ spec:
               containerPort: {{ .Values.tunnel.port }}
               protocol: TCP
           env:
-            - name: ADB_JWT_SECRET
+            - name: ADB_TICKET_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.tunnel.existingSecret }}
-                  key: ADB_JWT_SECRET
+                  key: ADB_TICKET_SECRET
             - name: ADB_INTERNAL_SECRET
               valueFrom:
                 secretKeyRef:

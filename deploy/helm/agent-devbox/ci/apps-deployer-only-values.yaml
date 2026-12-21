@@ -10,17 +10,14 @@ apps:
     dev: contoso-apps-dev.example.com
     prod: contoso-apps.example.net
   gateway:
-    kind: nginx
-    namespace: ingress-nginx
-    podLabel: app.kubernetes.io/name=ingress-nginx
-    ingressClass: nginx
+    namespace: traefik
     authzUrl: https://devbox.contoso.internal/gateway/v1/authz
-    extraAuthIngressAnnotations:
-      nginx.ingress.kubernetes.io/backend-protocol: HTTPS
-      nginx.ingress.kubernetes.io/upstream-vhost: devbox.contoso.internal
   authService:
     externalName: devbox.contoso.internal
     port: 443
+    annotations:
+      traefik.ingress.kubernetes.io/service.serversscheme: https
+      traefik.ingress.kubernetes.io/service.passhostheader: "false"
   deployer:
     apiUrl: https://devbox.contoso.internal
     apiEgress:

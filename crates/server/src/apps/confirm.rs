@@ -391,17 +391,11 @@ async fn effect_for(
                 .map(str::to_owned)
                 .or_else(|| state.app_settings.prod_host(&app.slug))
                 .ok_or_else(|| ApiError::internal("no production host"))?;
-            let rollback_prompt = if rec.kind == ConfirmationKind::Rollback {
-                let from_commit = rec.payload["from_commit"].as_str().unwrap_or_default();
-                // Draft unchanged since the release being left: the draft simply gains a
-                // checkpoint of the healthy release. Newer work: the owner is asked.
-                (app.draft.commit != from_commit).then(|| RollbackPrompt {
+            let rollback_prompt =
+                (rec.kind == ConfirmationKind::Rollback).then(|| RollbackPrompt {
                     release,
                     draft_commit: app.draft.commit.clone(),
-                })
-            } else {
-                None
-            };
+                });
             Ok(ConfirmEffect::ProdSwitch {
                 release,
                 prod_host,
@@ -542,51 +536,48 @@ pub async fn decide(
             }),
         )
         .await;
-    if let (
-        Decision::Applied(_),
-        ConfirmEffect::ProdSwitch {
-            release,
-            rollback_prompt: None,
-            ..
-        },
-    ) = (&decision, &effect)
+    // The draft is still the release being left: it gains a checkpoint of the healthy one.
+    // With newer work, or when the checkpoint fails, the owner is asked instead.
+    if let (Decision::Applied(_), ConfirmationKind::Rollback, Some(release)) =
+        (&decision, rec.kind, rec.release_number)
     {
-        if rec.kind == ConfirmationKind::Rollback {
-            start_from_release(state, actor, &app, *release, &rec.id).await;
+        if rec.payload["from_commit"].as_str() == Some(app.draft.commit.as_str()) {
+            if let Err(err) = start_from_release(state, actor, &app, release, &rec.id).await {
+                tracing::warn!(app_id = %app.id, error = %err.message, "could not add the rollback checkpoint; the owner is asked");
+            }
         }
     }
     Ok(decision)
 }
 
-/// After a rollback whose draft had no newer work: the draft gains a checkpoint holding the
-/// release production returned to.
+/// Adds a checkpoint of `release` to the draft and withdraws the rollback question.
 async fn start_from_release(
     state: &ApiState,
     actor: &CallerIdentity,
     app: &AppRecord,
     release: u32,
     confirmation_id: &str,
-) {
-    let record = match state.apps.get_release(&app.id, release).await {
-        Ok(Some(record)) => record,
-        _ => return,
-    };
-    let current = match state.apps.get_app(&app.id).await {
-        Ok(Some(current)) => current,
-        _ => return,
-    };
-    if let Err(err) = restore_app_with_message(
+) -> Result<(), ApiError> {
+    let record = state
+        .apps
+        .get_release(&app.id, release)
+        .await
+        .map_err(app_store_err)?
+        .ok_or_else(|| ApiError::internal("rolled back to a missing release"))?;
+    restore_app_with_message(
         state,
         actor,
-        current,
+        app.clone(),
         AppRestoreRequest {
             request_id: format!("rollback-{confirmation_id}"),
-            commit: record.source_commit.clone(),
+            commit: record.source_commit,
         },
         Some(format!("Start from release {release} after rollback")),
     )
-    .await
-    {
-        tracing::warn!(app_id = %app.id, error = %err.message, "could not add the rollback checkpoint");
-    }
+    .await?;
+    state
+        .apps
+        .clear_rollback_prompt(&app.id)
+        .await
+        .map_err(app_store_err)
 }

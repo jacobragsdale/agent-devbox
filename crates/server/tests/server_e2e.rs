@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,15 +9,15 @@ use agent_devbox_protocol::{
 };
 use agent_devbox_server::api_routes::{api_router, ApiState};
 use agent_devbox_server::auth::{
-    CachedDirectoryClient, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN, DEV_CAROL_UPN,
-    DEV_GROUP_FI_ID,
+    sign_token, CachedDirectoryClient, PodClaims, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID,
+    DEV_BOB_UPN, DEV_CAROL_UPN, DEV_GROUP_FI_ID, POD_TOKEN,
 };
 use agent_devbox_server::reconciler::{reconcile_once, revocation_sweep_once};
-use agent_devbox_server::runtime::MemoryRuntime;
+use agent_devbox_server::runtime::{MemoryRuntime, RuntimeCall};
 use agent_devbox_server::skills::SkillCache;
 use agent_devbox_server::ssh_ca::{generate_host_keypair, SshCa, DEFAULT_USER_CERT_TTL_SECS};
-use agent_devbox_server::store::{MemoryStore, Store};
-use agent_devbox_server::tunnel::{tunnel_sub_router, TunnelState};
+use agent_devbox_server::store::Store;
+use agent_devbox_server::tunnel::{tunnel_router, TunnelState};
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
@@ -34,6 +36,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tower::ServiceExt;
 
 const TEST_JWT_SECRET: &str = "test-jwt-secret-0123456789abcdef";
+const TEST_TICKET_SECRET: &str = "test-ticket-secret-0123456789abcdef";
 const TEST_INTERNAL_SECRET: &str = "test-internal-secret-abcdef0123456789";
 
 fn sample_catalog(skill_digest: &str) -> Catalog {
@@ -84,12 +87,19 @@ max_lease_minutes = 480
     Catalog::from_toml_str(&raw).expect("valid test catalog")
 }
 
+fn authenticated(url: &str, ticket: &str) -> Request<()> {
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {ticket}").parse().unwrap());
+    req
+}
+
 struct TestHarness {
     api_state: ApiState,
     tunnel_state: TunnelState,
     dev_dir: Arc<StaticDevDirectory>,
     runtime: Arc<MemoryRuntime>,
-    store: Arc<MemoryStore>,
+    store: Store,
     skills: Arc<SkillCache>,
     ssh_ca: Arc<SshCa>,
     router: Router,
@@ -108,7 +118,7 @@ impl TestHarness {
         let catalog = Arc::new(sample_catalog(&skill_digest));
         let dev_dir = Arc::new(StaticDevDirectory::seeded());
         let cached_dir = Arc::new(CachedDirectoryClient::with_default_ttl(dev_dir.clone()));
-        let store = Arc::new(MemoryStore::new());
+        let common::Db { store, apps, .. } = common::db().await;
         let runtime = Arc::new(MemoryRuntime::new());
         let ssh_ca = Arc::new(SshCa::generate().unwrap());
 
@@ -120,6 +130,7 @@ impl TestHarness {
             ssh_ca: ssh_ca.clone(),
             skills: skills.clone(),
             jwt_secret: TEST_JWT_SECRET.to_string(),
+            ticket_secret: TEST_TICKET_SECRET.to_string(),
             internal_secret: TEST_INTERNAL_SECRET.to_string(),
             dev_auth,
             tunnel_public_ws_url: String::new(),
@@ -127,11 +138,8 @@ impl TestHarness {
             max_running_per_user: 2,
             max_total_per_user: 5,
             heartbeat_extension_minutes: 30,
-            git_upstream_base_url: None,
-            git_upstream_token: None,
             http_client: reqwest::Client::new(),
-            in_process_tunnel: None,
-            apps: Arc::new(agent_devbox_server::apps::MemoryAppStore::new()),
+            apps,
             source: Arc::new(agent_devbox_source::MemoryHost::new()),
             templates: Arc::new(agent_devbox_server::apps::templates::TemplateSet::default()),
             app_settings: agent_devbox_server::apps::AppSettings::default(),
@@ -143,15 +151,13 @@ impl TestHarness {
         api_state.tunnel_internal_url = format!("http://{server_addr}");
 
         let tunnel_state = TunnelState::new(
-            TEST_JWT_SECRET.to_string(),
+            TEST_TICKET_SECRET.to_string(),
             TEST_INTERNAL_SECRET.to_string(),
             format!("http://{server_addr}"),
             Duration::from_secs(60),
-        )
-        .with_in_process_heartbeat(Arc::new(api_state.clone()));
-        api_state.in_process_tunnel = Some(tunnel_state.clone());
+        );
 
-        let router = api_router(api_state.clone()).merge(tunnel_sub_router(tunnel_state.clone()));
+        let router = api_router(api_state.clone()).merge(tunnel_router(tunnel_state.clone()));
         let serve_router = router.clone();
         tokio::spawn(async move {
             let _ = axum::serve(listener, serve_router).await;
@@ -492,15 +498,8 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let ticket: TunnelTicketResponse = TestHarness::unwrap_ok(val);
-    let ws_url = format!("{}?ticket={}", ticket.tunnel_ws_url, ticket.ticket);
 
     // 1. Valid CLI connection relays raw binary bytes cleanly.
-    let authenticated = |url: &str, ticket: &str| {
-        let mut req = url.into_client_request().unwrap();
-        req.headers_mut()
-            .insert("Authorization", format!("Bearer {ticket}").parse().unwrap());
-        req
-    };
     let (mut ws_stream, _) = connect_async(authenticated(&ticket.tunnel_ws_url, &ticket.ticket))
         .await
         .expect("tunnel should connect");
@@ -542,21 +541,10 @@ async fn tunnel_rejects_origin_replay_relays_bytes_and_never_auto_wakes() {
         other => panic!("expected HTTP 403 for Origin header, got {other:?}"),
     }
 
-    let ambiguous = authenticated(
-        &format!("{}?ticket={}", fresh.tunnel_ws_url, fresh.ticket),
-        &fresh.ticket,
-    );
-    let err = connect_async(ambiguous).await.unwrap_err();
-    match err {
-        tokio_tungstenite::tungstenite::Error::Http(resp) => {
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-            assert!(String::from_utf8_lossy(resp.body().as_deref().unwrap())
-                .contains("ambiguous tunnel ticket"));
-        }
-        _ => panic!("expected HTTP 401 for credentials in both header and URL"),
-    }
-    // 3. Replaying the same single-use ticket via the legacy URL must also fail.
-    let replay_err = connect_async(&ws_url).await.unwrap_err();
+    // 3. Replaying the same single-use ticket must also fail.
+    let replay_err = connect_async(authenticated(&ticket.tunnel_ws_url, &ticket.ticket))
+        .await
+        .unwrap_err();
     match replay_err {
         tokio_tungstenite::tungstenite::Error::Http(resp) => {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
@@ -633,8 +621,9 @@ async fn revocation_sweep_closes_live_tunnel_and_reaper_stops_expired_lease() {
         )
         .await;
     let ticket: TunnelTicketResponse = TestHarness::unwrap_ok(tval);
-    let ws_url = format!("{}?ticket={}", ticket.tunnel_ws_url, ticket.ticket);
-    let (mut ws_stream, _) = connect_async(&ws_url).await.unwrap();
+    let (mut ws_stream, _) = connect_async(authenticated(&ticket.tunnel_ws_url, &ticket.ticket))
+        .await
+        .unwrap();
 
     // Confirm tunnel is active and registered.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -777,10 +766,9 @@ async fn upgrade_rotates_principals_preserves_host_and_never_wakes_stopped_works
         )
         .await;
     let ticket: TunnelTicketResponse = TestHarness::unwrap_ok(ticket);
-    let (mut socket, _) =
-        connect_async(format!("{}?ticket={}", ticket.tunnel_ws_url, ticket.ticket))
-            .await
-            .unwrap();
+    let (mut socket, _) = connect_async(authenticated(&ticket.tunnel_ws_url, &ticket.ticket))
+        .await
+        .unwrap();
     let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await
         .unwrap()
@@ -825,4 +813,165 @@ async fn upgrade_rotates_principals_preserves_host_and_never_wakes_stopped_works
     let (_, body) = h.send_json("POST", url, DEV_BOB_UPN, None).await;
     let stopped = TestHarness::unwrap_ok::<agent_devbox_protocol::WorkspaceUpgradeResponse>(body);
     assert_eq!(stopped.workspace.status, WorkspaceRuntimeStatus::Stopped);
+}
+
+impl TestHarness {
+    async fn up(&self, name: &str) -> (StatusCode, Value) {
+        self.send_json(
+            "POST",
+            "/api/v1/workspaces",
+            DEV_BOB_UPN,
+            Some(json!({ "env_id": "fi/python-data", "name": name })),
+        )
+        .await
+    }
+
+    async fn record(&self, name: &str) -> Option<agent_devbox_server::store::WorkspaceRecord> {
+        self.store
+            .get_workspace_for_owner(DEV_BOB_PRINCIPAL_ID, name)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_that_fails_is_reported_and_tried_again() {
+    let h = TestHarness::new(true).await;
+    let up: WorkspaceUpResponse = TestHarness::unwrap_ok(h.up("lab").await.1);
+    let id = up.workspace.id;
+    h.runtime.set_failing(&[RuntimeCall::Stop]);
+    let (st, val) = h
+        .send_json("POST", "/api/v1/workspaces/lab/stop", DEV_BOB_UPN, None)
+        .await;
+    assert!(st.is_server_error(), "{st} {val}");
+    let running = agent_devbox_protocol::WorkspaceDesiredState::Running;
+    assert_eq!(h.record("lab").await.unwrap().desired_state, running);
+
+    // The reaper keeps trying until the pod is really scaled down.
+    let later = Utc::now() + ChronoDuration::hours(9);
+    assert_eq!(reconcile_once(&h.api_state, later).await.reaped_expired, 0);
+    assert_eq!(h.record("lab").await.unwrap().desired_state, running);
+    h.runtime.set_failing(&[]);
+    assert_eq!(reconcile_once(&h.api_state, later).await.reaped_expired, 1);
+    assert_ne!(h.record("lab").await.unwrap().desired_state, running);
+    assert_eq!(
+        h.runtime.get_state(&id).await.unwrap().status,
+        WorkspaceRuntimeStatus::Stopped
+    );
+
+    // So does the revocation sweep.
+    h.up("lab").await;
+    h.runtime.set_failing(&[RuntimeCall::Stop]);
+    h.dev_dir
+        .remove_group(DEV_BOB_PRINCIPAL_ID, DEV_GROUP_FI_ID)
+        .await;
+    assert_eq!(revocation_sweep_once(&h.api_state).await.revoked, 0);
+    h.runtime.set_failing(&[]);
+    assert_eq!(revocation_sweep_once(&h.api_state).await.revoked, 1);
+}
+
+#[tokio::test]
+async fn a_failed_create_leaves_no_disk_without_a_record() {
+    let h = TestHarness::new(true).await;
+    h.runtime.set_failing(&[RuntimeCall::Start]);
+    assert!(h.up("lab").await.0.is_server_error());
+    assert!(h.record("lab").await.is_none());
+
+    // When the clean-up fails too, the record stays, so its owner can delete it.
+    h.runtime
+        .set_failing(&[RuntimeCall::Start, RuntimeCall::Delete]);
+    assert!(h.up("lab").await.0.is_server_error());
+    assert!(h.record("lab").await.is_some());
+    h.runtime.set_failing(&[]);
+    let (st, val) = h
+        .send_json("DELETE", "/api/v1/workspaces/lab", DEV_BOB_UPN, None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{val}");
+    assert!(h.record("lab").await.is_none());
+}
+
+#[tokio::test]
+async fn up_starts_a_running_workspace_whose_pod_is_gone() {
+    let h = TestHarness::new(true).await;
+    let first: WorkspaceUpResponse = TestHarness::unwrap_ok(h.up("lab").await.1);
+    let id = first.workspace.id;
+    h.runtime.lose(&id).await;
+    // Just started: another request may still be creating the pod.
+    h.up("lab").await;
+    assert!(h.runtime.get_state(&id).await.is_none());
+
+    sqlx::query("UPDATE workspaces SET started_at = started_at - interval '5 minutes'")
+        .execute(h.store.pool())
+        .await
+        .unwrap();
+    // Two callers find it gone at the same time, and one of them starts it.
+    let (again, other) = tokio::join!(h.up("lab"), h.up("lab"));
+    let again: WorkspaceUpResponse = TestHarness::unwrap_ok(again.1);
+    let other: WorkspaceUpResponse = TestHarness::unwrap_ok(other.1);
+    assert_eq!(again.workspace.generation, other.workspace.generation);
+    assert!(!again.created);
+    assert_eq!(again.workspace.generation, first.workspace.generation + 1);
+    // Its Secret was lost with the pod, so it has a new host key, and the client is told.
+    assert_ne!(
+        again.workspace.host_public_key,
+        first.workspace.host_public_key
+    );
+    let pod = h.runtime.get_state(&id).await.unwrap();
+    let key = ssh_key::PrivateKey::from_openssh(&pod.host_private_key).unwrap();
+    let public = PublicKey::from_openssh(&again.workspace.host_public_key).unwrap();
+    assert_eq!(key.public_key().key_data(), public.key_data());
+}
+
+#[tokio::test]
+async fn pages_on_other_sites_and_the_relays_key_get_nothing_from_the_api() {
+    let h = TestHarness::new(true).await;
+    let up: WorkspaceUpResponse = TestHarness::unwrap_ok(h.up("lab").await.1);
+    let status = |req: Request<Body>| {
+        let router = h.router.clone();
+        async move { router.oneshot(req).await.unwrap().status() }
+    };
+    // What a browser that signs in by itself would send for a page elsewhere.
+    for origin in ["https://evil.example.org", "null"] {
+        let req = Request::post("/api/v1/workspaces/lab/stop")
+            .header("x-dev-user", DEV_BOB_UPN)
+            .header("origin", origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status(req).await, StatusCode::FORBIDDEN, "{origin}");
+    }
+    let pod_status = |secret: &str, kind: &str| {
+        let claims = PodClaims {
+            ws_id: up.workspace.id.clone(),
+            generation: up.workspace.generation,
+        };
+        let expires = Some(Utc::now() + ChronoDuration::minutes(5));
+        let token = sign_token(secret, kind, expires, claims).unwrap();
+        status(
+            Request::get("/api/v1/pod/status")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(pod_status(TEST_JWT_SECRET, POD_TOKEN).await, StatusCode::OK);
+    assert_eq!(
+        pod_status(TEST_TICKET_SECRET, POD_TOKEN).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        pod_status(TEST_JWT_SECRET, "user").await,
+        StatusCode::UNAUTHORIZED
+    );
+    // No bearer token signs a person in.
+    let token = sign_token(
+        TEST_JWT_SECRET,
+        "user",
+        None,
+        json!({ "sub": DEV_BOB_PRINCIPAL_ID }),
+    );
+    let req = Request::get("/api/v1/whoami")
+        .header("authorization", format!("Bearer {}", token.unwrap()))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(status(req).await, StatusCode::UNAUTHORIZED);
 }
