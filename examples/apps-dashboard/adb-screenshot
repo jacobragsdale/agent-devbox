@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+// Takes one screenshot of a page with the image's headless Chromium and reports what went wrong while it loaded.
+//
+//   adb-screenshot URL OUT.png [--width 1366] [--height 900] [--settle-ms 15000]
+//
+// Prints one JSON object: { path, width, height, elapsed_ms, page_errors }. `page_errors` holds console errors,
+// uncaught exceptions, failed requests and responses of 400 or more. The page counts as loaded once no request has
+// been in flight for 750 ms, or after --settle-ms, whichever comes first. Exit status 0 when the file was written.
+import { chromium } from "/opt/adb/tools/node_modules/playwright-core/index.mjs";
+
+function parse(argv) {
+  const options = { height: 900, settleMs: 15000, width: 1366 };
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    // An empty value keeps the default, so a caller can pass "$VAR" whether or not it is set.
+    const next = (fallback) => {
+      const value = argv[(i += 1)] ?? "";
+      return value === "" ? fallback : Number.parseInt(value, 10);
+    };
+    if (arg === "--width") options.width = next(options.width);
+    else if (arg === "--height") options.height = next(options.height);
+    else if (arg === "--settle-ms") options.settleMs = next(options.settleMs);
+    else positional.push(arg);
+  }
+  if (positional.length !== 2 || !Number.isFinite(options.width) || !Number.isFinite(options.height)) {
+    process.stderr.write("usage: adb-screenshot URL OUT.png [--width N] [--height N] [--settle-ms N]\n");
+    process.exit(2);
+  }
+  return { ...options, out: positional[1], url: positional[0] };
+}
+
+const { url, out, width, height, settleMs } = parse(process.argv.slice(2));
+const started = Date.now();
+const errors = [];
+const note = (text) => {
+  if (errors.length < 50) errors.push(text.slice(0, 500));
+};
+
+const browser = await chromium.launch({
+  args: ["--disable-dev-shm-usage", "--disable-gpu"],
+  executablePath: process.env.ADB_CHROMIUM || undefined,
+});
+try {
+  const page = await browser.newPage({ viewport: { height, width } });
+  const inFlight = new Set();
+  let lastActivity = Date.now();
+  // Long-lived connections, such as the dev server's live-reload socket, never finish and are not counted.
+  const counted = (request) => !["eventsource", "websocket"].includes(request.resourceType());
+  page.on("request", (request) => {
+    if (counted(request)) inFlight.add(request);
+    lastActivity = Date.now();
+  });
+  // Chromium reports a worker's script twice and finishes one, so a finished URL settles every request for it.
+  const settled = (request) => {
+    for (const pending of inFlight) if (pending.url() === request.url()) inFlight.delete(pending);
+    lastActivity = Date.now();
+  };
+  page.on("requestfinished", settled);
+  page.on("requestfailed", (request) => {
+    settled(request);
+    note(`request failed: ${request.method()} ${request.url()} ${request.failure()?.errorText ?? ""}`);
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) note(`HTTP ${response.status()}: ${response.request().method()} ${response.url()}`);
+  });
+  page.on("console", (message) => {
+    if (message.type() === "error") note(`console error: ${message.text()}`);
+  });
+  page.on("pageerror", (error) => note(`page error: ${error.message}`));
+
+  await page.goto(url, { timeout: settleMs + 15000, waitUntil: "load" });
+  const deadline = started + settleMs;
+  while (Date.now() < deadline && (inFlight.size > 0 || Date.now() - lastActivity < 750)) {
+    await page.waitForTimeout(100);
+  }
+  for (const request of inFlight) note(`still loading when the screenshot was taken: ${request.method()} ${request.url()}`);
+  await page.screenshot({ path: out });
+} finally {
+  await browser.close();
+}
+process.stdout.write(
+  `${JSON.stringify({ elapsed_ms: Date.now() - started, height, page_errors: errors, path: out, width })}\n`,
+);

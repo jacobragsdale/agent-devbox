@@ -72,28 +72,33 @@ pub fn build_tunnel_ws_request(
 /// - NEVER writes anything except raw SSH bytes to stdout.
 pub async fn run_ssh_proxy(client: &ApiClient, host_alias: &str) -> CliResult<()> {
     let ws_id = parse_host_alias(host_alias)?;
+    // Set by the app session's SSH child; app workspaces refuse a ticket without it.
+    let editor_session = crate::client::editor_session_from_env()?;
 
-    let ticket_resp = client.request_tunnel_ticket(ws_id).await.map_err(|err| {
-        if err.code == ErrorCode::WorkspaceStopped {
-            let name = err
-                .details
-                .as_ref()
-                .and_then(|d| d.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(ws_id);
-            let hint = err
-                .hint
-                .unwrap_or_else(|| format!("Run: agent-devbox open {name}"));
-            CliError {
-                code: err.code,
-                message: err.message,
-                hint: Some(hint),
-                details: err.details,
+    let ticket_resp = client
+        .request_tunnel_ticket(ws_id, editor_session.as_deref())
+        .await
+        .map_err(|err| {
+            if err.code == ErrorCode::WorkspaceStopped {
+                let name = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(ws_id);
+                let hint = err
+                    .hint
+                    .unwrap_or_else(|| format!("Run: agent-devbox open {name}"));
+                CliError {
+                    code: err.code,
+                    message: err.message,
+                    hint: Some(hint),
+                    details: err.details,
+                }
+            } else {
+                err
             }
-        } else {
-            err
-        }
-    })?;
+        })?;
 
     let (ws_url, req) = build_tunnel_ws_request(&ticket_resp.tunnel_ws_url, &ticket_resp.ticket)?;
     let proxy_env = ProxyEnv::from_env();

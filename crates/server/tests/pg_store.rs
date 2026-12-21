@@ -31,6 +31,7 @@ async fn concurrent_reservations_leases_and_audit_survive_reconnect() {
                     lease: compute_initial_lease(now, 10, 480),
                     host_pubkey: "fixture-public-key".into(),
                     secret_name: "test-host".into(),
+                    app_id: None,
                 },
                 2,
                 5,

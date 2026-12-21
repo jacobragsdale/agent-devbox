@@ -12,6 +12,8 @@ use crate::store::AuditEventRecord;
 pub struct ReconcileReport {
     pub checked: usize,
     pub reaped_expired: usize,
+    /// Held disks deleted because their `held_until` passed.
+    pub held_disposed: usize,
 }
 
 /// Summary of actions taken by a single directory revocation sweep.
@@ -25,9 +27,17 @@ pub struct RevocationReport {
 /// Runs one lease-reaper + runtime-reconciliation pass at `now`.
 ///
 /// Any running workspace where `now > stop_at` or `now > hard_end` is immediately
-/// marked stopped, revoked on `tunnel`, and scaled to zero on the runtime.
+/// marked stopped, revoked on `tunnel`, and scaled to zero on the runtime. Held disks past
+/// their `held_until` are deleted.
 pub async fn reconcile_once(state: &ApiState, now: DateTime<Utc>) -> ReconcileReport {
-    let mut report = ReconcileReport::default();
+    let apps = crate::apps::maintenance::apps_tick(state, now).await;
+    if apps != crate::apps::maintenance::AppsTickReport::default() {
+        tracing::debug!(?apps, "apps pass");
+    }
+    let mut report = ReconcileReport {
+        held_disposed: crate::apps::disks::dispose_expired_holds(state, now).await,
+        ..ReconcileReport::default()
+    };
     let active = match state.store.list_active_workspaces().await {
         Ok(list) => list,
         Err(err) => {
@@ -134,7 +144,10 @@ pub async fn revocation_sweep_once(state: &ApiState) -> RevocationReport {
                 reason = %reason,
                 "revoking workspace due to directory entitlement change"
             );
-            let _ = state.store.set_workspace_stopped(&ws.id).await;
+            // An app disk that is not known clean is held, never left to a later delete.
+            if let Err(err) = crate::apps::disks::stop_revoked(state, &ws, Utc::now()).await {
+                tracing::warn!(workspace_id = %ws.id, error = %err.message, "stopping a revoked workspace failed");
+            }
             state.notify_tunnel_revoke(&ws.id, &reason).await;
             if let Err(err) = state.runtime.scale_to_zero(&ws).await {
                 tracing::warn!(workspace_id = %ws.id, error = %err, "scale_to_zero failed during revocation");

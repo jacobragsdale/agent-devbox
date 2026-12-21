@@ -4,13 +4,31 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use agent_devbox_protocol::{
-    is_sha256_prefixed, is_valid_slug, is_valid_workspace_id, redact_json, routes, sha256_prefixed,
-    workspace_ssh_principal, Envelope, ErrorBody, ErrorCode, ExitCode, WorkspaceExtendRequest,
-    WorkspaceView,
+    app_routes, is_sha256_prefixed, is_valid_slug, is_valid_workspace_id, redact_json, routes,
+    sha256_prefixed, workspace_ssh_principal, Envelope, ErrorBody, ErrorCode, ExitCode,
+    PodStopRequest, WorkspaceExtendRequest, WorkspaceView, PROJECT_ROOT,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use zip::ZipArchive;
+
+pub mod api;
+pub mod appctl;
+pub mod config;
+pub mod files;
+pub mod preview;
+pub mod process;
+pub mod project;
+pub mod screenshot;
+pub mod tools;
+mod util;
+
+#[cfg(test)]
+mod test_support;
+
+pub use api::PodApi;
+pub use project::{AppWorkspace, BaseState, HydrateOutcome};
+pub use util::reason as tool_reasons;
 
 pub const DEFAULT_WORK_DIR: &str = "/work";
 pub const DEFAULT_RUNTIME_DIR: &str = "/opt/agent-devbox/runtime";
@@ -90,6 +108,8 @@ pub struct InitSummary {
     pub principals_path: PathBuf,
     pub principal: String,
     pub installed_skills: Vec<String>,
+    /// What filling the project from the app's saved draft did, when it was attempted.
+    pub hydrated: Option<HydrateOutcome>,
 }
 
 fn stage_helper(dir: &Path) -> Result<()> {
@@ -160,6 +180,11 @@ pub async fn run_init(cfg: &InitConfig) -> Result<InitSummary> {
         }
     }
 
+    let hydrated = match cfg.api_url.as_deref() {
+        Some(api_url) => hydrate_at_init(cfg, api_url, &layout.repo_dir).await,
+        None => None,
+    };
+
     Ok(InitSummary {
         repo_dir: layout.repo_dir,
         home_dir: layout.home_dir,
@@ -169,7 +194,42 @@ pub async fn run_init(cfg: &InitConfig) -> Result<InitSummary> {
         principals_path,
         principal,
         installed_skills,
+        hydrated,
     })
+}
+
+/// Fills an empty app project from the saved draft. A failure does not stop the pod: the
+/// tool server retries when it starts, and `workspace-ctl app hydrate` can be run by hand.
+async fn hydrate_at_init(
+    cfg: &InitConfig,
+    api_url: &str,
+    repo_dir: &Path,
+) -> Option<HydrateOutcome> {
+    if !cfg.token_file.is_file() {
+        eprintln!(
+            "note: no workspace token at {}; the project is not filled from a saved draft",
+            cfg.token_file.display()
+        );
+        return None;
+    }
+    let api = match PodApi::new(api_url, &cfg.token_file) {
+        Ok(api) => api,
+        Err(err) => {
+            eprintln!("warning: cannot fill the project: {err:#}");
+            return None;
+        }
+    };
+    let ws = AppWorkspace::new(repo_dir, cfg.work_dir.join(".adb"), Some(api));
+    match project::hydrate(&ws).await {
+        Ok(outcome) => Some(outcome),
+        Err(err) => {
+            eprintln!(
+                "warning: cannot fill the project from the saved draft: {}",
+                err.message
+            );
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -691,6 +751,50 @@ pub async fn run_workspace_ctl(
     token_file: &Path,
     action: WorkspaceCtlAction,
 ) -> Result<WorkspaceCtlOutcome> {
+    run_workspace_ctl_in(api_url, token_file, action, Path::new(PROJECT_ROOT)).await
+}
+
+/// For an app workspace, the stop carries the project's tree digest at this moment so the
+/// server can tell whether the disk matches the saved draft. `None` for a standalone
+/// workspace, whose stop request is unchanged.
+async fn app_stop_body(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    project_root: &Path,
+) -> Option<PodStopRequest> {
+    let resp = client
+        .get(format!("{base}{}", app_routes::POD_APP))
+        .bearer_auth(token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root = project_root.to_path_buf();
+    match tokio::task::spawn_blocking(move || project::project_tree_digest(&root)).await {
+        Ok(Ok(digest)) => Some(PodStopRequest {
+            tree_digest: Some(digest),
+        }),
+        Ok(Err(err)) => {
+            eprintln!("warning: cannot read the project ({err}); the disk will be held");
+            Some(PodStopRequest::default())
+        }
+        Err(err) => {
+            eprintln!("warning: cannot read the project ({err}); the disk will be held");
+            Some(PodStopRequest::default())
+        }
+    }
+}
+
+/// [`run_workspace_ctl`] for a project at `project_root`.
+pub async fn run_workspace_ctl_in(
+    api_url: &str,
+    token_file: &Path,
+    action: WorkspaceCtlAction,
+    project_root: &Path,
+) -> Result<WorkspaceCtlOutcome> {
     let token = read_token_file(token_file)?;
     let client = build_http_client()?;
     let base = api_url.trim_end_matches('/');
@@ -709,12 +813,17 @@ pub async fn run_workspace_ctl(
             .send()
             .await
             .context("failed to call pod extend endpoint")?,
-        WorkspaceCtlAction::Stop => client
-            .post(format!("{base}{}", routes::POD_STOP))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .context("failed to call pod stop endpoint")?,
+        WorkspaceCtlAction::Stop => {
+            let mut req = client
+                .post(format!("{base}{}", routes::POD_STOP))
+                .bearer_auth(&token);
+            if let Some(body) = app_stop_body(&client, base, &token, project_root).await {
+                req = req.json(&body);
+            }
+            req.send()
+                .await
+                .context("failed to call pod stop endpoint")?
+        }
     };
 
     let status = resp.status();
@@ -782,7 +891,7 @@ pub async fn run_workspace_ctl(
     }
 }
 
-fn http_status_to_error_code(status: u16) -> ErrorCode {
+pub(crate) fn http_status_to_error_code(status: u16) -> ErrorCode {
     match status {
         400 => ErrorCode::InvalidInput,
         401 => ErrorCode::Unauthorized,
@@ -1208,6 +1317,75 @@ mod tests {
             stop_out.workspace.as_ref().unwrap().status,
             WorkspaceRuntimeStatus::Stopping
         );
+    }
+
+    #[tokio::test]
+    async fn stop_reports_the_tree_digest_only_for_an_app_workspace() {
+        use crate::test_support::{app_context, snapshot, spawn_api, Fixture, MockApi, TOKEN};
+
+        let draft = snapshot("c1", &[("README.md", b"# hi\n", false)]);
+        let state = MockApi::new(Some(app_context(&draft, &[])), draft.clone());
+        let url = spawn_api(state.clone()).await;
+        let fx = Fixture::new(Some(&url));
+        project::hydrate(&fx.ws).await.unwrap();
+        let token_file = fx.tmp.path().join("token");
+        fs::write(&token_file, TOKEN).unwrap();
+
+        let out = run_workspace_ctl_in(&url, &token_file, WorkspaceCtlAction::Stop, fx.root())
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, ExitCode::Ok);
+        fx.write("README.md", b"# edited\n");
+        run_workspace_ctl_in(&url, &token_file, WorkspaceCtlAction::Stop, fx.root())
+            .await
+            .unwrap();
+        state.lock().unwrap().app = None;
+        run_workspace_ctl_in(&url, &token_file, WorkspaceCtlAction::Stop, fx.root())
+            .await
+            .unwrap();
+
+        let stops = state.lock().unwrap().stops.clone();
+        assert_eq!(stops.len(), 3);
+        assert_eq!(
+            stops[0].as_ref().unwrap().tree_digest.as_deref(),
+            Some(draft.tree_digest.as_str())
+        );
+        let edited = stops[1].as_ref().unwrap().tree_digest.clone().unwrap();
+        assert_ne!(edited, draft.tree_digest);
+        assert_eq!(edited, project::project_tree_digest(fx.root()).unwrap());
+        assert_eq!(stops[2], None, "a standalone stop sends no body");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_a_partial_save_reports_the_disk_not_the_draft() {
+        use agent_devbox_protocol::{limits, ToolResult};
+
+        use crate::test_support::{app_context, snapshot, spawn_api, Fixture, MockApi, TOKEN};
+
+        let draft = snapshot("c1", &[("README.md", b"# hi\n", false)]);
+        let state = MockApi::new(Some(app_context(&draft, &[])), draft);
+        let url = spawn_api(state.clone()).await;
+        let fx = Fixture::new(Some(&url));
+        project::hydrate(&fx.ws).await.unwrap();
+        fx.write("README.md", b"# v2\n");
+        fx.write(
+            "data/big.json",
+            &vec![b'x'; limits::MAX_SAVE_FILE_BYTES + 1],
+        );
+        let Ok(ToolResult::Saved(saved)) = project::save(&fx.ws, "r1", None).await else {
+            panic!()
+        };
+        assert_eq!(fx.ws.load_base().unwrap().unwrap().commit, saved.commit);
+
+        let token_file = fx.tmp.path().join("token");
+        fs::write(&token_file, TOKEN).unwrap();
+        run_workspace_ctl_in(&url, &token_file, WorkspaceCtlAction::Stop, fx.root())
+            .await
+            .unwrap();
+        let stops = state.lock().unwrap().stops.clone();
+        let reported = stops[0].as_ref().unwrap().tree_digest.clone().unwrap();
+        assert_eq!(reported, project::project_tree_digest(fx.root()).unwrap());
+        assert_ne!(reported, saved.tree_digest, "the disk counts as dirty");
     }
 
     #[test]

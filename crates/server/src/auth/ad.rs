@@ -1,4 +1,7 @@
-use super::{CallerIdentity, DirectoryClient, DirectoryError, DirectoryKind, GroupRef};
+use super::{
+    ldap_filter, CallerIdentity, DirectoryClient, DirectoryError, DirectoryKind, GroupRef,
+    PrincipalKind, ResolvedPrincipal,
+};
 use crate::{config::DirectoryConfig, error::ApiError};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -128,7 +131,7 @@ impl AdLdapDirectoryClient {
             .map_err(|_| unavailable())?
     }
 
-    async fn search(&self, selector: String) -> Result<CallerIdentity, DirectoryError> {
+    async fn connect(&self) -> Result<ldap3::Ldap, DirectoryError> {
         let (conn, mut ldap) = LdapConnAsync::new(self.url.as_str())
             .await
             .map_err(|_| unavailable())?;
@@ -141,6 +144,68 @@ impl AdLdapDirectoryClient {
             }
         };
         bind.and_then(|r| r.success()).map_err(|_| unavailable())?;
+        Ok(ldap)
+    }
+
+    /// Exactly one match, or `NotFound`: an ambiguous name never picks one of several.
+    async fn resolve(
+        &self,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        let not_found = || DirectoryError::NotFound(query.to_string());
+        let filter = match kind {
+            PrincipalKind::User => ldap_filter::user_filter(query),
+            PrincipalKind::Group => ldap_filter::group_filter(query),
+        }
+        .ok_or_else(not_found)?;
+        let mut ldap = self.connect().await?;
+        let (mut rows, _) = ldap
+            .search(
+                &self.base,
+                Scope::Subtree,
+                &filter,
+                vec![
+                    "objectGUID",
+                    "displayName",
+                    "userPrincipalName",
+                    "sAMAccountName",
+                    "cn",
+                ],
+            )
+            .await
+            .and_then(|r| r.success())
+            .map_err(|_| unavailable())?;
+        let _ = ldap.unbind().await;
+        if rows.len() != 1 {
+            return Err(not_found());
+        }
+        let row = SearchEntry::construct(rows.remove(0));
+        let id = guid(&row)?.to_string();
+        Ok(match kind {
+            PrincipalKind::User => {
+                let account = attr(&row, "sAMAccountName").ok_or_else(unavailable)?;
+                let upn = attr(&row, "userPrincipalName")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{account}@{}", self.domain));
+                ResolvedPrincipal {
+                    kind,
+                    id,
+                    display_name: attr(&row, "displayName").unwrap_or(account).to_owned(),
+                    upn: Some(upn),
+                }
+            }
+            PrincipalKind::Group => ResolvedPrincipal {
+                kind,
+                id,
+                display_name: attr(&row, "cn").ok_or_else(unavailable)?.to_owned(),
+                upn: None,
+            },
+        })
+    }
+
+    async fn search(&self, selector: String) -> Result<CallerIdentity, DirectoryError> {
+        let mut ldap = self.connect().await?;
         let filter=format!("(&(objectCategory=person)(objectClass=user)({selector})(!(userAccountControl:1.2.840.113556.1.4.803:=2)))");
         let (mut rows, _) = ldap
             .search(
@@ -216,6 +281,16 @@ impl DirectoryClient for AdLdapDirectoryClient {
         }
         self.lookup(format!("sAMAccountName={}", ldap_escape(account)))
             .await
+    }
+    async fn resolve_principal(
+        &self,
+        _directory: DirectoryKind,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        tokio::time::timeout(Duration::from_secs(8), self.resolve(kind, query))
+            .await
+            .map_err(|_| unavailable())?
     }
 }
 #[cfg(test)]

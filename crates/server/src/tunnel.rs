@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_devbox_protocol::{
-    routes, Envelope, TunnelHeartbeatRequest, TunnelHeartbeatResponse, TunnelRevokeRequest,
-};
+use agent_devbox_protocol::{routes, Envelope, TunnelHeartbeatResponse, TunnelRevokeRequest};
 use async_trait::async_trait;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -17,7 +15,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -30,13 +28,25 @@ pub const WS_KEEPALIVE_INTERVAL_SECS: u64 = 25;
 const TCP_BUF_SIZE: usize = 32 * 1024;
 const TCP_CONNECT_TIMEOUT_SECS: u64 = 10;
 
+/// `TunnelHeartbeatRequest` plus the check made before a new connection is relayed. Local
+/// to the server crate: the protocol type has no field for it, and a relay of an older
+/// build leaves both out.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelayHeartbeat {
+    pub workspace_id: String,
+    pub generation: u64,
+    /// Set on the check before a connection; periodic heartbeats leave it false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connecting: bool,
+    /// The writer session the ticket names, on the check before a connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_session: Option<String>,
+}
+
 /// Optional in-process heartbeat handler used in `--role all` mode.
 #[async_trait]
 pub trait HeartbeatSink: Send + Sync {
-    async fn heartbeat(
-        &self,
-        req: TunnelHeartbeatRequest,
-    ) -> anyhow::Result<TunnelHeartbeatResponse>;
+    async fn heartbeat(&self, req: RelayHeartbeat) -> anyhow::Result<TunnelHeartbeatResponse>;
 }
 
 type ActiveSessionEntry = (u64, Arc<Notify>);
@@ -146,10 +156,14 @@ impl TunnelState {
         &self,
         workspace_id: &str,
         generation: u64,
+        connecting: bool,
+        editor_session: Option<String>,
     ) -> anyhow::Result<TunnelHeartbeatResponse> {
-        let req = TunnelHeartbeatRequest {
+        let req = RelayHeartbeat {
             workspace_id: workspace_id.to_string(),
             generation,
+            connecting,
+            editor_session,
         };
         if let Some(sink) = &self.in_process_heartbeat {
             return sink.heartbeat(req).await;
@@ -256,7 +270,10 @@ async fn tunnel_ws_handler(
 
     let ws_id = claims.ws_id;
     let generation = claims.generation;
-    ws.on_upgrade(move |socket| relay_session(state, socket, ws_id, generation, pod_addr))
+    let editor_session = claims.editor_session;
+    ws.on_upgrade(move |socket| {
+        relay_session(state, socket, ws_id, generation, editor_session, pod_addr)
+    })
 }
 
 async fn relay_session(
@@ -264,12 +281,17 @@ async fn relay_session(
     socket: WebSocket,
     workspace_id: String,
     generation: u64,
+    editor_session: Option<String>,
     pod_addr: SocketAddr,
 ) {
     let (session_id, cancel_notify) = state.register_session(&workspace_id).await;
 
-    // Reject unused tickets issued before a stop or generation change.
-    if !matches!(state.send_heartbeat(&workspace_id,generation).await,Ok(reply) if reply.active) {
+    // Reject unused tickets issued before a stop, a generation change or a writer session
+    // take-over.
+    let check = state
+        .send_heartbeat(&workspace_id, generation, true, editor_session)
+        .await;
+    if !matches!(check, Ok(reply) if reply.active) {
         state.unregister_session(&workspace_id, session_id).await;
         return;
     }
@@ -334,7 +356,7 @@ async fn relay_session(
                 }
             }
             _ = hb_interval.tick() => {
-                match state.send_heartbeat(&workspace_id, generation).await {
+                match state.send_heartbeat(&workspace_id, generation, false, None).await {
                     Ok(resp) if !resp.active => {
                         tracing::info!(workspace_id = %workspace_id, "heartbeat reports workspace inactive; closing tunnel");
                         close_reason = Some("lease expired or workspace stopped");

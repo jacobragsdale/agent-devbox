@@ -2,6 +2,7 @@
 //! for `agent-devbox`.
 
 pub mod api_routes;
+pub mod apps;
 pub mod auth;
 pub mod config;
 pub mod error;
@@ -21,6 +22,9 @@ use axum::Router;
 use tower_http::trace::TraceLayer;
 
 use crate::api_routes::{api_router, ApiState};
+use crate::apps::secrets::SecretSource;
+use crate::apps::templates::TemplateSet;
+use crate::apps::{AppSettings, AppStore, MemoryAppStore, PgAppStore};
 use crate::auth::{CachedDirectoryClient, DirectoryClient, StaticDevDirectory};
 use crate::config::{Role, RuntimeKind, ServerConfig};
 use crate::reconciler::spawn_background_tasks;
@@ -62,13 +66,36 @@ pub async fn build_router_and_tasks(
             let catalog_raw = tokio::fs::read_to_string(catalog_path).await?;
             let catalog = Arc::new(Catalog::from_toml_str(&catalog_raw)?);
 
-            let store: Arc<dyn Store> = match &cfg.database_url {
-                Some(url) => Arc::new(PgStore::connect_and_migrate(url).await?),
+            let (store, apps): (Arc<dyn Store>, Arc<dyn AppStore>) = match &cfg.database_url {
+                Some(url) => {
+                    let pg = PgStore::connect_and_migrate(url).await?;
+                    let apps = PgAppStore::from_pool(pg.pool().clone());
+                    (Arc::new(pg), Arc::new(apps))
+                }
                 None => {
                     tracing::warn!("ADB_DATABASE_URL not set; using in-memory store");
-                    Arc::new(MemoryStore::new())
+                    (
+                        Arc::new(MemoryStore::new()),
+                        Arc::new(MemoryAppStore::new()),
+                    )
                 }
             };
+
+            if cfg.source == agent_devbox_source::SourceConfig::Memory && !cfg.dev_auth {
+                tracing::warn!("--source memory keeps app source in memory; it is lost on restart");
+            }
+            let source = agent_devbox_source::build_host(&cfg.source)
+                .await
+                .map_err(|e| anyhow::anyhow!("source host: {e}"))?;
+            let templates = TemplateSet::load(&cfg.templates_dir)?;
+            match templates.problem() {
+                Some(problem) => tracing::warn!("{problem}; creating an app will fail"),
+                None => tracing::info!(
+                    templates = templates.list().count(),
+                    dir = %cfg.templates_dir.display(),
+                    "app templates loaded"
+                ),
+            }
 
             let directory: Arc<dyn DirectoryClient> = if cfg.dev_auth {
                 tracing::warn!(
@@ -90,7 +117,10 @@ pub async fn build_router_and_tasks(
                     .await?
                     .with_storage(cfg.storage_class.clone(), cfg.rwo_pod),
                 ),
-                RuntimeKind::Memory => Arc::new(MemoryRuntime::new()),
+                RuntimeKind::Memory => Arc::new(match &cfg.memory_runtime_dir {
+                    Some(dir) => MemoryRuntime::new().with_token_dir(dir.clone()),
+                    None => MemoryRuntime::new(),
+                }),
             };
 
             let ssh_ca = Arc::new(match &cfg.ssh_ca_key_path {
@@ -133,6 +163,27 @@ pub async fn build_router_and_tasks(
                 git_upstream_token: cfg.git_upstream_token.clone(),
                 http_client: reqwest::Client::new(),
                 in_process_tunnel: None,
+                apps,
+                source,
+                templates: Arc::new(templates),
+                app_settings: AppSettings {
+                    portal_url: cfg.portal_url.clone(),
+                    admin_group: cfg.admin_group.clone(),
+                    approver_group: cfg.approver_group.clone(),
+                    audience_directory: cfg.audience_directory,
+                    apps_prod_domain: cfg.apps_prod_domain.clone(),
+                    apps_dev_domain: cfg.apps_dev_domain.clone(),
+                    deployer_token_dev: cfg
+                        .deployer_token_dev_file
+                        .as_ref()
+                        .map(SecretSource::file),
+                    deployer_token_prod: cfg
+                        .deployer_token_prod_file
+                        .as_ref()
+                        .map(SecretSource::file),
+                    gateway_secret: cfg.gateway_secret_file.as_ref().map(SecretSource::file),
+                    gateway_unauthenticated: cfg.gateway_unauthenticated,
+                },
             };
 
             let router = if cfg.role == Role::All {

@@ -1,0 +1,2 @@
+# Frozen: {{app_name}} is never substituted here.
+example-dep==1.0.0

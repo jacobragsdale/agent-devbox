@@ -1,4 +1,5 @@
 {{- if .Values.ingress.enabled }}
+{{- if .Values.api.enabled }}
 # API ingress (HTTP/JSON control plane; large header buffers for Kerberos Negotiate tokens).
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -29,6 +30,8 @@ spec:
                 name: agent-devbox-api
                 port:
                   name: http
+{{- end }}
+{{- if .Values.tunnel.enabled }}
 ---
 # Tunnel ingress (long-lived 8h HTTP/1.1 WebSockets + large header buffers; zero API traffic).
 apiVersion: networking.k8s.io/v1
@@ -60,4 +63,5 @@ spec:
                 name: agent-devbox-tunnel
                 port:
                   name: ws
+{{- end }}
 {{- end }}

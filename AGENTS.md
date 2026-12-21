@@ -4,7 +4,7 @@
 
 ## Layout
 
-4-crate Rust workspace (`Cargo.toml`, Rust 2021 edition, `warnings = "deny"`):
+6-crate Rust workspace (`Cargo.toml`, Rust 2021 edition, `warnings = "deny"`):
 
 ```text
 crates/protocol/   Shared wire types, envs.toml schema + validation, error/exit codes,
@@ -12,12 +12,21 @@ crates/protocol/   Shared wire types, envs.toml schema + validation, error/exit 
 crates/cli/        `agent-devbox` binary (Windows + Linux)
 crates/server/     `agent-devbox-server` binary (`--role api` and `--role tunnel`)
 crates/pod-init/   `agent-devbox-pod` Debian init/entrypoint + in-pod `workspace-ctl`
+crates/source/     `SourceHost` for managed applications: `GitHubHost`, `LocalHost`, `MemoryHost`, save validation
+crates/deployer/   `agent-devbox-deployer`, one per target: applies fixed app manifests, reports observed state
+templates/         App starters. `dashboard/` is Basis UI + FastAPI with frozen dependencies
+pipeline/          Central release recipe (`recipe/`) and `local-build.sh` for the lab
+examples/          `apps-dashboard/` workspace image for the starter
 catalog/           Static PR-reviewed `envs.toml` (immutable `@sha256:` image digests)
 base-image/        `agent-devbox/base:debian-12` (UID 1000 `dev`, non-root sshd, uv, CAs)
 skills/            `desktop/` (`official/agent-devbox`) and `workspace/` (`official/agent-devbox-workspace`)
-deploy/helm/       Separate api/tunnel Deployments, per-SBU Namespace/NetworkPolicy templates
-docs/              `porting.md` (`PORT:` checklist, Cloud/InfoSec questionnaire, Phase 0 runbook)
-scripts/           `check.sh` and `phase0-smoke.sh`
+deploy/helm/       Separate api/tunnel Deployments, per-SBU Namespace/NetworkPolicy templates, `apps.*` (deployers, gateway, backup)
+deploy/opencode/   Managed OpenCode profile that denies local edit and shell, with install scripts
+deploy/gateway/    Proxy configuration the chart cannot own. `deploy/backup/` holds the dump and restore scripts
+docs/              `porting.md` (`PORT:` checklist, Cloud/InfoSec questionnaire, Phase 0 runbook), `apps.md` (managed applications design),
+                   `apps-operations.md`, `app-template.md`, `opencode.md`, `apps-report.md` (what has run)
+scripts/           `check.sh`, `phase0-smoke.sh`, `pipeline-check.py`, `template-check.sh`, `apps-e2e.py` (real binaries, no cluster),
+                   `apps-cluster-e2e.py` (throwaway K3s VM)
 ```
 
 ## Build & verify
@@ -50,6 +59,15 @@ CARGO_BUILD_JOBS=2 cargo check --locked -p agent-devbox-cli --target x86_64-pc-w
   - Every `envs.toml` entry requires `data.read_only = true`, `@sha256:` pinned image digests, stable AD `objectGUID` / Entra OID group IDs, and skills strictly in `official` or the owning SBU namespace.
   - Reject `0.0.0.0/0` and any CIDR overlapping cloud IMDS (`169.254.169.254`).
   - Never put credentials in images or pod `env`; Tier B secrets mount read-only at `/run/secrets/sbu/`.
+- **Managed applications** (read `docs/apps.md` before changing them):
+  - PostgreSQL and the per-target deployer are the only enforcement points. Never make a control depend on a branch rule, pull request, required reviewer, environment approval or attestation.
+  - The API holds no app-cluster or registry credentials. A deployer holds one target's namespace RBAC and nothing from the API but its token.
+  - Persist a save's inputs, including the commit timestamp, **before** calling the source host. A retry must rebuild the same commit.
+  - `main` moves only by fast-forward when a release is observed serving in production. A rollback never moves it.
+  - A grant, an audience approval, a release and a rollback are confirmed only on the server-rendered portal page. No JSON route and no agent tool confirms one.
+  - The build job in `.github/workflows/app-release.yml` runs app code with no secrets, no OIDC token and no write permission. `scripts/pipeline-check.py` enforces it.
+  - App pods get no egress, no service account token, no secrets and a read-only root. Do not add a per-app exception.
+  - Frozen dependency files never change in a save. A new package is a new template version.
 - **Public-repo hygiene:** Use `contoso` / `example.com` placeholders only. Never commit real orgs, people, keys, tokens, or hostnames. Mark every work-specific value with `PORT:` and list it in `docs/porting.md`.
 - **CLI contract:** `--json` emits `Envelope<T>`, caps stdout at `MAX_STDOUT_BYTES` (12 KB), redacts sensitive keys/tokens, and maps `ErrorCode` to exit codes `0/1/2/3/4/5/7/124`.
 - **Safe shell commands:** Never use `pkill -f` or `pgrep -f` (match exact PIDs). For `rm`, always use a literal absolute path or guarded `"${DIR:?}"` as a standalone command.
@@ -58,6 +76,7 @@ CARGO_BUILD_JOBS=2 cargo check --locked -p agent-devbox-cli --target x86_64-pc-w
 
 - `api`: `routes`, `WhoamiResponse`, `EnvListResponse`, `EnvShowResponse`, `EnvCheckResponse`, `WorkspaceView`, `WorkspaceUpRequest`, `WorkspaceUpResponse`, `SshCertRequest`, `SshCertResponse`, `TunnelTicketResponse`, `TunnelHeartbeatRequest`, `TunnelRevokeRequest`
 - `catalog`: `Catalog`, `EnvSpec`, `DataTier`, `DataClassification`, `DirectoryKind`, `is_valid_slug`, `is_sha256_prefixed`, `is_pinned_image_digest`
+- `apps`: `app_routes`, `reasons`, `limits`, `AppStatus`, `SaveRequest`, `SaveResponse`, `ReleaseView`, `GrantView`, `ConfirmationView`, `DesiredResponse`, `BuiltReport`, `ObservedReport`, `ToolRequest`, `ToolReply`, `stamps`, `tree_digest`, `is_valid_project_path`
 - `error`: `ExitCode`, `ErrorCode`, `ErrorBody`, `Envelope`
 - `lease`: `LeaseWindow`, `compute_initial_lease`, `compute_heartbeat_stop_at`, `compute_explicit_extend`, `workspace_host_alias`, `workspace_ssh_principal`, `is_valid_workspace_name`, `is_valid_workspace_id`
 - `redact`: `MAX_STDOUT_BYTES`, `redact_text`, `redact_json`, `is_sensitive_key`, `sha256_prefixed`

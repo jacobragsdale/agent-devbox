@@ -1,0 +1,19 @@
+# Installed or generated, never saved. The helper and the server skip these directories at any depth.
+node_modules/
+dist/
+build/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.adb/
+test-results/
+playwright-report/
+coverage/
+.fixtures/
+.shots/
+*.pyc
+.env
+.env.*

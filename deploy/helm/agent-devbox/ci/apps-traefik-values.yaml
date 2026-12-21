@@ -1,0 +1,48 @@
+# Home lab shape: K3s, Traefik, both targets in one cluster, local source, dir artifacts.
+ingress:
+  className: traefik
+apps:
+  enabled: true
+  managementHost: devbox.contoso.internal
+  domains:
+    dev: contoso-apps-dev.internal
+    prod: contoso-apps.internal
+  api:
+    source: local
+    sourceLocal:
+      dir: /var/lib/agent-devbox/source
+      buildCommand: /opt/agent-devbox/pipeline/local-build.sh
+      existingClaim: adb-source
+    adminGroup: 11111111-1111-1111-1111-111111111111
+    approverGroup: 22222222-2222-2222-2222-222222222222
+  deployer:
+    kubeApiEgress:
+      cidrs: ["192.168.50.10/32"]
+      ports: [6443]
+    extraEnv:
+      - name: NO_PROXY
+        value: .svc,.cluster.local
+    dev:
+      enabled: true
+      registry: registry.contoso.internal:5000/apps-dev
+      insecureRegistry: true
+      registryEgress:
+        cidrs: ["192.168.50.10/32"]
+        ports: [5000]
+      artifactSource: dir
+      artifactDir:
+        existingClaim: adb-artifacts
+    prod:
+      enabled: true
+      registry: registry.contoso.internal:5000/apps-prod
+      sourceRegistry: registry.contoso.internal:5000/apps-dev
+      insecureRegistry: true
+      insecureSourceRegistry: true
+      registryEgress:
+        cidrs: ["192.168.50.10/32"]
+        ports: [5000]
+  backup:
+    enabled: true
+    storageClass: local-path
+    databaseEgress:
+      cidrs: ["192.168.50.10/32"]

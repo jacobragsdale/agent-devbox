@@ -1,0 +1,38 @@
+# Work shape, API cluster: ingress-nginx, GitHub source, dev deployer reading workflow artifacts.
+apps:
+  enabled: true
+  managementHost: devbox.contoso.internal
+  domains:
+    dev: contoso-apps-dev.example.com
+    prod: contoso-apps.example.net
+  api:
+    source: github
+    github:
+      org: contoso-apps
+      provisioningAppId: "1001"
+      contentAppId: "1002"
+    pipeline:
+      repo: contoso/app-pipeline
+    audienceDirectory: entra
+    approverGroup: 22222222-2222-2222-2222-222222222222
+  gateway:
+    kind: nginx
+    namespace: ingress-nginx
+    podLabel: app.kubernetes.io/name=ingress-nginx
+    ingressClass: nginx
+  deployer:
+    kubeApiEgress:
+      cidrs: ["10.0.0.1/32"]
+      ports: [443]
+    dev:
+      enabled: true
+      artifactSource: github
+      github:
+        pipelineRepo: contoso/app-pipeline
+        egress:
+          cidrs: ["10.50.0.0/24"]
+      appImagePullSecrets: [apps-dev-pull]
+  backup:
+    enabled: true
+    databaseEgress:
+      cidrs: ["10.60.0.10/32"]

@@ -133,6 +133,12 @@ pub struct WorkspaceView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hard_end: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// The managed application this workspace edits. Absent for a standalone workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// Set while the disk is held because it may contain unsaved work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +172,14 @@ pub struct WorkspaceExtendRequest {
 pub struct WorkspaceDeleteResponse {
     pub id: String,
     pub name: String,
+    /// False when the disk was held instead of deleted.
     pub deleted: bool,
+    /// Set when the disk may contain unsaved work. It is disposed of after this time
+    /// unless an administrator releases it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

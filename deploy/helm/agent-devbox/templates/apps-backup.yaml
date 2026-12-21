@@ -1,0 +1,163 @@
+{{- /*
+Nightly pg_dump of the control-plane database to a volume of its own (docs/apps.md,
+"Recovery"). files/backup.sh is a copy of deploy/backup/backup.sh and must stay identical.
+*/ -}}
+{{- if .Values.apps.backup.enabled }}
+{{- $b := .Values.apps.backup }}
+{{- $claim := default "agent-devbox-db-backup" $b.existingClaim }}
+{{- if not $b.databaseEgress.cidrs }}
+{{- fail "apps.backup.databaseEgress.cidrs is required: the PostgreSQL server addresses" }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-devbox-db-backup
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: db-backup
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-devbox-db-backup
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: db-backup
+data:
+  backup.sh: |-
+    {{- .Files.Get "files/backup.sh" | trimSuffix "\n" | nindent 4 }}
+{{- if not $b.existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claim }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: db-backup
+  annotations:
+    # Backups outlive the release.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with $b.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $b.size | quote }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: agent-devbox-db-backup
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: db-backup
+spec:
+  schedule: {{ $b.schedule | quote }}
+  timeZone: {{ $b.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-devbox
+        app.kubernetes.io/component: db-backup
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: agent-devbox
+            app.kubernetes.io/component: db-backup
+        spec:
+          serviceAccountName: agent-devbox-db-backup
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ $b.runAsUser }}
+            runAsGroup: {{ $b.runAsUser }}
+            fsGroup: {{ $b.runAsUser }}
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: {{ $b.image | quote }}
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/opt/agent-devbox-backup/backup.sh", "/backup"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ default .Values.api.existingSecret $b.databaseUrlSecret.name | quote }}
+                      key: {{ $b.databaseUrlSecret.key | quote }}
+                - name: ADB_BACKUP_RETAIN
+                  value: {{ $b.retain | quote }}
+                - name: HOME
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                {{- toYaml $b.resources | nindent 16 }}
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                - name: script
+                  mountPath: /opt/agent-devbox-backup
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: {{ $claim | quote }}
+            - name: script
+              configMap:
+                name: agent-devbox-db-backup
+                defaultMode: 0555
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+---
+# The backup job talks to the database and nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-devbox-db-backup
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: db-backup
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agent-devbox
+      app.kubernetes.io/component: db-backup
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- include "agent-devbox.apps.dnsEgress" . | nindent 4 }}
+    {{- include "agent-devbox.apps.cidrEgress" $b.databaseEgress | nindent 4 }}
+{{- end }}

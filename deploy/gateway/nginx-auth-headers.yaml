@@ -1,0 +1,41 @@
+# ingress-nginx: headers nginx sets on the authz subrequest (auth-proxy-set-headers),
+# including X-Adb-Gateway-Secret. ingress-nginx passes the browser's own headers to
+# auth-url, clears X-Forwarded-Proto and does not set X-Forwarded-Host, -Uri or -Method
+# (it sends X-Original-URL and X-Original-Method), so these lines set them and overwrite
+# whatever a browser sent. Values are nginx variables; the controller
+# renders each line as proxy_set_header "Name" "value". The chart never renders the secret
+# (apps.gateway.nginx.authHeadersConfigMap names this object); until it exists, the
+# controller refuses the app locations.
+#
+# Who can read it: anyone allowed to get configmaps in the app namespace, which includes
+# the built-in view, edit and admin ClusterRoles. Grant those on app namespaces to platform
+# operators only. The deployer's Role cannot read ConfigMaps and app pods have no token.
+#
+# Create it in every app namespace from the API's Secret (envsubst is in gettext-base;
+# the value never appears on a command line). PORT: adb-system is the API's namespace;
+# on a cluster without the API, read the value from wherever the API cluster keeps it.
+#
+#   SECRET="$(kubectl -n adb-system get secret agent-devbox-apps-api \
+#     -o jsonpath='{.data.gateway-secret}' | base64 -d)"
+#   export SECRET
+#   for NS in adb-apps-dev adb-apps-prod; do
+#     NS="$NS" envsubst '${NS} ${SECRET}' < deploy/gateway/nginx-auth-headers.yaml \
+#       | kubectl apply -f -
+#   done
+#   unset SECRET
+#
+# Rotate: write the new value to the API's Secret, re-run the loop, restart the API.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adb-gateway-auth-headers
+  namespace: ${NS}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-gateway
+data:
+  X-Forwarded-Host: $host
+  X-Forwarded-Uri: $request_uri
+  X-Forwarded-Method: $request_method
+  X-Forwarded-Proto: $pass_access_scheme
+  X-Adb-Gateway-Secret: "${SECRET}"

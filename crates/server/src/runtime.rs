@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use agent_devbox_protocol::{workspace_ssh_principal, DataTier, EnvSpec, WorkspaceRuntimeStatus};
@@ -668,6 +669,10 @@ fn ignore_404<T>(res: Result<T, kube::Error>) -> Result<(), RuntimeError> {
 #[derive(Clone, Default)]
 pub struct MemoryRuntime {
     inner: Arc<RwLock<HashMap<String, MemoryWorkspaceState>>>,
+    fail_deletes: Arc<AtomicBool>,
+    /// Where a started workspace's token is written, as the kube runtime's Secret mounts it
+    /// at `/run/agent-devbox/ssh/workspace_token`. Lab processes only (`--dev-auth`).
+    token_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +691,30 @@ pub struct MemoryWorkspaceState {
 impl MemoryRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Writes `<dir>/<workspace-id>/workspace_token` (owner-only) on every start, so a
+    /// real `workspace-ctl` outside any pod can reach the pod API in a lab.
+    pub fn with_token_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.token_dir = Some(dir);
+        self
+    }
+
+    fn write_token(&self, workspace_id: &str, token: &str) -> Result<(), RuntimeError> {
+        let Some(root) = &self.token_dir else {
+            return Ok(());
+        };
+        let fail = |e: std::io::Error| RuntimeError::Other(format!("workspace token file: {e}"));
+        let dir = root.join(workspace_id);
+        std::fs::create_dir_all(&dir).map_err(fail)?;
+        let tmp = dir.join("workspace_token.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp).map_err(fail)?;
+        std::io::Write::write_all(&mut file, token.as_bytes()).map_err(fail)?;
+        std::fs::rename(&tmp, dir.join("workspace_token")).map_err(fail)
     }
 
     /// Binds a real local TCP endpoint (e.g. mock SSH server) for a workspace.
@@ -720,6 +749,11 @@ impl MemoryRuntime {
             st.status = status;
         }
     }
+
+    /// Makes `delete_workspace` fail, as a cluster that refuses the delete would.
+    pub fn set_fail_deletes(&self, fail: bool) {
+        self.fail_deletes.store(fail, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -732,6 +766,7 @@ impl WorkspaceRuntime for MemoryRuntime {
         ssh_user_ca_pubkey: &str,
         workspace_token: &str,
     ) -> Result<RuntimeInspect, RuntimeError> {
+        self.write_token(&ws.id, workspace_token)?;
         let mut map = self.inner.write().await;
         let principal = workspace_ssh_principal(&ws.id, ws.generation);
         let entry = map
@@ -773,6 +808,9 @@ impl WorkspaceRuntime for MemoryRuntime {
     }
 
     async fn delete_workspace(&self, ws: &WorkspaceRecord) -> Result<(), RuntimeError> {
+        if self.fail_deletes.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Other("injected delete failure".into()));
+        }
         let mut map = self.inner.write().await;
         if let Some(entry) = map.get_mut(&ws.id) {
             entry.status = WorkspaceRuntimeStatus::Stopped;
@@ -877,6 +915,11 @@ max_lease_minutes = 480
             stop_at: Some(Utc::now()),
             hard_end: Some(Utc::now()),
             created_at: Utc::now(),
+            app_id: None,
+            disk_state: None,
+            held_until: None,
+            held_reason: None,
+            held_at: None,
         }
     }
 
@@ -983,5 +1026,32 @@ max_lease_minutes = 480
             pod_spec.service_account_name.as_deref(),
             Some("adb-fi-data-reader")
         );
+    }
+
+    #[tokio::test]
+    async fn memory_runtime_writes_the_token_where_a_lab_helper_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_ws();
+        let env = sample_env(false);
+        MemoryRuntime::new()
+            .ensure_running(&ws, &env, "", "ca", "token-one")
+            .await
+            .unwrap();
+        let rt = MemoryRuntime::new().with_token_dir(dir.path().to_path_buf());
+        rt.ensure_running(&ws, &env, "", "ca", "token-two")
+            .await
+            .unwrap();
+        let path = dir.path().join(&ws.id).join("workspace_token");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "token-two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        rt.ensure_running(&ws, &env, "", "ca", "token-three")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "token-three");
     }
 }

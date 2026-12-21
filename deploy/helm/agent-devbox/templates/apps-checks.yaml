@@ -1,0 +1,4 @@
+{{- /* Renders nothing. Fails the install on app settings that would be unsafe. */ -}}
+{{- if .Values.apps.enabled }}
+{{- include "agent-devbox.apps.checks" . }}
+{{- end }}

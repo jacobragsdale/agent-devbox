@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use agent_devbox_protocol::{
     is_valid_workspace_name, Envelope, ErrorCode, ExitCode, WorkspaceDesiredState,
@@ -9,18 +8,17 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::args::{Cli, Command, EditorChoice, EnvCommand, OpenArgs, WsCommand, WsUpArgs};
-use crate::client::ApiClient;
+use crate::client::{editor_session_from_env, ApiClient};
 use crate::config::{parse_env_id, parse_host_alias, resolve_state_dir, AuthMode};
 use crate::doctor::{run_doctor, CheckStatus, DoctorReport};
 use crate::error::{CliError, CliResult};
 use crate::output::{emit_json, write_stderr_line, write_stdout_line};
 use crate::proxy::run_ssh_proxy;
 use crate::ssh::{
-    ensure_keypair, format_ssh_command, is_cached_cert_fresh, launch_editor, upsert_known_hosts,
-    upsert_ssh_config, write_cert_atomic, CERT_MIN_REMAINING_SECS,
+    ensure_keypair, format_ssh_command, is_cached_cert_fresh, launch_editor, write_cert_atomic,
+    CERT_MIN_REMAINING_SECS,
 };
-
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+use crate::workspace::{current_exe, prepare_ssh, wait_for_running};
 
 /// Executes the parsed CLI command and returns the exact process `ExitCode`.
 pub async fn dispatch(cli: Cli) -> ExitCode {
@@ -56,9 +54,20 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
                 }
             };
         }
+        Command::Mcp => {
+            // Stdout carries protocol messages only; every diagnostic goes to stderr.
+            return crate::mcp::run_stdio(client, state_dir).await;
+        }
         _ => {}
     }
 
+    let ctx = crate::apps::Ctx {
+        client: &client,
+        state_dir: &state_dir,
+        json: cli.json,
+        dry_run: cli.dry_run,
+        secrets: &secrets,
+    };
     let result = match cli.command {
         Command::Doctor => cmd_doctor(&client, &state_dir, cli.json, &secrets).await,
         Command::Whoami => cmd_whoami(&client, &state_dir, cli.json, &secrets).await,
@@ -132,7 +141,13 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         Command::Open(args) => {
             cmd_open(&client, &state_dir, cli.json, cli.dry_run, &secrets, args).await
         }
-        Command::SshCert { .. } | Command::SshProxy { .. } => unreachable!(),
+        Command::App { command } => crate::apps::cmd_app(&ctx, command).await,
+        Command::Deploy { command } => crate::apps::cmd_deploy(&ctx, command).await,
+        Command::Release { command } => crate::apps::cmd_release(&ctx, command).await,
+        Command::Access { command } => crate::apps::cmd_access(&ctx, command).await,
+        Command::Confirm { command } => crate::apps::cmd_confirm(&ctx, command).await,
+        Command::Admin { command } => crate::apps::cmd_admin(&ctx, command).await,
+        Command::SshCert { .. } | Command::SshProxy { .. } | Command::Mcp => unreachable!(),
     };
 
     match result {
@@ -141,7 +156,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
     }
 }
 
-fn emit_ok<T: Serialize>(
+pub(crate) fn emit_ok<T: Serialize>(
     json_mode: bool,
     state_dir: &Path,
     secrets: &[&str],
@@ -181,10 +196,28 @@ fn report_error(
 }
 
 fn format_plain_error(err: &CliError) -> String {
-    match &err.hint {
-        Some(hint) => format!("error: {}\nhint: {hint}", err.message),
+    let reason = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(|r| r.as_str());
+    let head = match reason {
+        Some(reason) => format!("error ({reason}): {}", err.message),
         None => format!("error: {}", err.message),
+    };
+    let mut text = match &err.hint {
+        Some(hint) => format!("{head}\nhint: {hint}"),
+        None => head,
+    };
+    if let Some(next) = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("next_action"))
+        .and_then(|n| n.as_str())
+    {
+        text.push_str(&format!("\nnext: {next}"));
     }
+    text
 }
 
 async fn cmd_doctor(
@@ -380,7 +413,8 @@ async fn cmd_ws_up(
 
     let mut up_resp = client.ws_up(&req).await?;
     if wait && up_resp.workspace.status != WorkspaceRuntimeStatus::Running {
-        up_resp.workspace = wait_for_running(client, &up_resp.workspace.id).await?;
+        up_resp.workspace =
+            wait_for_running(client, &up_resp.workspace.id, client.timeout()).await?;
     }
 
     emit_ok(json_mode, state_dir, secrets, &up_resp, |r| {
@@ -632,25 +666,16 @@ async fn cmd_open(
         let up = client.ws_up(&wake_req).await?;
         ws = up.workspace;
         if ws.status != WorkspaceRuntimeStatus::Running {
-            ws = wait_for_running(client, &ws.id).await?;
+            ws = wait_for_running(client, &ws.id, client.timeout()).await?;
         }
     }
 
-    let host_alias = ws.host_alias.clone();
-    parse_host_alias(&host_alias)?;
-
-    let pub_key = ensure_keypair(state_dir)?;
-    let cert_resp = client.request_ssh_cert(&ws.id, &pub_key).await?;
-    let cert_path = write_cert_atomic(state_dir, &host_alias, &cert_resp.certificate)?;
-    let known_hosts_path = upsert_known_hosts(state_dir, &host_alias, &cert_resp.host_public_key)?;
-
-    let exe_path = std::env::current_exe().map_err(|e| {
-        CliError::new(
-            ErrorCode::Internal,
-            format!("failed to determine current executable path: {e}"),
-        )
-    })?;
-    let ssh_config_path = upsert_ssh_config(state_dir, &host_alias, &exe_path)?;
+    let exe_path = current_exe()?;
+    let prep = prepare_ssh(client, state_dir, &ws, &exe_path, None).await?;
+    let host_alias = prep.host_alias;
+    let cert_path = prep.cert_path;
+    let known_hosts_path = prep.known_hosts_path;
+    let ssh_config_path = prep.ssh_config_path;
     if !args.no_ssh_include {
         let user_path = std::env::var_os("AGENT_DEVBOX_USER_SSH_CONFIG")
             .map(std::path::PathBuf::from)
@@ -708,42 +733,11 @@ async fn cmd_ssh_cert(client: &ApiClient, state_dir: &Path, host_alias: &str) ->
         return Ok(());
     }
     let pub_key = ensure_keypair(state_dir)?;
-    let cert_resp = client.request_ssh_cert(ws_id, &pub_key).await?;
+    // Inherited from the app session's SSH child through Match exec.
+    let editor_session = editor_session_from_env()?;
+    let cert_resp = client
+        .request_ssh_cert(ws_id, &pub_key, editor_session.as_deref())
+        .await?;
     write_cert_atomic(state_dir, host_alias, &cert_resp.certificate)?;
     Ok(())
-}
-
-async fn wait_for_running(client: &ApiClient, ws_id: &str) -> CliResult<WorkspaceView> {
-    let deadline = Instant::now() + client.timeout();
-    loop {
-        let ws = client.ws_show(ws_id).await?;
-        match ws.status {
-            WorkspaceRuntimeStatus::Running => return Ok(ws),
-            WorkspaceRuntimeStatus::Failed => {
-                return Err(CliError::with_hint(
-                    ErrorCode::RuntimeError,
-                    format!("workspace `{}` entered failed state", ws.name),
-                    "Inspect workspace logs or recreate the workspace.",
-                ));
-            }
-            WorkspaceRuntimeStatus::Pending
-            | WorkspaceRuntimeStatus::Stopping
-            | WorkspaceRuntimeStatus::Stopped => {
-                if Instant::now() >= deadline {
-                    return Err(CliError::with_hint(
-                        ErrorCode::Timeout,
-                        format!(
-                            "timed out after {}s waiting for workspace `{}` to become running (last status: {:?})",
-                            client.timeout().as_secs(),
-                            ws.name,
-                            ws.status
-                        ),
-                        "Increase --timeout or poll with `agent-devbox ws show`.",
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
-            }
-        }
-    }
 }

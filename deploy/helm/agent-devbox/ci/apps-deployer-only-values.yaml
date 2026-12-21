@@ -1,0 +1,33 @@
+# Work shape, prod app cluster: only the prod deployer, its namespace and gateway objects.
+api:
+  enabled: false
+tunnel:
+  enabled: false
+apps:
+  enabled: true
+  managementHost: devbox.contoso.internal
+  domains:
+    dev: contoso-apps-dev.example.com
+    prod: contoso-apps.example.net
+  gateway:
+    kind: nginx
+    namespace: ingress-nginx
+    podLabel: app.kubernetes.io/name=ingress-nginx
+    ingressClass: nginx
+    authzUrl: https://devbox.contoso.internal/gateway/v1/authz
+    extraAuthIngressAnnotations:
+      nginx.ingress.kubernetes.io/backend-protocol: HTTPS
+      nginx.ingress.kubernetes.io/upstream-vhost: devbox.contoso.internal
+  authService:
+    externalName: devbox.contoso.internal
+    port: 443
+  deployer:
+    apiUrl: https://devbox.contoso.internal
+    apiEgress:
+      cidrs: ["10.70.0.10/32"]
+      ports: [443]
+    kubeApiEgress:
+      cidrs: ["10.1.0.1/32"]
+      ports: [443]
+    prod:
+      enabled: true

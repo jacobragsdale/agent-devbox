@@ -34,9 +34,15 @@ if [[ "$HYGIENE_HITS" -ne 0 ]]; then
 fi
 echo "    hygiene check passed."
 
-echo "==> shellcheck scripts/*.sh"
+echo "==> pipeline rules (build job holds no credentials)"
+python3 scripts/pipeline-check.py
+
+echo "==> backup script copies match"
+cmp deploy/backup/backup.sh deploy/helm/agent-devbox/files/backup.sh
+
+echo "==> shellcheck"
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/*.sh
+  shellcheck scripts/*.sh deploy/backup/*.sh pipeline/*.sh pipeline/recipe/*.sh
 else
   echo "    shellcheck not installed; skipping."
 fi
@@ -56,6 +62,23 @@ if [[ -d deploy/helm/agent-devbox ]]; then
         exit 1
       fi
     done
+    for values in "$chart"/ci/apps-*-values.yaml; do
+      helm lint "$chart" -f "$values" >/dev/null
+      helm template test "$chart" -f "$values" >/dev/null
+    done
+    helm template test "$chart" --set apps.backup.enabled=true \
+      --set 'apps.backup.databaseEgress.cidrs[0]=10.60.0.10/32' >/dev/null
+    if output=$(helm template test "$chart" -f "$chart/ci/apps-traefik-values.yaml" \
+      --set apps.domains.prod=apps.contoso.internal 2>&1) ||
+      ! grep -q 'app origins need a different registrable domain' <<<"$output"; then
+      echo "ERROR: an app domain inside the management site was not rejected" >&2
+      exit 1
+    fi
+    if helm template test "$chart" -f "$chart/ci/apps-traefik-values.yaml" \
+      --set apps.gateway.podLabel= >/dev/null 2>&1; then
+      echo "ERROR: an empty gateway pod label was not rejected" >&2
+      exit 1
+    fi
   else
     echo "    helm not installed; skipping."
   fi

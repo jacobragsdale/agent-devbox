@@ -1,0 +1,58 @@
+# K3s: Traefik settings the app gateway needs. The chart does not own the cluster's Traefik.
+#
+# Install (home lab, K3s server node):
+#   sudo cp deploy/gateway/k3s-traefik-config.yaml /var/lib/rancher/k3s/server/manifests/traefik-config.yaml
+# or: kubectl apply -f deploy/gateway/k3s-traefik-config.yaml
+# K3s reads one HelmChartConfig named traefik. If one exists already, merge these values
+# into it instead of replacing it. K3s re-runs the Traefik chart and restarts its pods.
+#
+# Written against K3s v1.35.12, v1.36.8 and v1.37.4, which run Traefik v3.8.1 (charts
+# 40.1.0 and 42.4.1). Check yours: kubectl -n kube-system get deploy traefik \
+#   -o jsonpath='{.spec.template.spec.containers[0].image}'
+#
+# What each setting is for:
+# - allowExternalNameServices: the /_adb/ Ingress routes to the adb-api Service in each app
+#   namespace, an ExternalName for the API Service (apps.authService.type). This allows any
+#   Ingress in the cluster to target an ExternalName Service. Leave it out and use
+#   apps.authService.type=EndpointSlice if that is not acceptable.
+# - aliasHeadersStrategy=delete on websecure: drops request headers such as X_Adb_User
+#   whose names alias X-Adb-User for backends that normalise header names (WSGI, CGI).
+#   ForwardAuth replaces only the canonical X-Adb-User.
+# - The 60-second response cut is NOT set here. Traefik v3.8 has a per-router write
+#   timeout, and the chart puts it on app routers only
+#   (traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout=60s,
+#   apps.gateway.traefik.routerWriteTimeout). An entry-point writeTimeout would also cut
+#   the management API and the tunnel relay if they share websecure.
+#   Traefik before v3.8: add a dedicated entry point instead (commented block below), set
+#   apps.gateway.traefik.entryPoint=apps and apps.gateway.traefik.routerWriteTimeout="",
+#   and serve the app domains on that port. App URLs then carry the port unless the entry
+#   point gets its own address on 443.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    providers:
+      kubernetesIngress:
+        allowExternalNameServices: true
+    additionalArguments:
+      - "--entryPoints.websecure.http.aliasHeadersStrategy=delete"
+    # Traefik before v3.8 only:
+    # ports:
+    #   apps:
+    #     port: 8444
+    #     exposedPort: 8443
+    #     expose:
+    #       default: true
+    #     protocol: TCP
+    #     http:
+    #       tls:
+    #         enabled: true
+    #     transport:
+    #       respondingTimeouts:
+    #         writeTimeout: 60s
+    # additionalArguments:
+    #   - "--entryPoints.websecure.http.aliasHeadersStrategy=delete"
+    #   - "--entryPoints.apps.http.aliasHeadersStrategy=delete"

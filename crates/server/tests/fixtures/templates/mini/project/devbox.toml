@@ -1,0 +1,4 @@
+name = "{{app_slug}}"
+title = "{{app_name}}"
+preview = "python -m http.server 5173"
+check = "python -m compileall app"

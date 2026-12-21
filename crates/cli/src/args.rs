@@ -53,6 +53,38 @@ pub enum Command {
     },
     /// Ensure workspace is running, configure isolated SSH + cert, and open editor.
     Open(OpenArgs),
+    /// Managed apps: create, open, save, check, preview, history, restore, stop.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+    /// Build a saved version and serve it on a private review address.
+    Deploy {
+        #[command(subcommand)]
+        command: DeployCommand,
+    },
+    /// Ask to publish or roll back production (the owner confirms in a browser).
+    Release {
+        #[command(subcommand)]
+        command: ReleaseCommand,
+    },
+    /// See, check, grant and revoke who can open an app.
+    Access {
+        #[command(subcommand)]
+        command: AccessCommand,
+    },
+    /// Check a browser confirmation. Confirming happens only on its page.
+    Confirm {
+        #[command(subcommand)]
+        command: ConfirmCommand,
+    },
+    /// Administrator commands for managed apps.
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
+    /// Run the stdio MCP server that desktop agents use to edit apps.
+    Mcp,
     /// Internal Match-exec helper that synchronously refreshes an OpenSSH user certificate.
     #[command(hide = true)]
     SshCert {
@@ -170,4 +202,213 @@ pub struct OpenArgs {
     /// Manage the editor's SSH configFile yourself.
     #[arg(long)]
     pub no_ssh_include: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AppCommand {
+    /// Create an app from a template (safe to retry with the same --request-id).
+    Create {
+        /// Display name.
+        #[arg(long)]
+        name: String,
+        /// One sentence on what the app is for.
+        #[arg(long)]
+        purpose: String,
+        /// Environment identifier (`<sbu>/<name>`).
+        #[arg(long)]
+        env: String,
+        /// Stable URL slug (derived from the name when omitted).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Template name (the server default when omitted).
+        #[arg(long)]
+        template: Option<String>,
+        /// Idempotency key; generated when omitted and printed with --json.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// List apps you can see.
+    List {
+        /// Filter by name or slug.
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Everything needed to resume an app, with the next useful step.
+    Status { app: String },
+    /// Take (or renew) this terminal's writer session and start the workspace.
+    Open {
+        app: String,
+        /// Replace another chat's writer session; its SSH connection is cut first.
+        #[arg(long)]
+        take_over: bool,
+    },
+    /// Save the workspace files as a draft checkpoint.
+    Save {
+        app: String,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Run the template's checks in the workspace.
+    Check { app: String },
+    /// Start (or stop) the development preview in the workspace.
+    Preview {
+        app: String,
+        /// Stop the preview instead of starting it.
+        #[arg(long, conflicts_with = "forward")]
+        stop: bool,
+        /// Keep running and forward the preview to 127.0.0.1 here until Ctrl-C.
+        #[arg(long)]
+        forward: bool,
+    },
+    /// List draft checkpoints, newest first.
+    History {
+        app: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Make an earlier checkpoint the draft head (history is appended, not rewritten).
+    Restore {
+        app: String,
+        commit: String,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Save, then stop the workspace (the disk and the live app are kept).
+    Stop {
+        app: String,
+        /// Message for the save made before stopping.
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Replace the workspace files with the saved draft (after a restore or rollback).
+    Sync {
+        app: String,
+        /// Discard unsaved edits in the workspace.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeployCommand {
+    /// Build a saved commit (default: the draft head) and serve it for review.
+    Dev {
+        app: String,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Show a release (default: the newest).
+    Status {
+        app: String,
+        #[arg(long)]
+        release: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReleaseCommand {
+    /// Ask to publish a release; the owner confirms in a browser before anything changes.
+    Request {
+        app: String,
+        number: u32,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Ask to return production to an earlier release; the owner confirms in a browser.
+    Rollback {
+        app: String,
+        /// Release to return to (default: the previous healthy one).
+        #[arg(long)]
+        to: Option<u32>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// List releases.
+    History { app: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AccessCommand {
+    /// List the owner and every viewer grant.
+    List { app: String },
+    /// Check whether a person or group can open the app, and why.
+    Check {
+        app: String,
+        principal: String,
+        /// Check a review release instead of production.
+        #[arg(long)]
+        review: Option<u32>,
+    },
+    /// Add viewers (takes effect after confirmation in a browser).
+    Grant {
+        app: String,
+        #[arg(required = true, num_args = 1..)]
+        principals: Vec<String>,
+        /// Grant access to one review release instead of production.
+        #[arg(long)]
+        review: Option<u32>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Remove viewers at once.
+    Revoke {
+        app: String,
+        #[arg(required = true, num_args = 1..)]
+        principals: Vec<String>,
+        #[arg(long)]
+        review: Option<u32>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfirmCommand {
+    /// Show whether a confirmation is pending, confirmed, rejected or expired.
+    Status { id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HeldActionArg {
+    Discard,
+    Extend,
+    Return,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// List every app.
+    Apps,
+    /// Pause an app: deny every viewer and stop serving.
+    Pause {
+        app: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Resume a paused app.
+    Resume { app: String },
+    /// List disks held because they may contain unsaved work.
+    Held,
+    /// Discard, extend or return a held disk.
+    HeldRelease {
+        workspace_id: String,
+        #[arg(long, value_enum)]
+        action: HeldActionArg,
+        /// Days to extend by (with --action extend).
+        #[arg(long)]
+        days: Option<u32>,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Compare the database with stamped repositories and deployments (after a restore).
+    Reconcile {
+        /// The database was restored from a backup: also suspend every grant until its owner
+        /// reconfirms it and invalidate every outstanding confirmation.
+        #[arg(long)]
+        after_restore: bool,
+    },
 }

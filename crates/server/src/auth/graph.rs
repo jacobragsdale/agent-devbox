@@ -1,4 +1,7 @@
-use super::{CallerIdentity, DirectoryClient, DirectoryError, DirectoryKind, GroupRef};
+use super::{
+    CallerIdentity, DirectoryClient, DirectoryError, DirectoryKind, GroupRef, PrincipalKind,
+    ResolvedPrincipal,
+};
 use crate::config::DirectoryConfig;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -55,6 +58,69 @@ fn unavailable() -> DirectoryError {
 fn missing() -> DirectoryError {
     DirectoryError::NotFound("account unavailable".into())
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamedUser {
+    id: Uuid,
+    display_name: String,
+    user_principal_name: String,
+}
+
+/// OData string literal: a quote is doubled, so a name cannot end the literal.
+fn odata_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The one Graph request that resolves a name. `true` when the answer is a single object
+/// rather than a filtered page.
+fn resolve_url(
+    root: &Url,
+    kind: PrincipalKind,
+    query: &str,
+) -> Result<(Url, bool), DirectoryError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(missing());
+    }
+    match kind {
+        PrincipalKind::User if query.contains('@') => {
+            let mut url = root.join("users").map_err(|_| unavailable())?;
+            url.path_segments_mut()
+                .map_err(|_| unavailable())?
+                .push(query);
+            url.query_pairs_mut()
+                .append_pair("$select", "id,displayName,userPrincipalName");
+            Ok((url, true))
+        }
+        PrincipalKind::User => {
+            let account = query.rsplit_once('\\').map_or(query, |(_, a)| a);
+            let mut url = root.join("users").map_err(|_| unavailable())?;
+            url.query_pairs_mut()
+                .append_pair(
+                    "$filter",
+                    &format!("onPremisesSamAccountName eq {}", odata_quote(account)),
+                )
+                .append_pair("$select", "id,displayName,userPrincipalName")
+                .append_pair("$count", "true");
+            Ok((url, false))
+        }
+        PrincipalKind::Group => {
+            let mut url = root.join("groups").map_err(|_| unavailable())?;
+            url.query_pairs_mut()
+                .append_pair(
+                    "$filter",
+                    &format!(
+                        "displayName eq {} and securityEnabled eq true",
+                        odata_quote(query)
+                    ),
+                )
+                .append_pair("$select", "id,displayName,securityEnabled")
+                .append_pair("$count", "true");
+            Ok((url, false))
+        }
+    }
+}
+
 fn safe_graph(root: &Url, url: &Url) -> bool {
     url.origin() == root.origin()
         && url.path().starts_with(root.path())
@@ -152,6 +218,54 @@ impl EntraGraphDirectoryClient {
         response.json().await.map_err(|_| unavailable())
     }
 
+    /// Exactly one match, or `NotFound`: an ambiguous name never picks one of several.
+    async fn resolve(
+        &self,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        let (url, single) = resolve_url(&self.root, kind, query)?;
+        let token = self.token().await?;
+        let not_found = || DirectoryError::NotFound(query.to_string());
+        match kind {
+            PrincipalKind::User => {
+                let user: NamedUser = if single {
+                    self.get(url, &token, true).await?
+                } else {
+                    let mut page: Page<NamedUser> = self.get(url, &token, false).await?;
+                    if page.value.len() != 1 || page.next.is_some() {
+                        return Err(not_found());
+                    }
+                    page.value.remove(0)
+                };
+                Ok(ResolvedPrincipal {
+                    kind,
+                    id: user.id.to_string(),
+                    display_name: user.display_name,
+                    upn: Some(user.user_principal_name),
+                })
+            }
+            PrincipalKind::Group => {
+                let page: Page<Group> = self.get(url, &token, false).await?;
+                let mut groups: Vec<Group> = page
+                    .value
+                    .into_iter()
+                    .filter(|g| g.security_enabled)
+                    .collect();
+                if groups.len() != 1 || page.next.is_some() {
+                    return Err(not_found());
+                }
+                let group = groups.remove(0);
+                Ok(ResolvedPrincipal {
+                    kind,
+                    id: group.id.to_string(),
+                    display_name: group.display_name,
+                    upn: None,
+                })
+            }
+        }
+    }
+
     async fn lookup(
         &self,
         key: &str,
@@ -240,6 +354,126 @@ impl DirectoryClient for EntraGraphDirectoryClient {
     async fn lookup_by_upn(&self, upn: &str) -> Result<CallerIdentity, DirectoryError> {
         self.lookup(upn, None).await
     }
+    async fn resolve_principal(
+        &self,
+        _directory: DirectoryKind,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        tokio::time::timeout(Duration::from_secs(8), self.resolve(kind, query))
+            .await
+            .map_err(|_| unavailable())?
+    }
+}
+
+#[test]
+fn graph_resolution_requests_quote_names() {
+    let root = Url::parse(GRAPH).unwrap();
+    let (url, single) = resolve_url(&root, PrincipalKind::User, "carol@contoso.com").unwrap();
+    assert!(single);
+    assert_eq!(url.path(), "/v1.0/users/carol@contoso.com");
+    let (url, single) = resolve_url(&root, PrincipalKind::User, "CONTOSO\\o'brien").unwrap();
+    assert!(!single);
+    let pairs: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(pairs["$filter"], "onPremisesSamAccountName eq 'o''brien'");
+    let (url, _) = resolve_url(&root, PrincipalKind::Group, "sg' or 1 eq 1").unwrap();
+    let pairs: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs["$filter"],
+        "displayName eq 'sg'' or 1 eq 1' and securityEnabled eq true"
+    );
+    assert_eq!(url.path(), "/v1.0/groups");
+    let (url, _) = resolve_url(&root, PrincipalKind::User, "a/../groups@x").unwrap();
+    assert!(safe_graph(&root, &url));
+    assert!(url.path().starts_with("/v1.0/users/"));
+    assert!(resolve_url(&root, PrincipalKind::Group, " ").is_err());
+}
+
+#[tokio::test]
+async fn graph_resolves_users_and_groups_to_one_object() {
+    use axum::{extract::Query, routing::get, routing::post, Json, Router};
+    use serde_json::json;
+    use std::collections::HashMap;
+    const USER: &str = "11111111-1111-1111-1111-111111111111";
+    const GROUP: &str = "22222222-2222-2222-2222-222222222222";
+    let app = Router::new()
+        .route(
+            "/token",
+            post(|| async { Json(json!({"access_token":"fixture"})) }),
+        )
+        .route(
+            "/v1.0/users/{upn}",
+            get(
+                |axum::extract::Path(upn): axum::extract::Path<String>| async move {
+                    if upn == "carol@contoso.com" {
+                        Ok(Json(json!({
+                            "id": USER, "displayName": "Carol", "userPrincipalName": upn
+                        })))
+                    } else {
+                        Err(axum::http::StatusCode::NOT_FOUND)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1.0/groups",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let value = if q["$filter"].starts_with("displayName eq 'sg-viewers'") {
+                    json!([{"id": GROUP, "displayName": "sg-viewers", "securityEnabled": true}])
+                } else {
+                    json!([
+                        {"id": GROUP, "displayName": "twin", "securityEnabled": true},
+                        {"id": USER, "displayName": "twin", "securityEnabled": true}
+                    ])
+                };
+                Json(json!({ "value": value }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = Url::parse(&format!("http://{}/v1.0/", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = EntraGraphDirectoryClient {
+        http: Client::builder().no_proxy().build().unwrap(),
+        token_url: root.join("/token").unwrap().into(),
+        root,
+        client_id: USER.into(),
+        credential: Credential::Secret("fixture".into()),
+        hybrid: false,
+    };
+    let user = client
+        .resolve_principal(
+            DirectoryKind::Entra,
+            PrincipalKind::User,
+            "carol@contoso.com",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (user.id.as_str(), user.upn.as_deref()),
+        (USER, Some("carol@contoso.com"))
+    );
+    assert!(matches!(
+        client
+            .resolve_principal(
+                DirectoryKind::Entra,
+                PrincipalKind::User,
+                "nobody@contoso.com"
+            )
+            .await,
+        Err(DirectoryError::NotFound(_))
+    ));
+    let group = client
+        .resolve_principal(DirectoryKind::Entra, PrincipalKind::Group, "sg-viewers")
+        .await
+        .unwrap();
+    assert_eq!(group.id, GROUP);
+    assert!(matches!(
+        client
+            .resolve_principal(DirectoryKind::Entra, PrincipalKind::Group, "twin")
+            .await,
+        Err(DirectoryError::NotFound(_))
+    ));
+    server.abort();
 }
 
 #[test]

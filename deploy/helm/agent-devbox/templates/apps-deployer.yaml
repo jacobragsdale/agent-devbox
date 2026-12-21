@@ -1,0 +1,359 @@
+{{- /*
+One deployer per enabled target. It holds that target's namespace RBAC and registry
+credentials and nothing else: no database, SSH CA or source-write credentials, and no
+inbound port. It polls the API with a bearer token. See docs/apps.md, "Pieces".
+*/ -}}
+{{- if .Values.apps.enabled }}
+{{- $common := .Values.apps.deployer }}
+{{- $g := .Values.apps.gateway }}
+{{- range $target := list "dev" "prod" }}
+{{- $d := index $common $target }}
+{{- if $d.enabled }}
+{{- $name := printf "agent-devbox-deployer-%s" $target }}
+{{- $ns := default $.Values.namespace $d.namespace }}
+{{- $keys := $d.secretKeys }}
+{{- $workDir := clean $common.workDir }}
+{{- $workMount := dir $workDir }}
+{{- if or (hasPrefix "/tmp" $workDir) (eq $workMount "/") (not (isAbs $workDir)) }}
+{{- fail "apps.deployer.workDir must be an absolute path below a directory other than / and outside /tmp" }}
+{{- end }}
+{{- $source := $d.artifactSource | default "" }}
+{{- if and (eq $target "prod") $source }}
+{{- fail "apps.deployer.prod.artifactSource must be empty: prod copies images by digest" }}
+{{- end }}
+{{- if not (has $source (list "" "github" "dir")) }}
+{{- fail "apps.deployer.dev.artifactSource must be empty, github or dir" }}
+{{- end }}
+{{- $replicas := ternary $d.replicas 1 (hasKey $d "replicas") | int }}
+{{- if not (has $replicas (list 0 1)) }}
+{{- fail (printf "apps.deployer.%s.replicas must be 0 or 1: two deployers on one target would race" $target) }}
+{{- end }}
+{{- $annotations := include "agent-devbox.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
+{{- $authAnnotations := include "agent-devbox.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $d.serviceAccountName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+---
+# Exactly what the deployer applies and observes, in its own app namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies", "ingresses"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $d.serviceAccountName }}
+    namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+spec:
+  replicas: {{ $replicas }}
+  # Never two deployers of one target at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-devbox
+      app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-devbox
+        app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    spec:
+      serviceAccountName: {{ $d.serviceAccountName }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: deployer
+          image: "{{ $common.image.repository }}:{{ $common.image.tag }}"
+          imagePullPolicy: {{ $common.image.pullPolicy }}
+          # Repeatable flags go here: their environment form holds one value only.
+          args:
+            - --target
+            - {{ $target }}
+            - --api-url
+            - {{ include "agent-devbox.apps.apiUrl" $ | quote }}
+            - --token-file
+            - /run/secrets/deployer/token
+            - --namespace
+            - {{ $d.appNamespace }}
+            # App hosts must be exactly one label under this domain.
+            - --apps-domain
+            - {{ include "agent-devbox.apps.domain" (index $.Values.apps.domains $target) | quote }}
+            - --registry
+            - {{ $d.registry | quote }}
+            {{- if $keys.registryAuth }}
+            - --registry-authfile
+            - /run/secrets/deployer/registry-auth.json
+            {{- end }}
+            {{- if $d.insecureRegistry }}
+            - --insecure-registry
+            {{- end }}
+            {{- if eq $target "prod" }}
+            - --source-registry
+            - {{ required "apps.deployer.prod.sourceRegistry is required" $d.sourceRegistry | quote }}
+            {{- if $keys.sourceRegistryAuth }}
+            - --source-registry-authfile
+            - /run/secrets/deployer/source-registry-auth.json
+            {{- end }}
+            {{- if $d.insecureSourceRegistry }}
+            - --insecure-source-registry
+            {{- end }}
+            {{- end }}
+            {{- if eq $source "github" }}
+            - --artifact-source
+            - github
+            - --github-api-url
+            - {{ $d.github.apiUrl | quote }}
+            - --github-token-file
+            - /run/secrets/deployer/github-token
+            {{- $pipeline := $.Values.apps.api.pipeline }}
+            - --pipeline-repo
+            - {{ required "apps.deployer.dev.github.pipelineRepo or apps.api.pipeline.repo is required with artifactSource github" (default $pipeline.repo $d.github.pipelineRepo) | quote }}
+            # The run's workflow path, derived from the file name the API dispatches.
+            - --pipeline-workflow
+            - {{ ternary $pipeline.workflow (printf ".github/workflows/%s" $pipeline.workflow) (contains "/" $pipeline.workflow) | quote }}
+            - --pipeline-ref
+            - {{ required "apps.api.pipeline.ref is required" $pipeline.ref | quote }}
+            {{- else if eq $source "dir" }}
+            - --artifact-source
+            - dir
+            - --artifact-dir
+            - {{ $d.artifactDir.path | quote }}
+            {{- end }}
+            {{- with $d.maxArtifactBytes }}
+            {{- /* int64 first: a YAML number would otherwise print as 3.2e+09. */}}
+            {{- $maxBytes := int64 . }}
+            {{- if or (lt $maxBytes 1) (gt $maxBytes 4294967294) }}
+            {{- fail (printf "apps.deployer.%s.maxArtifactBytes must be a byte count from 1 to 4294967294: artifacts are plain zips and the deployer refuses zip64" $target) }}
+            {{- end }}
+            - --max-artifact-bytes
+            - {{ toString $maxBytes | quote }}
+            {{- end }}
+            - --interval-secs
+            - {{ $common.intervalSecs | quote }}
+            - --max-removals-per-pass
+            - {{ $common.maxRemovalsPerPass | quote }}
+            - --work-dir
+            - {{ $workDir | quote }}
+            - --cpu-request
+            - {{ $common.appResources.cpuRequest | quote }}
+            - --memory-request
+            - {{ $common.appResources.memoryRequest | quote }}
+            - --cpu-limit
+            - {{ $common.appResources.cpuLimit | quote }}
+            - --memory-limit
+            - {{ $common.appResources.memoryLimit | quote }}
+            - --ephemeral-storage
+            - {{ $common.appResources.ephemeralStorage | quote }}
+            {{- range $d.appImagePullSecrets }}
+            - --image-pull-secret
+            - {{ . | quote }}
+            {{- end }}
+            - --gateway-namespace
+            - {{ $g.namespace }}
+            - --gateway-pod-label
+            - {{ required "apps.gateway.podLabel must be key=value selecting only the proxy pods: without it every pod in the gateway namespace could reach app pods directly" $g.podLabel | quote }}
+            {{- with $g.ingressClass }}
+            - --ingress-class
+            - {{ . | quote }}
+            {{- end }}
+            {{- range $k, $v := $annotations }}
+            - --ingress-annotation
+            - {{ printf "%s=%s" $k $v | quote }}
+            {{- end }}
+            {{- range $k, $v := $authAnnotations }}
+            - --auth-ingress-annotation
+            - {{ printf "%s=%s" $k $v | quote }}
+            {{- end }}
+            - --auth-service-name
+            - {{ $.Values.apps.authService.name }}
+            - --auth-service-port
+            - {{ $.Values.apps.authService.port | quote }}
+            {{- with $d.tlsSecret }}
+            - --tls-secret
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            # skopeo stages layers in TMPDIR; keep it on the bounded work volume.
+            - name: TMPDIR
+              value: {{ $workMount | quote }}
+            - name: HOME
+              value: {{ $workMount | quote }}
+            - name: RUST_LOG
+              value: "info"
+            {{- with $common.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- $res := deepCopy $common.resources }}
+            {{- $req := default dict $res.requests }}
+            {{- $_ := set $req "ephemeral-storage" $d.workDirSize }}
+            {{- $_ := set $res "requests" $req }}
+            {{- toYaml $res | nindent 12 }}
+          volumeMounts:
+            # Mounted at the parent of --work-dir: an emptyDir root belongs to root, and
+            # the deployer creates its work directory and restricts it to 0700.
+            - name: work
+              mountPath: {{ $workMount | quote }}
+            - name: secrets
+              mountPath: /run/secrets/deployer
+              readOnly: true
+            {{- if eq $source "dir" }}
+            - name: artifacts
+              mountPath: {{ $d.artifactDir.path | quote }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ $d.workDirSize | quote }}
+        - name: secrets
+          secret:
+            secretName: {{ $d.existingSecret | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ required (printf "apps.deployer.%s.secretKeys.token is required" $target) $keys.token | quote }}
+                path: token
+              {{- with $keys.registryAuth }}
+              - key: {{ . | quote }}
+                path: registry-auth.json
+              {{- end }}
+              {{- if eq $target "prod" }}
+              {{- with $keys.sourceRegistryAuth }}
+              - key: {{ . | quote }}
+                path: source-registry-auth.json
+              {{- end }}
+              {{- end }}
+              {{- if eq $source "github" }}
+              - key: {{ required "apps.deployer.dev.secretKeys.githubToken is required with artifactSource github" $keys.githubToken | quote }}
+                path: github-token
+              {{- end }}
+        {{- if eq $source "dir" }}
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: {{ required "apps.deployer.dev.artifactDir.existingClaim is required with artifactSource dir" $d.artifactDir.existingClaim | quote }}
+            readOnly: true
+        {{- end }}
+      {{- with $common.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $common.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# No inbound traffic. Outbound only to DNS, the API, the Kubernetes API server, the
+# registries and, for a dev deployer reading GitHub artifacts, the GitHub egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agent-devbox
+      app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- include "agent-devbox.apps.dnsEgress" $ | nindent 4 }}
+    {{- if $common.apiEgress.cidrs }}
+    {{- include "agent-devbox.apps.cidrEgress" $common.apiEgress | nindent 4 }}
+    {{- else if $.Values.api.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agent-devbox
+              app.kubernetes.io/component: api
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.api.port }}
+    {{- else }}
+    {{- fail "apps.deployer.apiEgress.cidrs is required when api.enabled is false" }}
+    {{- end }}
+    {{- if not $common.kubeApiEgress.cidrs }}
+    {{- fail "apps.deployer.kubeApiEgress.cidrs is required: the deployer must reach the Kubernetes API server" }}
+    {{- end }}
+    {{- include "agent-devbox.apps.cidrEgress" $common.kubeApiEgress | nindent 4 }}
+    {{- if not $d.registryEgress.cidrs }}
+    {{- fail (printf "apps.deployer.%s.registryEgress.cidrs is required" $target) }}
+    {{- end }}
+    {{- include "agent-devbox.apps.cidrEgress" $d.registryEgress | nindent 4 }}
+    {{- if eq $source "github" }}
+    {{- if not $d.github.egress.cidrs }}
+    {{- fail "apps.deployer.dev.github.egress.cidrs is required with artifactSource github" }}
+    {{- end }}
+    {{- include "agent-devbox.apps.cidrEgress" $d.github.egress | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,19 +1,72 @@
 use std::time::Duration;
 
-use agent_devbox_protocol::routes;
+use agent_devbox_protocol::{app_routes, routes};
 use agent_devbox_protocol::{
-    EnvCheckResponse, EnvListResponse, EnvShowResponse, Envelope, ErrorCode, SshCertRequest,
-    SshCertResponse, TunnelTicketResponse, WhoamiResponse, WorkspaceDeleteResponse,
-    WorkspaceExtendRequest, WorkspaceListResponse, WorkspaceUpRequest, WorkspaceUpResponse,
-    WorkspaceView,
+    AccessChangeRequest, AccessChangeResponse, AccessCheckResponse, AccessListResponse,
+    AccessScope, AdminAppListResponse, AdminPauseRequest, AppCreateRequest, AppCreateResponse,
+    AppHistoryResponse, AppListResponse, AppOpenRequest, AppOpenResponse, AppRestoreRequest,
+    AppRestoreResponse, AppStatus, ConfirmationRequired, ConfirmationView, EnvCheckResponse,
+    EnvListResponse, EnvShowResponse, Envelope, ErrorCode, HeldListResponse, HeldReleaseRequest,
+    PodStopRequest, ReconcileReport, ReleaseCreateRequest, ReleaseListResponse,
+    ReleasePromoteRequest, ReleaseView, RollbackRequest, SshCertRequest, SshCertResponse,
+    TunnelTicketResponse, WhoamiResponse, WorkspaceDeleteResponse, WorkspaceExtendRequest,
+    WorkspaceListResponse, WorkspaceUpRequest, WorkspaceUpResponse, WorkspaceView,
+    EDITOR_SESSION_ENV, EDITOR_SESSION_HEADER,
 };
+use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{header, Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use url::Url;
 
 use crate::config::{parse_base_url, parse_env_id, AuthMode};
 use crate::error::{CliError, CliResult};
+use crate::ids::{
+    is_valid_editor_session_id, validate_app_ref, validate_confirmation_id, validate_workspace_id,
+};
+
+/// Reads the writer session that `ssh-proxy` and `ssh-cert` inherit from the session's SSH child.
+pub fn editor_session_from_env() -> CliResult<Option<String>> {
+    match std::env::var(EDITOR_SESSION_ENV) {
+        Ok(v) if v.trim().is_empty() => Ok(None),
+        Ok(v) if is_valid_editor_session_id(v.trim()) => Ok(Some(v.trim().to_string())),
+        Ok(_) => Err(CliError::new(
+            ErrorCode::InvalidInput,
+            format!("{EDITOR_SESSION_ENV} is not a valid writer session ID"),
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
+fn editor_session_header(session: Option<&str>) -> CliResult<Vec<(HeaderName, HeaderValue)>> {
+    let Some(id) = session else {
+        return Ok(Vec::new());
+    };
+    if !is_valid_editor_session_id(id) {
+        return Err(CliError::new(
+            ErrorCode::InvalidInput,
+            "invalid writer session ID",
+        ));
+    }
+    let mut value = HeaderValue::from_str(id)
+        .map_err(|_| CliError::new(ErrorCode::InvalidInput, "invalid writer session ID"))?;
+    value.set_sensitive(true);
+    Ok(vec![(
+        HeaderName::from_static(EDITOR_SESSION_HEADER),
+        value,
+    )])
+}
+
+/// Fills `{name}` placeholders of a route template. Callers validate every value first, so
+/// none contains `/`.
+pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in values {
+        out = out.replace(&format!("{{{key}}}"), value);
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -126,8 +179,21 @@ impl ApiClient {
         body: Option<&impl Serialize>,
     ) -> CliResult<T> {
         let url = self.endpoint(segments)?;
+        self.send_url(method, url, body, &[]).await
+    }
+
+    async fn send_url<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&impl Serialize>,
+        headers: &[(HeaderName, HeaderValue)],
+    ) -> CliResult<T> {
         let mut req = self.apply_auth(url, method)?;
         req = req.header(header::ACCEPT, "application/json");
+        for (name, value) in headers {
+            req = req.header(name.clone(), value.clone());
+        }
         if let Some(payload) = body {
             req = req.json(payload);
         }
@@ -306,32 +372,221 @@ impl ApiClient {
         .await
     }
 
+    /// `editor_session` is the app writer session, required by the server for app workspaces.
     pub async fn request_ssh_cert(
         &self,
         workspace_id: &str,
         public_key: &str,
+        editor_session: Option<&str>,
     ) -> CliResult<SshCertResponse> {
         let req = SshCertRequest {
             public_key: public_key.trim().to_string(),
         };
-        self.send_json(
-            Method::POST,
-            &[routes::WORKSPACES, workspace_id, "ssh-cert"],
-            Some(&req),
-        )
-        .await
+        let url = self.endpoint(&[routes::WORKSPACES, workspace_id, "ssh-cert"])?;
+        let headers = editor_session_header(editor_session)?;
+        self.send_url(Method::POST, url, Some(&req), &headers).await
     }
 
     pub async fn request_tunnel_ticket(
         &self,
         workspace_id: &str,
+        editor_session: Option<&str>,
     ) -> CliResult<TunnelTicketResponse> {
-        self.send_json(
-            Method::POST,
-            &[routes::WORKSPACES, workspace_id, "tunnel-ticket"],
-            None::<&()>,
-        )
-        .await
+        let url = self.endpoint(&[routes::WORKSPACES, workspace_id, "tunnel-ticket"])?;
+        let headers = editor_session_header(editor_session)?;
+        self.send_url(Method::POST, url, None::<&()>, &headers)
+            .await
+    }
+
+    // -- Managed applications (builder and administrator routes) ----------------------------
+
+    fn app_url(&self, template: &str, app: &str) -> CliResult<Url> {
+        validate_app_ref(app)?;
+        self.endpoint(&[&fill(template, &[("app", app)])])
+    }
+
+    pub async fn app_create(&self, req: &AppCreateRequest) -> CliResult<AppCreateResponse> {
+        self.send_json(Method::POST, &[app_routes::APPS], Some(req))
+            .await
+    }
+
+    pub async fn app_list(&self, query: Option<&str>) -> CliResult<AppListResponse> {
+        let mut url = self.endpoint(&[app_routes::APPS])?;
+        if let Some(q) = query.filter(|q| !q.is_empty()) {
+            url.query_pairs_mut().append_pair("query", q);
+        }
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn app_status(&self, app: &str) -> CliResult<AppStatus> {
+        let url = self.app_url(app_routes::APP, app)?;
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn app_open(&self, app: &str, req: &AppOpenRequest) -> CliResult<AppOpenResponse> {
+        let url = self.app_url(app_routes::APP_OPEN, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    /// The protocol names no response type for this route, so the body is passed through.
+    pub async fn app_stop(&self, app: &str, req: &PodStopRequest) -> CliResult<Value> {
+        let url = self.app_url(app_routes::APP_STOP, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    pub async fn app_history(
+        &self,
+        app: &str,
+        limit: Option<u32>,
+    ) -> CliResult<AppHistoryResponse> {
+        let mut url = self.app_url(app_routes::APP_HISTORY, app)?;
+        if let Some(n) = limit {
+            url.query_pairs_mut().append_pair("limit", &n.to_string());
+        }
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn app_restore(
+        &self,
+        app: &str,
+        req: &AppRestoreRequest,
+    ) -> CliResult<AppRestoreResponse> {
+        let url = self.app_url(app_routes::APP_RESTORE, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    /// `deploy dev`. The protocol names no response type, so the body is passed through.
+    pub async fn release_create(&self, app: &str, req: &ReleaseCreateRequest) -> CliResult<Value> {
+        let url = self.app_url(app_routes::APP_RELEASES, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    pub async fn release_list(&self, app: &str) -> CliResult<ReleaseListResponse> {
+        let url = self.app_url(app_routes::APP_RELEASES, app)?;
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn release_show(&self, app: &str, number: u32) -> CliResult<ReleaseView> {
+        validate_app_ref(app)?;
+        let path = fill(
+            app_routes::APP_RELEASE,
+            &[("app", app), ("number", &number.to_string())],
+        );
+        let url = self.endpoint(&[&path])?;
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    /// Never promotes by itself: the answer names the browser page where the owner confirms.
+    pub async fn release_promote(
+        &self,
+        app: &str,
+        number: u32,
+        req: &ReleasePromoteRequest,
+    ) -> CliResult<ConfirmationRequired> {
+        validate_app_ref(app)?;
+        let path = fill(
+            app_routes::APP_RELEASE_PROMOTE,
+            &[("app", app), ("number", &number.to_string())],
+        );
+        let url = self.endpoint(&[&path])?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    pub async fn release_rollback(
+        &self,
+        app: &str,
+        req: &RollbackRequest,
+    ) -> CliResult<ConfirmationRequired> {
+        let url = self.app_url(app_routes::APP_ROLLBACK, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    pub async fn access_list(&self, app: &str) -> CliResult<AccessListResponse> {
+        let url = self.app_url(app_routes::APP_ACCESS, app)?;
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn access_change(
+        &self,
+        app: &str,
+        req: &AccessChangeRequest,
+    ) -> CliResult<AccessChangeResponse> {
+        let url = self.app_url(app_routes::APP_ACCESS, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    /// The protocol has no request type for this route; the principal and scope go in the
+    /// query (`principal`, `target`, and `release` for a review).
+    pub async fn access_check(
+        &self,
+        app: &str,
+        principal: &str,
+        scope: AccessScope,
+    ) -> CliResult<AccessCheckResponse> {
+        let mut url = self.app_url(app_routes::APP_ACCESS_CHECK, app)?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("principal", principal);
+            match scope {
+                AccessScope::Prod => {
+                    q.append_pair("target", "prod");
+                }
+                AccessScope::Review { release } => {
+                    q.append_pair("target", "review");
+                    q.append_pair("release", &release.to_string());
+                }
+            }
+        }
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn confirmation(&self, id: &str) -> CliResult<ConfirmationView> {
+        validate_confirmation_id(id)?;
+        let url = self.endpoint(&[&fill(app_routes::CONFIRMATION, &[("id", id)])])?;
+        self.send_url(Method::GET, url, None::<&()>, &[]).await
+    }
+
+    pub async fn admin_apps(&self) -> CliResult<AdminAppListResponse> {
+        self.send_json(Method::GET, &[app_routes::ADMIN_APPS], None::<&()>)
+            .await
+    }
+
+    pub async fn admin_pause(&self, app: &str, req: &AdminPauseRequest) -> CliResult<Value> {
+        let url = self.app_url(app_routes::ADMIN_APP_PAUSE, app)?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    pub async fn admin_resume(&self, app: &str) -> CliResult<Value> {
+        let url = self.app_url(app_routes::ADMIN_APP_RESUME, app)?;
+        self.send_url(Method::POST, url, None::<&()>, &[]).await
+    }
+
+    pub async fn admin_held(&self) -> CliResult<HeldListResponse> {
+        self.send_json(Method::GET, &[app_routes::ADMIN_HELD], None::<&()>)
+            .await
+    }
+
+    pub async fn admin_held_release(
+        &self,
+        workspace_id: &str,
+        req: &HeldReleaseRequest,
+    ) -> CliResult<Value> {
+        validate_workspace_id(workspace_id)?;
+        let path = fill(
+            app_routes::ADMIN_HELD_RELEASE,
+            &[("workspace_id", workspace_id)],
+        );
+        let url = self.endpoint(&[&path])?;
+        self.send_url(Method::POST, url, Some(req), &[]).await
+    }
+
+    /// `after_restore` also suspends every grant and invalidates outstanding confirmations.
+    pub async fn admin_reconcile(&self, after_restore: bool) -> CliResult<ReconcileReport> {
+        let mut url = self.endpoint(&[app_routes::ADMIN_RECONCILE])?;
+        if after_restore {
+            url.query_pairs_mut().append_pair("after_restore", "true");
+        }
+        self.send_url(Method::POST, url, None::<&()>, &[]).await
     }
 }
 

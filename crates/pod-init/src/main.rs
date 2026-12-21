@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode as StdExitCode;
 
+use agent_devbox_pod_init::appctl::{run_app_ctl, AppAction};
 use agent_devbox_pod_init::{
-    format_workspace_summary, run_init, run_workspace_ctl, InitConfig, SkillInstallSpec,
-    WorkspaceCtlAction, DEFAULT_HOST_KEY_PATH, DEFAULT_RUNTIME_DIR, DEFAULT_SKILLS_DIR,
-    DEFAULT_SSH_PORT, DEFAULT_SSH_USER, DEFAULT_TOKEN_FILE, DEFAULT_USER_CA_PUBKEY_PATH,
-    DEFAULT_WORK_DIR,
+    format_workspace_summary, run_init, run_workspace_ctl_in, tools, AppWorkspace, InitConfig,
+    PodApi, SkillInstallSpec, WorkspaceCtlAction, DEFAULT_HOST_KEY_PATH, DEFAULT_RUNTIME_DIR,
+    DEFAULT_SKILLS_DIR, DEFAULT_SSH_PORT, DEFAULT_SSH_USER, DEFAULT_TOKEN_FILE,
+    DEFAULT_USER_CA_PUBKEY_PATH, DEFAULT_WORK_DIR,
 };
+use agent_devbox_protocol::{PROJECT_ROOT, PROJECT_STATE_DIR};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
@@ -93,6 +95,24 @@ struct WorkspaceCtlArgs {
     )]
     token_file: PathBuf,
 
+    /// Project root of an app workspace.
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_DEVBOX_PROJECT_ROOT",
+        default_value = PROJECT_ROOT
+    )]
+    project_root: PathBuf,
+
+    /// Helper state (saved base, preview record and log). Never saved.
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_DEVBOX_STATE_DIR",
+        default_value = PROJECT_STATE_DIR
+    )]
+    state_dir: PathBuf,
+
     #[command(subcommand)]
     action: WorkspaceCtlSubcommand,
 }
@@ -113,6 +133,50 @@ enum WorkspaceCtlSubcommand {
     },
     /// Request graceful stop of the current workspace (keeps PVC).
     Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve the line-delimited JSON tool protocol on stdin/stdout for the desktop adapter.
+    ToolServer,
+    /// Save, sync and check the app project in this workspace.
+    App {
+        #[command(subcommand)]
+        action: AppSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AppSubcommand {
+    /// Show the saved base and whether the project has unsaved edits.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save the whole project as a draft checkpoint.
+    Save {
+        #[arg(long)]
+        message: Option<String>,
+        /// Idempotency key. Reuse it to retry the same save.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace the project with the saved draft.
+    Sync {
+        /// Discard edits that are not saved.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the frozen-dependency check and the checks in devbox.toml.
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fill an empty project from the saved draft.
+    Hydrate {
         #[arg(long)]
         json: bool,
     },
@@ -144,6 +208,12 @@ async fn main() -> StdExitCode {
     }
 }
 
+fn api_url_of(arg: Option<String>) -> Option<String> {
+    arg.or_else(|| std::fs::read_to_string(PathBuf::from(DEFAULT_RUNTIME_DIR).join("api_url")).ok())
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+}
+
 async fn execute() -> Result<u8> {
     let cli = parse_cli();
     match cli.command {
@@ -172,12 +242,17 @@ async fn execute() -> Result<u8> {
             };
 
             let summary = run_init(&cfg).await?;
+            let hydrated = match &summary.hydrated {
+                Some(outcome) => serde_json::to_string(outcome)?,
+                None => "skipped".to_string(),
+            };
             println!(
-                "initialized workspace layout={} principal={} sshd_config={} skills={}",
+                "initialized workspace layout={} principal={} sshd_config={} skills={} project={}",
                 summary.repo_dir.display(),
                 summary.principal,
                 summary.sshd_config_path.display(),
-                summary.installed_skills.len()
+                summary.installed_skills.len(),
+                hydrated
             );
             Ok(0)
         }
@@ -188,14 +263,30 @@ async fn execute() -> Result<u8> {
                     (WorkspaceCtlAction::Extend { minutes }, json)
                 }
                 WorkspaceCtlSubcommand::Stop { json } => (WorkspaceCtlAction::Stop, json),
+                WorkspaceCtlSubcommand::ToolServer => {
+                    let ws = app_workspace(
+                        args.api_url,
+                        &args.token_file,
+                        args.project_root,
+                        args.state_dir,
+                    )?;
+                    tools::serve_stdio(ws).await?;
+                    return Ok(0);
+                }
+                WorkspaceCtlSubcommand::App { action } => {
+                    let ws = app_workspace(
+                        args.api_url,
+                        &args.token_file,
+                        args.project_root,
+                        args.state_dir,
+                    )?;
+                    return run_app(ws, action).await;
+                }
             };
 
-            let url = match args.api_url {
-                Some(url) => url,
-                None => std::fs::read_to_string(PathBuf::from(DEFAULT_RUNTIME_DIR).join("api_url"))
-                    .context("missing pod API URL")?,
-            };
-            let outcome = run_workspace_ctl(url.trim(), &args.token_file, action).await?;
+            let url = api_url_of(args.api_url).context("missing pod API URL")?;
+            let outcome =
+                run_workspace_ctl_in(&url, &args.token_file, action, &args.project_root).await?;
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&outcome.raw_json)?);
             } else if let Some(ws) = &outcome.workspace {
@@ -211,4 +302,49 @@ async fn execute() -> Result<u8> {
             Ok(outcome.exit_code as u8)
         }
     }
+}
+
+fn app_workspace(
+    api_url: Option<String>,
+    token_file: &std::path::Path,
+    project_root: PathBuf,
+    state_dir: PathBuf,
+) -> Result<AppWorkspace> {
+    let api = match api_url_of(api_url) {
+        Some(url) => Some(PodApi::new(&url, token_file)?),
+        None => {
+            eprintln!("note: no pod API URL; save, sync and hydrate are unavailable");
+            None
+        }
+    };
+    Ok(AppWorkspace::new(project_root, state_dir, api))
+}
+
+async fn run_app(ws: AppWorkspace, action: AppSubcommand) -> Result<u8> {
+    let (action, json) = match action {
+        AppSubcommand::Status { json } => (AppAction::Status, json),
+        AppSubcommand::Save {
+            message,
+            request_id,
+            json,
+        } => (
+            AppAction::Save {
+                message,
+                request_id,
+            },
+            json,
+        ),
+        AppSubcommand::Sync { force, json } => (AppAction::Sync { force }, json),
+        AppSubcommand::Check { json } => (AppAction::Check, json),
+        AppSubcommand::Hydrate { json } => (AppAction::Hydrate, json),
+    };
+    let outcome = run_app_ctl(&ws, action).await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome.json)?);
+    } else if outcome.is_error {
+        eprintln!("{}", outcome.text);
+    } else {
+        print!("{}", outcome.text);
+    }
+    Ok(outcome.exit_code)
 }

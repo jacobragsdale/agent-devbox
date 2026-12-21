@@ -1,0 +1,139 @@
+{{- /*
+One app namespace per enabled deployer target. App pods run here with no egress, no
+service account token and no secrets; the deployer adds one NetworkPolicy per release
+that admits only the gateway. See docs/apps.md, "Containment is the control".
+*/ -}}
+{{- if .Values.apps.enabled }}
+{{- $auth := .Values.apps.authService }}
+{{- range $target := list "dev" "prod" }}
+{{- $d := index $.Values.apps.deployer $target }}
+{{- if $d.enabled }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps
+    agent-devbox.io/target: {{ $target }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# Bounds every live deployment of this target together.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: adb-apps-quota
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps
+spec:
+  hard:
+    {{- range $k, $v := $d.quota }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: adb-apps-limits
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: {{ $d.limits.defaultCpu | quote }}
+        memory: {{ $d.limits.defaultMemory | quote }}
+      defaultRequest:
+        cpu: {{ $d.limits.defaultRequestCpu | quote }}
+        memory: {{ $d.limits.defaultRequestMemory | quote }}
+      max:
+        cpu: {{ $d.limits.maxCpu | quote }}
+        memory: {{ $d.limits.maxMemory | quote }}
+        ephemeral-storage: {{ $d.limits.maxEphemeralStorage | quote }}
+---
+# Default deny in both directions. Each release's own policy (written by the deployer)
+# admits the gateway on the app port and still allows no egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Target of the /_adb/ Ingress the deployer writes for every app host. It reaches the API.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $auth.name }}
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-auth
+  {{- with $auth.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if eq $auth.type "ExternalName" }}
+  type: ExternalName
+  {{- if $auth.externalName }}
+  externalName: {{ include "agent-devbox.apps.domain" $auth.externalName }}
+  {{- else if $.Values.api.enabled }}
+  externalName: {{ include "agent-devbox.apps.apiHost" $ }}
+  {{- else }}
+  {{- fail "apps.authService.externalName is required when api.enabled is false" }}
+  {{- end }}
+  {{- else }}
+  type: ClusterIP
+  {{- end }}
+  ports:
+    - name: http
+      port: {{ $auth.port }}
+      targetPort: {{ $auth.port }}
+      protocol: TCP
+{{- if eq $auth.type "EndpointSlice" }}
+{{- if not $auth.addresses }}
+{{- fail "apps.authService.addresses is required with type EndpointSlice" }}
+{{- end }}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: {{ $auth.name }}-static
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-auth
+    kubernetes.io/service-name: {{ $auth.name }}
+    endpointslice.kubernetes.io/managed-by: agent-devbox-chart
+addressType: IPv4
+ports:
+  - name: http
+    port: {{ $auth.port }}
+    protocol: TCP
+endpoints:
+  {{- range $auth.addresses }}
+  - addresses:
+      - {{ trimSuffix "/32" (include "agent-devbox.egress" (printf "%s/32" .)) | quote }}
+    conditions:
+      ready: true
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

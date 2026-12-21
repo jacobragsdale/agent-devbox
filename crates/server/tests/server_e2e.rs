@@ -131,6 +131,10 @@ impl TestHarness {
             git_upstream_token: None,
             http_client: reqwest::Client::new(),
             in_process_tunnel: None,
+            apps: Arc::new(agent_devbox_server::apps::MemoryAppStore::new()),
+            source: Arc::new(agent_devbox_source::MemoryHost::new()),
+            templates: Arc::new(agent_devbox_server::apps::templates::TemplateSet::default()),
+            app_settings: agent_devbox_server::apps::AppSettings::default(),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

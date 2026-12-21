@@ -16,6 +16,7 @@ kerberos = ["dep:libgssapi", "dep:ldap3"]
 
 [dependencies]
 agent-devbox-protocol.workspace = true
+agent-devbox-source.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
@@ -40,12 +41,14 @@ ssh-key.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+walkdir.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libgssapi = { version = "0.9", optional = true }

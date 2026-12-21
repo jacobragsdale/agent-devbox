@@ -12,10 +12,15 @@ image:
 imagePullSecrets: []
 
 api:
+  # Renders the API, its RBAC and the SBU namespaces. Set false to install only an app
+  # deployer, as on a production app cluster that runs nothing else.
+  enabled: true
   # PORT: leave empty for the cluster default, enable only on supporting CSI drivers.
   storageClass: ""
   rwoPod: false
   podInitImage: contoso.azurecr.io/agent-devbox/pod-init:0.1.0
+  # With apps enabled, the one-read-or-save-per-app lock (app_busy) is per API process:
+  # the apps pilot runs 1 replica; with more the bound holds per replica.
   replicas: 2
   port: 8080
   serviceAccountName: agent-devbox-api
@@ -44,6 +49,8 @@ api:
   tolerations: []
 
 tunnel:
+  # Renders the tunnel relay. Set false on a cluster that runs only an app deployer.
+  enabled: true
   # Session revocations and single-use ticket state are local to one relay.
   replicas: 1
   port: 8081
@@ -127,6 +134,26 @@ sbus:
       - "10.20.40.0/24"
     externalSecrets: []
 
+  # Workspaces where citizen developers edit managed applications (catalog `pmo/project-reporting`).
+  # No data egress: dependencies are frozen and pre-staged in the image.
+  - name: pmo
+    namespace: adb-sbu-pmo
+    quota:
+      pods: "20"
+      requestsCpu: "20"
+      requestsMemory: "40Gi"
+      persistentVolumeClaims: "60"
+      requestsStorage: "600Gi"
+    limits:
+      defaultCpu: "1"
+      defaultMemory: "2Gi"
+      defaultRequestCpu: "500m"
+      defaultRequestMemory: "1Gi"
+      maxCpu: "2"
+      maxMemory: "4Gi"
+    allowedCidrs: []
+    externalSecrets: []
+
   - name: risk
     namespace: adb-sbu-risk
     quota:
@@ -158,3 +185,344 @@ sbus:
             remoteRefKey: risk-uat-ro-odbc-ini
           - secretKey: credentials.json
             remoteRefKey: risk-uat-ro-credentials
+
+# Managed applications: docs/apps.md (design) and docs/apps-operations.md (operator guide).
+# Nothing below renders while apps.enabled is false, except the backup CronJob, which has
+# its own switch (apps.backup.enabled).
+apps:
+  enabled: false
+
+  # Management site (API and portal). Empty means ingress.apiHost.
+  # PORT: the work management host.
+  managementHost: ""
+  # Labels in a registrable domain, used by the check that app domains are a different
+  # site from the management host. PORT: 3 for domains under a two-label public suffix
+  # such as co.uk.
+  siteLabels: 2
+  # Parents of app origins: every app and every review gets its own <name>.<domain>.
+  # Both must be registrable domains other than the management site; the chart fails
+  # otherwise. Keep dev and prod on two different sites as well (docs/apps-operations.md).
+  # PORT: the work app domains (and their wildcard certificates, see tlsSecret below).
+  domains:
+    dev: contoso-apps-dev.internal
+    prod: contoso-apps.internal
+
+  # Settings of the API (--role api). Rendered only when api.enabled is true.
+  api:
+    # Public base URL of the management site. Empty means https://<managementHost>.
+    portalUrl: ""
+    # Where the server image ships templates/. PORT: must match the server Dockerfile.
+    templatesDir: /opt/agent-devbox/templates
+    # memory (tests, demos), local (home lab: bare repositories and a build command) or
+    # github (work).
+    source: memory
+    sourceLocal:
+      # Directory of bare repositories and build state.
+      dir: /var/lib/agent-devbox/source
+      # Program started for each dispatched build. Empty: builds wait for an external builder.
+      buildCommand: ""
+      # PersistentVolumeClaim mounted at dir. Empty: dir must exist in the image (it will not).
+      existingClaim: ""
+    github:
+      # PORT: https://api.github.com or the GHE.com data-residency API host.
+      apiUrl: https://api.github.com
+      # PORT: the organization that holds app repositories and nothing else.
+      org: ""
+      # PORT: GitHub App IDs. Their private keys come from apps.api.existingSecret.
+      provisioningAppId: ""
+      contentAppId: ""
+    pipeline:
+      # PORT: owner/name of the platform repository with the one build workflow.
+      repo: ""
+      workflow: app-release.yml
+      ref: main
+    # PORT: directory group IDs (AD objectGUID or Entra object ID).
+    adminGroup: ""
+    approverGroup: ""
+    # ad or entra: the directory in which audiences, approvers and administrators resolve.
+    audienceDirectory: ad
+    # Existing Secret with the API's app credentials, mounted read-only at /run/secrets/apps.
+    # Readable by the API only. Set a key name to "" to leave that file and its flag out.
+    existingSecret: agent-devbox-apps-api
+    secretKeys:
+      # GitHub App private keys (PEM). Used only with source: github.
+      githubProvisioningKey: github-provisioning-key.pem
+      githubContentKey: github-content-key.pem
+      # Bearer tokens the dev and prod deployers present. Each deployer holds only its own.
+      deployerTokenDev: deployer-token-dev
+      deployerTokenProd: deployer-token-prod
+      # Shared secret the gateway sends as X-Adb-Gateway-Secret on every authz call.
+      # The API refuses every authz call when it has no secret, unless it runs with dev
+      # auth, so leave this set outside dev-auth labs (see apps.gateway below).
+      gatewaySecret: gateway-secret
+
+  # The stock forward-auth proxy in front of every app origin.
+  gateway:
+    # traefik (home lab, K3s) or nginx (ingress-nginx). PORT: the work ingress controller.
+    kind: traefik
+    # Namespace and key=value pod label of the proxy pods. App pods accept connections
+    # from these pods only. The label is required: without it every pod in the namespace
+    # could reach app pods and skip forward auth. PORT: ingress-nginx and
+    # app.kubernetes.io/name=ingress-nginx.
+    namespace: kube-system
+    podLabel: app.kubernetes.io/name=traefik
+    # ingressClassName of app Ingresses. PORT: the work class.
+    ingressClass: traefik
+    # URL the proxy calls for every request. Empty means the in-cluster API Service.
+    # Required when api.enabled is false (the API runs in another cluster).
+    authzUrl: ""
+    # Extra annotations merged into the app Ingress and the /_adb/ Ingress.
+    extraIngressAnnotations: {}
+    extraAuthIngressAnnotations: {}
+    traefik:
+      # Entry point of app routers. Empty attaches them to every entry point.
+      entryPoint: websecure
+      # Per-router write timeout (Traefik v3.8 and later): the 60-second response cut.
+      # Set "" only if the entry point itself has writeTimeout 60s (see deploy/gateway/).
+      routerWriteTimeout: 60s
+      # Name of a headers Middleware in each app namespace that adds X-Adb-Gateway-Secret.
+      # The operator creates it from deploy/gateway/traefik-gateway-secret.yaml; the chart
+      # never holds the value. Until it exists Traefik refuses the app routes (fails
+      # closed). Empty: no secret is sent; only for dev-auth labs, with
+      # apps.api.secretKeys.gatewaySecret also "".
+      secretMiddleware: adb-gateway-secret
+      # True when Traefik runs its CRD provider with safeNaming, which changes references
+      # from <namespace>-<name>@kubernetescrd to <namespace>_<name>@kubernetescrd.
+      safeNaming: false
+    # Sign-in starts on the app origin at /_adb/login. With kind nginx the chart sets
+    # auth-signin to https://$host/_adb/login and ADB_GATEWAY_UNAUTHENTICATED=unauthorized,
+    # because nginx treats any authz status other than 2xx, 401 and 403 as an error.
+    nginx:
+      # Existing ConfigMap in each app namespace holding the headers nginx adds to the
+      # authz request, including X-Adb-Gateway-Secret (deploy/gateway/nginx-auth-headers.yaml).
+      # Until it exists nginx refuses the app locations (fails closed). Empty: the chart
+      # renders adb-gateway-forwarded-headers without the secret; only for dev-auth labs,
+      # with apps.api.secretKeys.gatewaySecret also "".
+      authHeadersConfigMap: adb-gateway-auth-headers
+      # Drop Set-Cookie from app responses with the custom-headers annotation. The
+      # controller ConfigMap must list Set-Cookie in global-allowed-response-headers.
+      stripSetCookie: true
+      proxyBodySize: 1m
+      # proxy-read-timeout and proxy-send-timeout. These are idle timeouts between two
+      # reads or writes, not a cap on the whole response.
+      proxyTimeoutSeconds: 60
+
+  # Service in each app namespace that the /_adb/ Ingress routes to; it reaches the API.
+  authService:
+    name: adb-api
+    # Must equal the port the API listens on behind externalName or addresses.
+    port: 8080
+    # ExternalName (DNS name of the API Service; Traefik needs
+    # providers.kubernetesIngress.allowExternalNameServices) or EndpointSlice (fixed
+    # addresses, for controllers or policies that refuse ExternalName).
+    type: ExternalName
+    # Empty means agent-devbox-api.<namespace>.svc.cluster.local. Required when
+    # api.enabled is false.
+    externalName: ""
+    # EndpointSlice mode: IPv4 addresses that stay stable (an internal load balancer in
+    # front of the API, never pod IPs).
+    addresses: []
+    # Annotations on the Service. Traefik reads backend settings here, for example
+    # traefik.ingress.kubernetes.io/service.serversscheme: https when the API is reached
+    # over HTTPS in another cluster (ingress-nginx: apps.gateway.extraAuthIngressAnnotations).
+    annotations: {}
+
+  # Per-target deployers. Each enabled target also gets its app namespace, the gateway
+  # objects in it and the auth Service.
+  deployer:
+    image:
+      # PORT: internal registry and a pinned digest.
+      repository: contoso.azurecr.io/agent-devbox/deployer
+      tag: "0.1.0"
+      pullPolicy: IfNotPresent
+    # Management API base URL. Empty means the in-cluster API Service; required when
+    # api.enabled is false.
+    apiUrl: ""
+    # Egress to the API when it is outside this cluster. Empty cidrs: the in-cluster API pods.
+    apiEgress:
+      cidrs: []
+      ports: [443]
+    # PORT: the Kubernetes API server addresses as pods reach them after Service
+    # translation (K3s: node IPs on 6443; AKS: the API server address on 443). Required.
+    kubeApiEgress:
+      cidrs: []
+      ports: [443, 6443]
+    intervalSecs: 15
+    # Most running Deployments one pass may remove (explicit absent entries and expired dev
+    # reviews; a production release replaced by a newer serving one does not count). Above
+    # it the pass deletes nothing and fails. The deployer's own default is 5.
+    maxRemovalsPerPass: 5
+    # Scratch for downloads and skopeo. The volume is mounted at its parent directory so
+    # the deployer can create the directory and restrict it to 0700.
+    workDir: /var/tmp/agent-devbox-deployer
+    # Requests and limits of every app pod (deployer flags).
+    appResources:
+      cpuRequest: 100m
+      memoryRequest: 128Mi
+      cpuLimit: 500m
+      memoryLimit: 384Mi
+      ephemeralStorage: 128Mi
+    # Extra environment for both deployers, such as PORT: HTTPS_PROXY and NO_PROXY.
+    extraEnv: []
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
+    nodeSelector: {}
+    tolerations: []
+    # A ValidatingAdmissionPolicy per enabled target narrows what the deployer's
+    # ServiceAccount may write in its app namespace to the objects and shapes it really
+    # writes (docs/apps-operations.md, "Deployer admission policy"). Needs
+    # admissionregistration.k8s.io/v1, Kubernetes 1.30 or later. PORT: the work cluster
+    # version. Turn off only where that API is missing; the deployer's RBAC then allows
+    # more than it uses.
+    admissionPolicy:
+      enabled: true
+
+    dev:
+      enabled: false
+      # 0 installs the namespace and gateway objects without running the deployer.
+      replicas: 1
+      # Namespace of the deployer pod. Empty means .Values.namespace.
+      namespace: ""
+      appNamespace: adb-apps-dev
+      serviceAccountName: agent-devbox-deployer-dev
+      # Existing Secret, mounted read-only at /run/secrets/deployer. Readable by this
+      # deployer only. Set a key name to "" to leave that file and its flag out.
+      existingSecret: agent-devbox-deployer-dev
+      secretKeys:
+        token: token
+        registryAuth: registry-auth.json
+        githubToken: github-token
+      # PORT: dev registry and path prefix; images are <registry>/<app_id>.
+      registry: registry.contoso.internal/apps-dev
+      insecureRegistry: false
+      # PORT: registry addresses (IMDS and 0.0.0.0/0 are refused).
+      registryEgress:
+        cidrs: ["10.40.10.0/24"]
+        ports: [443]
+      # "", github (work: workflow artifacts) or dir (home lab: <dir>/<release_id>/).
+      artifactSource: ""
+      artifactDir:
+        path: /var/lib/agent-devbox/artifacts
+        # PersistentVolumeClaim holding the build outputs, mounted read-only. Required for dir.
+        existingClaim: ""
+      github:
+        # PORT: GitHub REST base URL and the platform repository. Empty pipelineRepo means
+        # apps.api.pipeline.repo; --pipeline-workflow and --pipeline-ref come from
+        # apps.api.pipeline (workflow file name, passed as .github/workflows/<name>).
+        apiUrl: https://api.github.com
+        pipelineRepo: ""
+        # PORT: GitHub API and artifact storage addresses, or the egress proxy.
+        egress:
+          cidrs: []
+          ports: [443]
+      # Largest artifact accepted, in bytes (the zip and its image.tar). Empty keeps the
+      # deployer default (2 GiB). At most 4294967294: zip64 artifacts are refused.
+      maxArtifactBytes: ""
+      workDirSize: 5Gi
+      # PORT: wildcard certificate Secret for *.<apps.domains.dev> in appNamespace.
+      tlsSecret: apps-dev-wildcard-tls
+      # Image pull Secrets for app pods, in appNamespace.
+      appImagePullSecrets: []
+      # Bounds every live deployment of this target together.
+      quota:
+        pods: "60"
+        requests.cpu: "12"
+        requests.memory: 16Gi
+        limits.cpu: "40"
+        limits.memory: 32Gi
+        requests.ephemeral-storage: 16Gi
+        limits.ephemeral-storage: 16Gi
+        count/deployments.apps: "60"
+        services: "60"
+        count/ingresses.networking.k8s.io: "120"
+      limits:
+        defaultCpu: 500m
+        defaultMemory: 384Mi
+        defaultRequestCpu: 100m
+        defaultRequestMemory: 128Mi
+        maxCpu: "1"
+        maxMemory: 1Gi
+        maxEphemeralStorage: 1Gi
+
+    prod:
+      enabled: false
+      replicas: 1
+      namespace: ""
+      appNamespace: adb-apps-prod
+      serviceAccountName: agent-devbox-deployer-prod
+      existingSecret: agent-devbox-deployer-prod
+      secretKeys:
+        token: token
+        registryAuth: registry-auth.json
+        sourceRegistryAuth: source-registry-auth.json
+      # PORT: prod registry; images are copied by digest from sourceRegistry.
+      registry: registry.contoso.internal/apps-prod
+      sourceRegistry: registry.contoso.internal/apps-dev
+      insecureRegistry: false
+      insecureSourceRegistry: false
+      # PORT: addresses of both registries.
+      registryEgress:
+        cidrs: ["10.40.10.0/24"]
+        ports: [443]
+      workDirSize: 1Gi
+      # PORT: wildcard certificate Secret for *.<apps.domains.prod> in appNamespace.
+      tlsSecret: apps-prod-wildcard-tls
+      appImagePullSecrets: []
+      quota:
+        pods: "40"
+        requests.cpu: "8"
+        requests.memory: 12Gi
+        limits.cpu: "24"
+        limits.memory: 20Gi
+        requests.ephemeral-storage: 8Gi
+        limits.ephemeral-storage: 8Gi
+        count/deployments.apps: "40"
+        services: "40"
+        count/ingresses.networking.k8s.io: "80"
+      limits:
+        defaultCpu: 500m
+        defaultMemory: 384Mi
+        defaultRequestCpu: 100m
+        defaultRequestMemory: 128Mi
+        maxCpu: "1"
+        maxMemory: 1Gi
+        maxEphemeralStorage: 1Gi
+
+  # Nightly pg_dump of the control-plane database to its own volume. Independent of
+  # apps.enabled. The same script is deploy/backup/backup.sh.
+  backup:
+    enabled: false
+    # PORT: pin by digest, from the internal registry.
+    image: docker.io/library/postgres:16
+    schedule: "17 2 * * *"
+    timeZone: Etc/UTC
+    # Dumps kept, newest first.
+    retain: 14
+    # PORT: a storage class that is not the database's, ideally another failure domain.
+    storageClass: ""
+    size: 20Gi
+    # Use an existing claim instead of the chart's (kept on uninstall either way).
+    existingClaim: ""
+    # Secret and key holding the libpq connection URL. Empty name means api.existingSecret.
+    # PORT: a read-only role (pg_read_all_data) rather than the API's own.
+    databaseUrlSecret:
+      name: ""
+      key: ADB_DATABASE_URL
+    # PORT: PostgreSQL server addresses. Required.
+    databaseEgress:
+      cidrs: []
+      ports: [5432]
+    # UID of the postgres user in the stock image.
+    runAsUser: 999
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi

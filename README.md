@@ -38,12 +38,17 @@ crates/protocol/   Shared wire types, envs.toml schema, exit codes, lease math, 
 crates/cli/        Signed Windows + Linux CLI binary (`agent-devbox`)
 crates/server/     Axum control plane supporting `--role api` and `--role tunnel`
 crates/pod-init/   Debian init/entrypoint + in-pod `workspace-ctl` helper (`agent-devbox-pod`)
+crates/source/     Source host for managed applications (GitHub, local Git for the lab, memory for tests)
+crates/deployer/   Per-target app deployer (`agent-devbox-deployer`)
+templates/         App starters (`dashboard/`: Basis UI + FastAPI, frozen dependencies)
+pipeline/          Central release recipe and the lab's local build
 catalog/           Static, PR-reviewed SBU environment definitions (`envs.toml`)
 base-image/        Platform base image (`debian-12`, UID 1000 `dev`, sshd, git, uv, CAs)
 skills/desktop/    `official/agent-devbox` skill for Cursor / VS Code on Windows VDIs
 skills/workspace/  `official/agent-devbox-workspace` skill mounted read-only in pods
 deploy/helm/       Separate api/tunnel Deployments, per-SBU Namespace/NetworkPolicy templates
 docs/porting.md    Complete `PORT:` checklist, Cloud/InfoSec questionnaire & Phase 0 runbook
+docs/apps.md       Managed applications: build, share and publish a small app from a desktop agent
 scripts/           `check.sh` (fmt, clippy, tests, hygiene, lint) and `phase0-smoke.sh`
 ```
 
@@ -80,6 +85,23 @@ By default, `open` prepends a global Include to `~/.ssh/config`. Set `AGENT_DEVB
 Inside a pod, agents use `/opt/agent-devbox/bin/workspace-ctl status|extend|stop --json`.
 
 **Exit codes:** `0` ok, `1` internal/runtime, `2` usage, `3` setup/access denied/workspace stopped, `4` not found, `5` conflict/quota exceeded, `7` unauthorized, `124` timeout.
+
+## Managed applications
+
+A builder with no development background can describe a small tool to the desktop agent, try it, share it with a few colleagues and publish it. The application outlives the workspace it was edited in. [docs/apps.md](docs/apps.md) is the design, and the [test report](docs/apps-report.md) says what has run and what has not.
+
+- **Editing:** `agent-devbox mcp` gives OpenCode remote file, search, command, preview and screenshot tools over one SSH session. A managed profile denies local edit and shell.
+- **Source:** one private repository per app. Saves go to `draft` when the agent asks and before a stop. `main` moves only when a release is serving in production.
+- **Release:** one platform workflow builds an image from frozen dependencies with no credentials in reach of app code. A per-target deployer applies it. Approval is recorded in PostgreSQL and confirmed by a person on a portal page.
+- **Containment:** every app runs with no egress, no credentials and a read-only root, behind a gateway that asks the API on every request.
+
+```text
+agent-devbox app create|list|status|open|save|check|preview|history|restore|stop
+agent-devbox deploy dev|status           agent-devbox release request|rollback|history
+agent-devbox access list|check|grant|revoke   agent-devbox confirm status
+agent-devbox admin apps|pause|resume|held|held-release|reconcile
+agent-devbox mcp
+```
 
 ## Quick local development
 

@@ -12,7 +12,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 ARG FEATURES=""
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ${FEATURES:+libkrb5-3 libgssapi-krb5-2} && apt-get clean
+# git is used only by `--source local` (the home lab's bare repositories).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git ${FEATURES:+libkrb5-3 libgssapi-krb5-2} && apt-get clean
 COPY --from=build /server /usr/local/bin/agent-devbox-server
+# App starters, read by `--templates-dir` (Helm value `apps.api.templatesDir`).
+COPY templates /opt/agent-devbox/templates
 USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/agent-devbox-server"]

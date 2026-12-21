@@ -1,0 +1,171 @@
+{{- /*
+What each deployer may write in its app namespace, enforced at admission. RBAC grants the
+verbs on whole resource types; this policy narrows them to the objects and shapes the
+deployer really writes (crates/deployer/src/manifests.rs), so a stolen deployer token
+cannot touch chart objects, mount the wildcard TLS Secret, open egress or serve an app
+without forward auth. It applies only to requests by that deployer's ServiceAccount.
+Needs admissionregistration.k8s.io/v1 (Kubernetes 1.30+). docs/apps-operations.md,
+"Deployer admission policy".
+*/ -}}
+{{- if and .Values.apps.enabled .Values.apps.deployer.admissionPolicy.enabled }}
+{{- $apps := .Values.apps }}
+{{- $g := $apps.gateway }}
+{{- $label := splitn "=" 2 (required "apps.gateway.podLabel must be key=value selecting only the proxy pods: without it every pod in the gateway namespace could reach app pods directly" $g.podLabel) }}
+{{- range $target := list "dev" "prod" }}
+{{- $d := index $apps.deployer $target }}
+{{- if $d.enabled }}
+{{- $name := printf "agent-devbox-deployer-%s" $target }}
+{{- $ns := default $.Values.namespace $d.namespace }}
+{{- $domain := include "agent-devbox.apps.domain" (index $apps.domains $target) }}
+{{- /* Exactly one DNS label under the target's domain, as the deployer requires. */}}
+{{- $hostRegex := include "agent-devbox.cel.string" (printf "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\.%s$" (regexQuoteMeta $domain)) }}
+{{- $annotations := include "agent-devbox.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
+{{- $annKeys := list }}
+{{- $annChecks := list }}
+{{- range $k, $v := $annotations }}
+{{- $annKeys = append $annKeys (include "agent-devbox.cel.string" $k) }}
+{{- $annChecks = append $annChecks (printf "object.metadata.annotations[%s] == %s" (include "agent-devbox.cel.string" $k) (include "agent-devbox.cel.string" $v)) }}
+{{- end }}
+{{- $managed := printf "'agent-devbox.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/managed-app'] == 'true' && 'agent-devbox.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/target'] == %s" (include "agent-devbox.cel.string" $target) }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $d.appNamespace }}
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        resources: ["deployments"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        resources: ["services"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["*"]
+        resources: ["networkpolicies", "ingresses"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+  matchConditions:
+    - name: deployer-service-account
+      expression: {{ printf "request.userInfo.username == %s" (include "agent-devbox.cel.string" (printf "system:serviceaccount:%s:%s" $ns $d.serviceAccountName)) | quote }}
+  validations:
+    # Chart objects (default-deny-all, the auth Service, quota, gateway objects) carry no
+    # deployer label, so the deployer can neither change nor delete them.
+    - expression: |-
+        request.operation == 'CREATE' ||
+        (has(oldObject.metadata.labels) && {{ printf $managed "oldObject" }})
+      message: {{ printf "the %s deployer may change or delete only objects labelled agent-devbox.io/managed-app=true and agent-devbox.io/target=%s" $target $target | quote }}
+      reason: Forbidden
+    - expression: |-
+        request.operation == 'DELETE' ||
+        (has(object.metadata.labels) && {{ printf $managed "object" }})
+      message: {{ printf "objects the %s deployer writes must carry agent-devbox.io/managed-app=true and agent-devbox.io/target=%s" $target $target | quote }}
+      reason: Forbidden
+    # App pods: scratch only, nothing from Secrets or ConfigMaps, no API credentials.
+    - expression: |-
+        request.kind.kind != 'Deployment' || request.operation == 'DELETE' ||
+        !has(object.spec.template.spec.volumes) ||
+        object.spec.template.spec.volumes.all(v, has(v.emptyDir))
+      message: app Deployments may use emptyDir volumes only
+      reason: Forbidden
+    - expression: |-
+        request.kind.kind != 'Deployment' || request.operation == 'DELETE' ||
+        object.spec.template.spec.containers.all(c,
+          (!has(c.envFrom) || size(c.envFrom) == 0) &&
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom) ||
+            (!has(e.valueFrom.secretKeyRef) && !has(e.valueFrom.configMapKeyRef)))))
+      message: app containers may not take env or envFrom from Secrets or ConfigMaps
+      reason: Forbidden
+    - expression: |-
+        request.kind.kind != 'Deployment' || request.operation == 'DELETE' ||
+        ((!has(object.spec.template.spec.initContainers) || size(object.spec.template.spec.initContainers) == 0) &&
+         (!has(object.spec.template.spec.ephemeralContainers) || size(object.spec.template.spec.ephemeralContainers) == 0))
+      message: app Deployments may not have init or ephemeral containers
+      reason: Forbidden
+    - expression: |-
+        request.kind.kind != 'Deployment' || request.operation == 'DELETE' ||
+        (has(object.spec.template.spec.automountServiceAccountToken) &&
+         object.spec.template.spec.automountServiceAccountToken == false)
+      message: app Deployments must set automountServiceAccountToken to false
+      reason: Forbidden
+    - expression: |-
+        request.kind.kind != 'Deployment' || request.operation == 'DELETE' ||
+        ((!has(object.spec.template.spec.serviceAccountName) || object.spec.template.spec.serviceAccountName in ['', 'default']) &&
+         (!has(object.spec.template.spec.serviceAccount) || object.spec.template.spec.serviceAccount in ['', 'default']))
+      message: app Deployments must use the default ServiceAccount
+      reason: Forbidden
+    # App Services stay inside the cluster.
+    - expression: |-
+        request.kind.kind != 'Service' || request.operation == 'DELETE' ||
+        ((!has(object.spec.type) || object.spec.type == 'ClusterIP') &&
+         (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))
+      message: app Services must be ClusterIP without externalIPs
+      reason: Forbidden
+    # App NetworkPolicies add no egress and admit only the gateway pods.
+    - expression: |-
+        request.kind.kind != 'NetworkPolicy' || request.operation == 'DELETE' ||
+        ((!has(object.spec.egress) || size(object.spec.egress) == 0) &&
+         (!has(object.spec.ingress) || object.spec.ingress.all(r,
+           has(r.from) && size(r.from) > 0 && r.from.all(p,
+             !has(p.ipBlock) &&
+             has(p.namespaceSelector) && has(p.namespaceSelector.matchLabels) &&
+             p.namespaceSelector.matchLabels == {'kubernetes.io/metadata.name': {{ include "agent-devbox.cel.string" $g.namespace }}} &&
+             has(p.podSelector) && has(p.podSelector.matchLabels) &&
+             p.podSelector.matchLabels == { {{- include "agent-devbox.cel.string" $label._0 }}: {{ include "agent-devbox.cel.string" $label._1 -}} }))))
+      message: {{ printf "app NetworkPolicies may not allow egress and may admit only pods labelled %s in namespace %s" $g.podLabel $g.namespace | quote }}
+      reason: Forbidden
+    # App Ingresses: hosts one label under this target's domain, through the gateway's class.
+    - expression: |-
+        request.kind.kind != 'Ingress' || request.operation == 'DELETE' ||
+        (!has(object.spec.defaultBackend) &&
+         {{- if $g.ingressClass }}
+         has(object.spec.ingressClassName) && object.spec.ingressClassName == {{ include "agent-devbox.cel.string" $g.ingressClass }} &&
+         {{- end }}
+         has(object.spec.rules) && size(object.spec.rules) > 0 &&
+         object.spec.rules.all(r, has(r.host) && r.host.matches({{ $hostRegex }})) &&
+         (!has(object.spec.tls) || object.spec.tls.all(t, !has(t.hosts) ||
+           t.hosts.all(h, h.matches({{ $hostRegex }})))))
+      message: {{ printf "app Ingresses must use class %s and hosts exactly one label under %s" ($g.ingressClass | default "(any)") $domain | quote }}
+      reason: Forbidden
+    # Every route but /_adb/ (to the auth Service) goes through forward auth.
+    - expression: |-
+        request.kind.kind != 'Ingress' || request.operation == 'DELETE' ||
+        (has(object.spec.rules) && object.spec.rules.all(r, has(r.http) && r.http.paths.all(p,
+          has(p.path) && p.path == '/_adb/' && has(p.backend.service) &&
+          p.backend.service.name == {{ include "agent-devbox.cel.string" $apps.authService.name }}))) ||
+        {{- if $annChecks }}
+        (has(object.metadata.annotations) &&
+         [{{ join ", " $annKeys }}].all(k, k in object.metadata.annotations) &&
+         {{ join " &&\n         " $annChecks }})
+        {{- else }}
+        false
+        {{- end }}
+      message: app Ingresses other than /_adb/ must carry the gateway annotations the chart passes to the deployer
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $d.appNamespace }}
+{{- end }}
+{{- end }}
+{{- end }}

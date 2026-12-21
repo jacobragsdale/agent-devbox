@@ -3,13 +3,13 @@
   "source": {
     "id": "agent-devbox",
     "name": "Agent Devbox Desktop",
-    "description": "Manage isolated devbox workspaces from the desktop."
+    "description": "Build internal apps and manage devbox workspaces from the desktop."
   },
   "packages": [
     {
       "id": "agent-devbox",
       "name": "Agent Devbox Desktop",
-      "description": "Manage isolated devbox workspaces from the desktop.",
+      "description": "Build, share, publish and roll back internal web apps that live in remote devbox workspaces, and open developer workspaces in Cursor or VS Code.",
       "components": [
         {
           "kind": "skill",

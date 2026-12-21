@@ -1,3 +1,6 @@
+{{- if .Values.api.enabled }}
+{{- $apps := .Values.apps }}
+{{- $appKeys := include "agent-devbox.apps.apiSecretItems" . | fromYamlArray }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -111,6 +114,73 @@ spec:
               value: {{ .Values.api.tunnelPublicWsUrl | quote }}
             - name: RUST_LOG
               value: "info"
+            {{- if $apps.enabled }}
+            # Managed applications (docs/apps-operations.md).
+            - name: ADB_TEMPLATES_DIR
+              value: {{ $apps.api.templatesDir | quote }}
+            - name: ADB_PORTAL_URL
+              value: {{ include "agent-devbox.apps.portalUrl" . | quote }}
+            - name: ADB_AUDIENCE_DIRECTORY
+              value: {{ $apps.api.audienceDirectory | quote }}
+            {{- with $apps.api.adminGroup }}
+            - name: ADB_ADMIN_GROUP
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $apps.api.approverGroup }}
+            - name: ADB_APPROVER_GROUP
+              value: {{ . | quote }}
+            {{- end }}
+            - name: ADB_APPS_DEV_DOMAIN
+              value: {{ include "agent-devbox.apps.domain" $apps.domains.dev | quote }}
+            - name: ADB_APPS_PROD_DOMAIN
+              value: {{ include "agent-devbox.apps.domain" $apps.domains.prod | quote }}
+            # ingress-nginx accepts only 2xx, 401 and 403 from the authorization URL and does
+            # the sign-in redirect itself. Traefik passes the API's 302 through.
+            - name: ADB_GATEWAY_UNAUTHENTICATED
+              value: {{ ternary "unauthorized" "redirect" (eq $apps.gateway.kind "nginx") | quote }}
+            - name: ADB_SOURCE
+              value: {{ $apps.api.source | quote }}
+            {{- if eq $apps.api.source "local" }}
+            - name: ADB_SOURCE_LOCAL_DIR
+              value: {{ required "apps.api.sourceLocal.dir is required with source local" $apps.api.sourceLocal.dir | quote }}
+            {{- with $apps.api.sourceLocal.buildCommand }}
+            - name: ADB_SOURCE_LOCAL_BUILD_COMMAND
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq $apps.api.source "github" }}
+            - name: ADB_GITHUB_API_URL
+              value: {{ $apps.api.github.apiUrl | quote }}
+            - name: ADB_GITHUB_ORG
+              value: {{ required "apps.api.github.org is required with source github" $apps.api.github.org | quote }}
+            - name: ADB_GITHUB_PROVISIONING_APP_ID
+              value: {{ required "apps.api.github.provisioningAppId is required with source github" $apps.api.github.provisioningAppId | quote }}
+            - name: ADB_GITHUB_PROVISIONING_KEY_PATH
+              value: /run/secrets/apps/github-provisioning-key.pem
+            - name: ADB_GITHUB_CONTENT_APP_ID
+              value: {{ required "apps.api.github.contentAppId is required with source github" $apps.api.github.contentAppId | quote }}
+            - name: ADB_GITHUB_CONTENT_KEY_PATH
+              value: /run/secrets/apps/github-content-key.pem
+            - name: ADB_PIPELINE_REPO
+              value: {{ required "apps.api.pipeline.repo is required with source github" $apps.api.pipeline.repo | quote }}
+            - name: ADB_PIPELINE_WORKFLOW
+              value: {{ $apps.api.pipeline.workflow | quote }}
+            - name: ADB_PIPELINE_REF
+              value: {{ $apps.api.pipeline.ref | quote }}
+            {{- end }}
+            {{- if $apps.api.secretKeys.deployerTokenDev }}
+            - name: ADB_DEPLOYER_TOKEN_DEV_FILE
+              value: /run/secrets/apps/deployer-token-dev
+            {{- end }}
+            {{- if $apps.api.secretKeys.deployerTokenProd }}
+            - name: ADB_DEPLOYER_TOKEN_PROD_FILE
+              value: /run/secrets/apps/deployer-token-prod
+            {{- end }}
+            {{- if $apps.api.secretKeys.gatewaySecret }}
+            - name: ADB_GATEWAY_SECRET_FILE
+              value: /run/secrets/apps/gateway-secret
+            {{- end }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -150,6 +220,15 @@ spec:
             - name: ssh-ca
               mountPath: /run/secrets/ssh-ca
               readOnly: true
+            {{- if and $apps.enabled $appKeys }}
+            - name: apps-secrets
+              mountPath: /run/secrets/apps
+              readOnly: true
+            {{- end }}
+            {{- if and $apps.enabled (eq $apps.api.source "local") $apps.api.sourceLocal.existingClaim }}
+            - name: apps-source
+              mountPath: {{ $apps.api.sourceLocal.dir | quote }}
+            {{- end }}
       volumes:
         - name: catalog
           configMap:
@@ -178,6 +257,19 @@ spec:
             items:
               - key: SSH_USER_CA_KEY
                 path: id_ed25519
+        {{- if and $apps.enabled $appKeys }}
+        - name: apps-secrets
+          secret:
+            secretName: {{ $apps.api.existingSecret | quote }}
+            defaultMode: 0440
+            items:
+              {{- toYaml $appKeys | nindent 14 }}
+        {{- end }}
+        {{- if and $apps.enabled (eq $apps.api.source "local") $apps.api.sourceLocal.existingClaim }}
+        - name: apps-source
+          persistentVolumeClaim:
+            claimName: {{ $apps.api.sourceLocal.existingClaim | quote }}
+        {{- end }}
       {{- with .Values.api.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -186,3 +278,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

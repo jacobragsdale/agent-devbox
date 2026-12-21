@@ -94,3 +94,50 @@ memory = "4Gi"
 disk_gb = 30
 default_lease_minutes = 120
 max_lease_minutes = 480
+
+[[env]]
+id = "pmo/project-reporting"
+sbu = "pmo"
+namespace = "adb-sbu-pmo"
+name = "Project Reporting Apps"
+description = "Build a read-only dashboard for project reporting: overdue milestones, owners, teams, status tables and charts. Basis UI and FastAPI starter with synthetic project data. No outbound network and no data credentials."
+# Built from examples/apps-dashboard. Holds the frozen pnpm store, uv cache and headless Chromium.
+image = "contoso.azurecr.io/devbox-envs/apps-dashboard@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+packages = ["@basis/ui", "react", "vite", "fastapi", "uvicorn", "pytest"]
+owners = ["pmo-platform@contoso.com"]
+
+[env.access]
+directory = "ad"
+required_groups = [
+  # PORT: Replace with real AD objectGUID
+  { id = "33333333-3333-3333-3333-333333333333", name = "sg-pmo-app-builders" }
+]
+request_url = "https://access.contoso.internal/request/sg-pmo-app-builders"
+request_instructions = "Request membership in sg-pmo-app-builders with your manager's approval."
+
+[env.data]
+tier = "api"
+classification = "synthetic"
+read_only = true
+owner = "pmo-data-owner@contoso.com"
+attestation = "Synthetic project data generated in code. The SBU lead must approve any real data source before it is added."
+
+[env.skills]
+install = [
+  # PORT: Replace with published agent-plugins archive digests
+  { id = "official/agent-devbox-workspace", digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+]
+
+[env.egress]
+# Dependencies are frozen and pre-staged in the image, so the workspace needs no package index.
+internal_pypi = false
+allowed_cidrs = []
+
+[env.runtime]
+# Measured with scripts/workspace-resource-test.sh: Vite, FastAPI, the checks and one Chromium
+# screenshot peak near 870 MiB of process memory at 1 CPU. See docs/app-template.md.
+cpu = "1"
+memory = "2Gi"
+disk_gb = 10
+default_lease_minutes = 120
+max_lease_minutes = 480

@@ -66,12 +66,15 @@ impl ApiError {
     pub fn runtime(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::RuntimeError, message)
     }
+
+    pub fn status(&self) -> StatusCode {
+        StatusCode::from_u16(self.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.code.http_status())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status = self.status();
         let body: Envelope<Value> = Envelope::err_full(ErrorBody {
             code: self.code,
             message: self.message,

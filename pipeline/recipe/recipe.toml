@@ -1,0 +1,5 @@
+# The release recipe. `version` is written into every build's evidence.json as `recipe_version`; bump it whenever
+# Dockerfile or build.sh changes what an image holds or how it is checked.
+version = "1"
+# The template whose apps this recipe builds. build.sh reads its template.toml for the frozen files and version.
+template = "dashboard"

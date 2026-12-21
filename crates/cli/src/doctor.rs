@@ -125,6 +125,10 @@ pub async fn run_doctor(client: &ApiClient, state_dir: &Path) -> DoctorReport {
     // 6. OpenSSH client presence + version
     checks.push(check_tool_version("openssh", "ssh", &["-V"], true));
 
+    // 6b. The SSH client app sessions use, and what is known about piping its stdin.
+    checks.push(check_session_ssh());
+    checks.push(session_stdin_guidance());
+
     // 7. Cursor and VS Code presence (optional; warn if missing)
     checks.push(check_tool_version(
         "cursor",
@@ -211,5 +215,74 @@ fn check_tool_version(name: &str, bin: &str, args: &[&str], required: bool) -> D
                 ))
             },
         },
+    }
+}
+
+fn check_session_ssh() -> DoctorCheck {
+    let program = crate::session::ssh_program();
+    let source = if std::env::var_os(crate::session::SSH_ENV).is_some_and(|v| !v.is_empty()) {
+        format!("from {}", crate::session::SSH_ENV)
+    } else {
+        "default on PATH".to_string()
+    };
+    let shown = program.to_string_lossy().to_string();
+    match Command::new(&program).arg("-V").output() {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stderr).to_string()
+                + &String::from_utf8_lossy(&out.stdout);
+            let version = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("version unknown")
+                .to_string();
+            DoctorCheck {
+                name: "session_ssh".to_string(),
+                status: if out.status.success() {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Fail
+                },
+                detail: format!("app sessions use `{shown}` ({source}): {version}"),
+                hint: None,
+            }
+        }
+        Err(e) => DoctorCheck {
+            name: "session_ssh".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!("app sessions use `{shown}` ({source}), which did not run: {e}"),
+            hint: Some(format!(
+                "Install OpenSSH or set {} to the full path of an ssh client.",
+                crate::session::SSH_ENV
+            )),
+        },
+    }
+}
+
+/// Whether piped stdin works is only known once a session runs, so this reports the lab
+/// guidance (docs/phase0-report.md) instead of guessing.
+fn session_stdin_guidance() -> DoctorCheck {
+    let configured = std::env::var_os(crate::session::SSH_ENV).is_some_and(|v| !v.is_empty());
+    // PORT: confirm which SSH client and shell are approved on the corporate desktop.
+    let windows_default = cfg!(windows) && !configured;
+    DoctorCheck {
+        name: "session_stdin".to_string(),
+        status: if windows_default {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        detail: "unknown until an app session connects (app_open in a chat, or `agent-devbox app check <app>`)".to_string(),
+        hint: Some(if cfg!(windows) {
+            format!(
+                "In the lab, inbox Windows OpenSSH stalled on piped stdin and Git for Windows OpenSSH worked. If sessions time out while connecting, set {}=C:\\Program Files\\Git\\usr\\bin\\ssh.exe.",
+                crate::session::SSH_ENV
+            )
+        } else {
+            format!(
+                "If sessions time out while connecting, set {} to a different OpenSSH client.",
+                crate::session::SSH_ENV
+            )
+        }),
     }
 }

@@ -177,6 +177,8 @@ async fn ws_up(
             stop_at: Some(now + Duration::minutes(120)),
             hard_end: Some(now + Duration::minutes(480)),
             created_at: now,
+            app_id: None,
+            held_until: None,
         };
         map.insert(WS_ID.into(), ws.clone());
         (ws, true)

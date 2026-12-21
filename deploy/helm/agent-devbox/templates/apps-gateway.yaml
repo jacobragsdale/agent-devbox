@@ -1,0 +1,102 @@
+{{- /*
+Gateway objects in each app namespace. The deployer attaches them to every app Ingress
+through the annotations in agent-devbox.apps.ingressAnnotations; the /_adb/ Ingress gets
+none of them. The gateway secret is never rendered here: see deploy/gateway/.
+*/ -}}
+{{- if .Values.apps.enabled }}
+{{- $g := .Values.apps.gateway }}
+{{- range $target := list "dev" "prod" }}
+{{- $d := index $.Values.apps.deployer $target }}
+{{- if $d.enabled }}
+{{- if eq $g.kind "traefik" }}
+---
+# Asks the API about every request. Only Cookie and the gateway secret are copied to the
+# authz request; Traefik adds X-Forwarded-Method, -Proto, -Host, -Uri and -For itself
+# (trustForwardHeader false: from the request it received, never from the client).
+# On 200 the browser's Cookie and X-Adb-User are deleted and replaced by the API's.
+# Any other status is returned to the browser as the API sent it (302 to sign-in, 403).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: adb-forward-auth
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-gateway
+spec:
+  forwardAuth:
+    address: {{ include "agent-devbox.apps.authzUrl" $ | quote }}
+    trustForwardHeader: false
+    # Service-Worker lets the API refuse service worker scripts (it answers 403).
+    authRequestHeaders:
+      - Cookie
+      - Service-Worker
+      - X-Adb-Gateway-Secret
+    # Traefik deletes X-Adb-User from the request, then copies the API's value. Cookie is
+    # not listed: an empty value would reach the app as an empty Cookie header, so
+    # adb-app-headers deletes it instead.
+    authResponseHeaders:
+      - X-Adb-User
+---
+# After authorization: the app never sees a cookie, the gateway secret, an aliased
+# identity header or a protocol upgrade (WebSockets are not bounded by the router write
+# timeout), and the browser never receives a cookie from an app.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: adb-app-headers
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-gateway
+spec:
+  headers:
+    customRequestHeaders:
+      Cookie: ""
+      X-Adb-Gateway-Secret: ""
+      X_Adb_Gateway_Secret: ""
+      X_Adb_User: ""
+      Upgrade: ""
+    customResponseHeaders:
+      Set-Cookie: ""
+{{- else }}
+{{- if not $g.nginx.authHeadersConfigMap }}
+---
+# Headers nginx sets on the authz subrequest. ingress-nginx passes the browser's own
+# headers to auth-url, clears X-Forwarded-Proto and does not set X-Forwarded-Host, -Uri
+# or -Method, so these set them and overwrite anything a browser sent. Without
+# X-Adb-Gateway-Secret: see deploy/gateway/.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adb-gateway-forwarded-headers
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-gateway
+data:
+  X-Forwarded-Host: $host
+  X-Forwarded-Uri: $request_uri
+  X-Forwarded-Method: $request_method
+  X-Forwarded-Proto: $pass_access_scheme
+{{- end }}
+{{- if $g.nginx.stripSetCookie }}
+---
+# Rendered as more_set_headers "Set-Cookie:  ", which clears every Set-Cookie of an app
+# response at any status. The controller ConfigMap must list Set-Cookie in
+# global-allowed-response-headers, otherwise the controller refuses the location.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adb-gateway-response-headers
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps-gateway
+data:
+  Set-Cookie: " "
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

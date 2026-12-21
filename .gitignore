@@ -5,3 +5,7 @@
 *.log
 .DS_Store
 /tmp/
+
+# Scratch for template and pipeline checks
+/target-scratch/
+__pycache__/

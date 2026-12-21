@@ -1,3 +1,4 @@
+{{- if .Values.tunnel.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -16,3 +17,4 @@ spec:
       port: {{ .Values.tunnel.port }}
       targetPort: ws
       protocol: TCP
+{{- end }}

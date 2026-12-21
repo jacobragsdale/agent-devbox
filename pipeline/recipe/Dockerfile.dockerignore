@@ -1,0 +1,16 @@
+# Applies to the app's source tree in place of any .dockerignore it holds. Mirrors SAVE_IGNORED_DIRS: none of these
+# can be in a saved tree, and none may reach a build.
+**/.git
+**/node_modules
+**/dist
+**/build
+**/.venv
+**/venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+**/.adb
+**/test-results
+**/playwright-report
+**/coverage

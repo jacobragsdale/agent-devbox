@@ -1,0 +1,4 @@
+{
+  "name": "{{app_name}}",
+  "slug": "{{app_slug}}"
+}

@@ -122,3 +122,35 @@ The following cannot be tested from the home environment and must be verified at
 - Real Azure Key Vault + External Secrets Operator mounts for Tier B SBU secrets.
 - Real GHE Cloud or Azure DevOps Git pass-through authentication and ruleset enforcement.
 - Cursor and VS Code Remote-SSH AI agent behavior against zero-egress pods on the corporate network.
+
+## 6. Managed applications
+
+The design is in [apps.md](apps.md). Operator steps are in [apps-operations.md](apps-operations.md), the desktop profile in [opencode.md](opencode.md) and the starter and build pipeline in [app-template.md](app-template.md). Each of those lists its own `PORT:` values. This section holds what must be settled or checked at work before the first app is created.
+
+### Questions to settle in writing
+
+| # | Area | Question | Why it matters |
+| --- | --- | --- | --- |
+| 9 | GitHub organization | Can a dedicated organization hold app repositories and nothing else, with three GitHub Apps installed on **all** its repositories? | An App cannot add a new repository to its own selected-repository installation, so the Apps need the whole organization. A dedicated organization keeps that scope to app repositories. |
+| 10 | GitHub App permissions | Provisioning App: repository administration, repository custom properties, organization custom properties (read), and Actions write on the platform repository only. Content App: contents only, **no Workflows permission**. Fetch App: contents read only, its key stored in the platform repository for the build workflow. Approved as three separate Apps? | Every content token is narrowed to one repository ID. Without the Workflows permission GitHub itself refuses a pushed workflow file. Repository creation and the organization property search cannot be narrowed to one repository, so those two calls use an organization-wide provisioning token. |
+| 11 | Platform repository | Which repository owns `app-release.yml`, and may it be dispatched by the provisioning App? Its Actions secrets are the read-only fetch App's (`ADB_FETCH_APP_ID`, `ADB_FETCH_APP_KEY`). Are the runners for it ephemeral, with a separate pool for the build job? | One workflow in one repository builds every app, so one federated credential covers the publish job. App repositories have Actions disabled. |
+| 12 | Registry federation | One federated credential whose subject is that workflow in that repository, with push rights to `apps/*` in the dev registry? | The publish job never runs app code and derives the image name from the app ID. |
+| 13 | App origins | Two registrable domains for app origins (dev reviews, production), different from the management site, with wildcard DNS and certificates? | `__Host-` session cookies and separate sites stop one app's script from planting cookies on another app or on the portal. |
+| 14 | Gateway | Which ingress fronts app origins? It must call an authorization URL per request, replace `Cookie` and `X-Adb-User` from the answer, drop `Set-Cookie` from app responses and cut every response at 60 seconds. | The 60-second cut is half of the two-minute revocation bound. ingress-nginx has no hard cap on response time. |
+| 15 | Audience directory | Is the audience for app viewers resolved in AD or in Entra? | One directory decides who can view. The catalog can mix both for workspaces; grants cannot. |
+| 16 | Desktop profile | May IT install the managed OpenCode configuration (system scope) that registers `agent-devbox mcp` and denies local edit and shell? Which OpenCode build is deployed? | Remote-only editing is enforced by that profile. Older builds ignore some of its policies. |
+| 17 | Backup | Where does the nightly control-plane dump go, who can read it and what are the recovery objectives? | PostgreSQL is the only record of grants and approvals. |
+
+### Verify on the real services
+
+The [test report](apps-report.md) lists what ran in the lab. None of these ran against real GitHub, AKS, ACR or OpenCode. Each is marked `PORT: verify` in the code where it applies.
+
+- **GitHub REST.** The `/repositories/{id}/...` alias, the `organization_custom_properties` permission key, the repository-creation permission for an App, the property search syntax, nested paths in one create-tree call, the workflow dispatch body, and that a commit created with explicit author and committer is unsigned and reproducible. Also: the property search works with `organization_custom_properties: read` alone, `metadata: read` alone reads a private repository and its property values, the format of a run's `path` (with or without an `@ref` suffix), and what `head_branch` holds for a run dispatched on a tag.
+- **GitHub plan.** Custom properties and disabling Actions per repository on the plan in use. No branch ruleset, required reviewer, environment approval or attestation is needed.
+- **Empty repositories.** The Git Data API refuses an empty repository, so provisioning writes one commit on a branch named `adb-init`. Confirm `draft` and `main` start absent.
+- **Build workflow.** A real run: the fetch job's narrowed token and property check, a build job with no secrets and no OIDC token, the artifact layout, and (with `ADB_PUBLISH=acr`) a push by digest.
+- **Deployer.** Server-side apply and RBAC in the app namespace, NetworkPolicy enforcement by the CNI (no egress from an app pod, including DNS and the metadata address), `skopeo` copies that preserve the digest, two Ingresses on one host, and artifact download through the proxy.
+- **Gateway.** The forward-auth contract on the chosen proxy, with the API set to `ADB_GATEWAY_UNAUTHENTICATED=unauthorized` behind ingress-nginx and `redirect` behind Traefik.
+- **Desktop.** Real OpenCode on the VDI: the two acceptance tests in [opencode.md](opencode.md), the chat ID in each tool call, piped stdin with the approved SSH client, and warm tool latency through the inspecting proxy.
+- **Workspace.** The resource numbers in [app-template.md](app-template.md) were measured with `docker run` limits, not in a pod.
+

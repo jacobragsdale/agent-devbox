@@ -1,0 +1,15 @@
+# Frozen for this template version: pnpm settings that decide what gets installed.
+# One TypeScript and one Vite in the tree, as Basis UI asks (its README, "How to build an app").
+overrides:
+  typescript: 7.0.2
+  vite: npm:@voidzero-dev/vite-plus-core@1.5.0
+
+peerDependencyRules:
+  allowAny:
+    - vite
+  allowedVersions:
+    vite: "*"
+
+# No dependency runs an install script, here or in the release build.
+allowBuilds:
+  esbuild: false

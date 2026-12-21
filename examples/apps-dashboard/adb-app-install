@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Installs an app project's frozen dependencies offline, from the pnpm store, pnpm metadata cache and uv cache this
+# image carries:
+# frontend/node_modules from frontend/pnpm-lock.yaml, backend/.venv from backend/uv.lock.
+#
+#   adb-app-install [PROJECT_ROOT]     (default: the current directory)
+#
+# The project's scripts/dev.sh runs it on a fresh workspace, and devbox.toml runs it as the first check. It is
+# quick when everything is already installed, and repairs node_modules or .venv when they no longer match the locks.
+# It never reaches the network: a package missing from the image fails here, as it would in the release build.
+set -euo pipefail
+
+root="${1:-$PWD}"
+store="${ADB_PNPM_STORE:-/opt/adb/pnpm-store}"
+cache="${ADB_PNPM_CACHE:-/opt/adb/pnpm-cache}"
+
+for lock in frontend/pnpm-lock.yaml backend/uv.lock; do
+  if [ ! -f "$root/$lock" ]; then
+    echo "adb-app-install: $root/$lock is missing; run this from the project root" >&2
+    exit 1
+  fi
+done
+
+started=$(date +%s)
+(
+  cd "$root/frontend"
+  pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir "$store" --cache-dir "$cache" \
+    --reporter=append-only
+)
+(
+  cd "$root/backend"
+  uv sync --offline --frozen --quiet
+)
+echo "adb-app-install: dependencies ready in $(($(date +%s) - started))s"

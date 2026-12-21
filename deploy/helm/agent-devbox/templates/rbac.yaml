@@ -1,3 +1,4 @@
+{{- if .Values.api.enabled }}
 # Strictly namespace-scoped RBAC for agent-devbox-api ONLY.
 # Intentionally NO ClusterRole / ClusterRoleBinding, and ZERO RBAC for agent-devbox-tunnel.
 {{- range .Values.sbus }}
@@ -42,4 +43,5 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: agent-devbox-api-manager
+{{- end }}
 {{- end }}

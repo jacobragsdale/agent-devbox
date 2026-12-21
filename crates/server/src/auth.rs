@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{AccessSpec, DirectoryKind, GroupRef};
+use agent_devbox_protocol::{AccessSpec, DirectoryKind, GroupRef, PrincipalKind};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::Utc;
@@ -26,6 +26,11 @@ pub const DEV_GROUP_FI_ID: &str = "11111111-1111-1111-1111-111111111111";
 pub const DEV_GROUP_FI_NAME: &str = "sg-fi-dev-data";
 pub const DEV_GROUP_RISK_ID: &str = "22222222-2222-2222-2222-222222222222";
 pub const DEV_GROUP_RISK_NAME: &str = "sg-risk-dev-ro";
+/// Seeded app administrator (`--admin-group` defaults to this group under `--dev-auth`).
+pub const DEV_DANA_PRINCIPAL_ID: &str = "00000000-0000-0000-0000-00000000da1a";
+pub const DEV_DANA_UPN: &str = "dana@contoso.com";
+pub const DEV_GROUP_ADMIN_ID: &str = "33333333-3333-3333-3333-333333333333";
+pub const DEV_GROUP_ADMIN_NAME: &str = "sg-adb-app-admins";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallerIdentity {
@@ -43,6 +48,18 @@ pub enum DirectoryError {
     Unavailable(String),
     #[error("user not found: {0}")]
     NotFound(String),
+}
+
+/// A user or security group found by name, for an app access grant. Grants store `id`,
+/// never the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPrincipal {
+    pub kind: PrincipalKind,
+    /// AD objectGUID or Entra object ID.
+    pub id: String,
+    pub display_name: String,
+    /// Users only.
+    pub upn: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +104,7 @@ mod ad;
 pub use ad::AdLdapDirectoryClient;
 mod graph;
 pub use graph::EntraGraphDirectoryClient;
+pub mod ldap_filter;
 
 impl From<DirectoryError> for ApiError {
     fn from(err: DirectoryError) -> Self {
@@ -144,6 +162,23 @@ impl DirectoryClient for HybridDirectory {
     ) -> Result<CallerIdentity, DirectoryError> {
         self.ad.lookup_by_principal_id_fresh(id).await
     }
+    async fn resolve_principal(
+        &self,
+        directory: DirectoryKind,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        match directory {
+            DirectoryKind::Ad => self.ad.resolve_principal(directory, kind, query).await,
+            DirectoryKind::Entra => {
+                self.graph
+                    .as_ref()
+                    .ok_or_else(|| DirectoryError::Unavailable("Entra not configured".into()))?
+                    .resolve_principal(directory, kind, query)
+                    .await
+            }
+        }
+    }
     async fn for_access(
         &self,
         identity: &CallerIdentity,
@@ -198,6 +233,20 @@ pub trait DirectoryClient: Send + Sync {
         principal_id: &str,
     ) -> Result<CallerIdentity, DirectoryError> {
         self.lookup_by_principal_id(principal_id).await
+    }
+
+    /// Finds a user by UPN or sAMAccountName, or a security group by name, in `directory`.
+    /// Never cached: a grant is bound to what the directory says at the time of the request.
+    async fn resolve_principal(
+        &self,
+        directory: DirectoryKind,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        let _ = (directory, kind, query);
+        Err(DirectoryError::Unavailable(
+            "this directory cannot resolve names".into(),
+        ))
     }
 }
 
@@ -317,6 +366,15 @@ impl<D: DirectoryClient> DirectoryClient for CachedDirectoryClient<D> {
         }
     }
 
+    async fn resolve_principal(
+        &self,
+        directory: DirectoryKind,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        self.inner.resolve_principal(directory, kind, query).await
+    }
+
     async fn lookup_by_principal_id_fresh(
         &self,
         principal_id: &str,
@@ -340,8 +398,9 @@ struct DevDirectoryData {
     unavailable_reason: Option<String>,
 }
 
-/// Seeded development directory with Bob (`sg-fi-dev-data`, `sg-risk-dev-ro`)
-/// and Carol (no SBU groups), plus dynamic mutators for revocation and outage tests.
+/// Seeded development directory with Bob (`sg-fi-dev-data`, `sg-risk-dev-ro`),
+/// Carol (no SBU groups) and Dana (app administrators), plus dynamic mutators for
+/// revocation and outage tests.
 #[derive(Clone)]
 pub struct StaticDevDirectory {
     inner: Arc<RwLock<DevDirectoryData>>,
@@ -375,8 +434,20 @@ impl StaticDevDirectory {
             enabled: true,
             groups: Vec::new(),
         };
+        let dana = CallerIdentity {
+            principal_id: DEV_DANA_PRINCIPAL_ID.to_string(),
+            upn: DEV_DANA_UPN.to_string(),
+            display_name: "Dana Admin".to_string(),
+            directory: DirectoryKind::Ad,
+            enabled: true,
+            groups: vec![GroupRef {
+                id: DEV_GROUP_ADMIN_ID.to_string(),
+                name: DEV_GROUP_ADMIN_NAME.to_string(),
+            }],
+        };
         users.insert(bob.principal_id.clone(), bob);
         users.insert(carol.principal_id.clone(), carol);
+        users.insert(dana.principal_id.clone(), dana);
         Self {
             inner: Arc::new(RwLock::new(DevDirectoryData {
                 users,
@@ -445,6 +516,64 @@ impl DirectoryClient for StaticDevDirectory {
             .cloned()
             .ok_or_else(|| DirectoryError::NotFound(upn.to_string()))
     }
+
+    /// Users by UPN or by the UPN's local part (the dev stand-in for sAMAccountName, with
+    /// or without a `DOMAIN\` prefix); groups by name, from the groups users belong to.
+    async fn resolve_principal(
+        &self,
+        _directory: DirectoryKind,
+        kind: PrincipalKind,
+        query: &str,
+    ) -> Result<ResolvedPrincipal, DirectoryError> {
+        let data = self.inner.read().await;
+        if let Some(reason) = &data.unavailable_reason {
+            return Err(DirectoryError::Unavailable(reason.clone()));
+        }
+        let query = query.trim();
+        let not_found = || DirectoryError::NotFound(query.to_string());
+        match kind {
+            PrincipalKind::User => {
+                let account = query.rsplit_once('\\').map_or(query, |(_, a)| a);
+                let mut matches: Vec<&CallerIdentity> = data
+                    .users
+                    .values()
+                    .filter(|u| {
+                        if account.contains('@') {
+                            u.upn.eq_ignore_ascii_case(account)
+                        } else {
+                            u.upn
+                                .split_once('@')
+                                .is_some_and(|(local, _)| local.eq_ignore_ascii_case(account))
+                        }
+                    })
+                    .collect();
+                if matches.len() != 1 {
+                    return Err(not_found());
+                }
+                let user = matches.remove(0);
+                Ok(ResolvedPrincipal {
+                    kind: PrincipalKind::User,
+                    id: user.principal_id.clone(),
+                    display_name: user.display_name.clone(),
+                    upn: Some(user.upn.clone()),
+                })
+            }
+            PrincipalKind::Group => {
+                let group = data
+                    .users
+                    .values()
+                    .flat_map(|u| u.groups.iter())
+                    .find(|g| g.name.eq_ignore_ascii_case(query))
+                    .ok_or_else(not_found)?;
+                Ok(ResolvedPrincipal {
+                    kind: PrincipalKind::Group,
+                    id: group.id.clone(),
+                    display_name: group.name.clone(),
+                    upn: None,
+                })
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +611,10 @@ pub struct TunnelTicketClaims {
     pub pod_addr: String,
     pub iat: i64,
     pub exp: i64,
+    /// An app workspace's writer session when the ticket was issued; the relay checks it
+    /// is still the live one before connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_session: Option<String>,
 }
 
 pub fn sign_user_jwt(
@@ -569,6 +702,7 @@ pub fn sign_tunnel_ticket(
     owner_id: &str,
     pod_addr: &str,
     ttl_secs: i64,
+    editor_session: Option<&str>,
 ) -> anyhow::Result<(String, chrono::DateTime<Utc>)> {
     let now = Utc::now();
     let exp_dt = now + chrono::Duration::seconds(ttl_secs);
@@ -581,6 +715,7 @@ pub fn sign_tunnel_ticket(
         pod_addr: pod_addr.to_string(),
         iat: now.timestamp(),
         exp: exp_dt.timestamp(),
+        editor_session: editor_session.map(str::to_string),
     };
     let token = encode(
         &Header::new(Algorithm::HS256),

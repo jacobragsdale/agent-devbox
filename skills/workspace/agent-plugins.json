@@ -3,13 +3,13 @@
   "source": {
     "id": "devbox-workspace",
     "name": "Agent Devbox Workspace",
-    "description": "Manage isolated devbox workspaces from the workspace."
+    "description": "Work inside devbox workspaces: app projects, saving, previews and the lease."
   },
   "packages": [
     {
       "id": "agent-devbox-workspace",
       "name": "Agent Devbox Workspace",
-      "description": "Manage isolated devbox workspaces from the workspace.",
+      "description": "Rules for agents inside a devbox workspace: app project layout, saving drafts, frozen dependencies, previews, the lease and data hygiene.",
       "components": [
         {
           "kind": "skill",
