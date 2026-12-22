@@ -2,7 +2,7 @@
 # `{{app_purpose}}` are replaced in its UTF-8 files that are not listed in `frozen`.
 #
 # `frozen` lists the files that decide what gets installed. They stay byte-identical for the life of this version:
-# the helper refuses `check`, the server refuses `save` and the release recipe refuses to build when one differs
+# the server refuses a save and the release recipe refuses to build when one differs
 # from `project/<path>` here. They hold no placeholders. To change one, cut a new version (docs/app-template.md).
 id = "dashboard"
 version = "1.0.0"

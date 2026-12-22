@@ -156,30 +156,12 @@ impl Store {
     }
 }
 
-/// Numbered migrations, applied in order. Never edit one that has shipped; add the next.
-const MIGRATIONS: &[(i64, &str, &str)] = &[
-    (
-        1,
-        "0001_initial",
-        include_str!("../migrations/0001_initial.sql"),
-    ),
-    (2, "0002_apps", include_str!("../migrations/0002_apps.sql")),
-    (
-        3,
-        "0003_apps_release",
-        include_str!("../migrations/0003_apps_release.sql"),
-    ),
-    (
-        4,
-        "0004_apps_hardening",
-        include_str!("../migrations/0004_apps_hardening.sql"),
-    ),
-    (
-        5,
-        "0005_no_workspaces",
-        include_str!("../migrations/0005_no_workspaces.sql"),
-    ),
-];
+/// Numbered migrations, applied in order. Never edit one that has been deployed; add the next.
+const MIGRATIONS: &[(i64, &str, &str)] = &[(
+    1,
+    "0001_initial",
+    include_str!("../migrations/0001_initial.sql"),
+)];
 
 /// Arbitrary constant shared by every API replica.
 const MIGRATION_LOCK_KEY: i64 = 0x0adb_5c4e_3a00;

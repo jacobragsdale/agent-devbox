@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Runs one app workspace's working loop in the development image under a CPU and memory limit, with no network, and
-# reports what it used: the first preview (cold start, which includes the first-open install), a page and an API call
+# Runs one app's preview and checks in the development image under a CPU and memory limit, with no network, and
+# reports what it used: the first preview (cold start, which includes the first install), a page and an API call
 # through Vite, a screenshot, stopping the preview, and every check in devbox.toml.
 #
-#   scripts/workspace-resource-test.sh [--cpus 1] [--memory-mib 1536] [--image adb-apps-dashboard-dev:test]
+#   scripts/preview-test.sh [--cpus 1] [--memory-mib 1536] [--image adb-apps-dashboard-dev:test]
 #                                      [--tree RENDERED_PROJECT] [--out DIR] [--keep]
 #
 # Without --tree it renders templates/dashboard into the output directory. The image must already exist
 # (scripts/template-check.sh builds it). Prints a summary and writes results.json to the output directory, which
-# defaults to target-scratch/workspace-<cpus>cpu-<memory>mib. Memory comes from the container's cgroup, sampled every
+# defaults to target-scratch/preview-<cpus>cpu-<memory>mib. Memory comes from the container's cgroup, sampled every
 # 200 ms: `current` is what the limit counts (page cache included), `anon` is process memory, `shmem` is /dev/shm and
 # other shared memory. Exit status 1 when a step failed.
 #
-# Container: adb-template-check-ws-<cpus>cpu-<memory>mib. It and the output directory's workspace are removed at the
-# end (the workspace stays with --keep).
+# Container: adb-template-check-ws-<cpus>cpu-<memory>mib. It and the output directory's copy of the app are removed
+# at the end (the copy stays with --keep).
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,7 +39,7 @@ done
 docker image inspect "$image" >/dev/null 2>&1 || { echo "image $image does not exist; build it first" >&2; exit 2; }
 
 label="${cpus}cpu-${memory}mib"
-out="${out:-$repo/target-scratch/workspace-$label}"
+out="${out:-$repo/target-scratch/preview-$label}"
 mkdir -p "$out"
 out="$(realpath "$out")"
 work="$out/work"
@@ -88,7 +88,7 @@ in_ws_stdin() { docker exec -i -w /work/repo "$container" "$@"; }
 elapsed() { python3 -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.2f}")' "$1" "$2"; }
 
 docker rm -f "$container" >/dev/null 2>&1 || true
-echo "workspace-resource-test: $image, $cpus CPU, $memory MiB, no network"
+echo "preview-test: $image, $cpus CPU, $memory MiB, no network"
 docker run -d --name "$container" --network none --cpus "$cpus" --memory "${memory}m" --memory-swap "${memory}m" \
   --cap-drop ALL --security-opt no-new-privileges --pids-limit 1024 \
   -v "$work:/work" --entrypoint sleep "$image" infinity >/dev/null
@@ -117,7 +117,7 @@ sampler_pid=$!
 failed=0
 fail_step() { step "$1" false "$2" "$3"; failed=1; }
 
-# 1. Cold start: the first preview of a fresh workspace, through the first-open install, until Vite answers / and
+# 1. Cold start: the first preview of a fresh copy, through the first install, until Vite answers / and
 #    proxies /api to FastAPI.
 preview_cmd="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["preview"]["command"])' "$work/repo/devbox.toml")"
 port=5173

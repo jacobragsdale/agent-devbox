@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use agent_devbox_protocol::{
     reasons, AccessChangeResponse, AccessCheckResponse, AdminAppRow, AppCreateResponse,
-    AppHistoryResponse, AppListResponse, AppStatus, BuildStatus, Catalog, ConfirmationRequired,
-    ConfirmationState, ConfirmationView, DesiredResponse, DesiredState, DirectoryKind, Envelope,
-    ObservedAck, ObservedDeployment, ObservedState, ReconcileReport, ReleaseListResponse,
-    ReleaseView, RequestedState, SaveRequest, SaveResponse, SourceFile, SourceSnapshot, Target,
-    DRAFT_BRANCH, RELEASED_BRANCH,
+    AppHistoryResponse, AppStatus, BuildStatus, Catalog, ConfirmationRequired, ConfirmationState,
+    ConfirmationView, DesiredResponse, DesiredState, DirectoryKind, Envelope, ObservedAck,
+    ObservedDeployment, ObservedState, ReconcileReport, ReleaseListResponse, ReleaseView,
+    RequestedState, SaveRequest, SaveResponse, SourceFile, SourceSnapshot, Target, DRAFT_BRANCH,
+    RELEASED_BRANCH,
 };
 use agent_devbox_server::api_routes::{api_router, ApiState};
 use agent_devbox_server::apps::maintenance::apps_tick;
@@ -3335,30 +3335,6 @@ async fn portal_pages_escape_names_and_send_security_headers() {
             Some("same-origin")
         );
         assert_eq!(reply.header("cache-control").as_deref(), Some("no-store"));
-    }
-}
-
-#[tokio::test]
-async fn the_app_list_accepts_a_query() {
-    let lab = Lab::new().await;
-    let slug = lab.create("Stopper").await.app.slug;
-    lab.create("Unrelated").await;
-    for param in ["query", "q"] {
-        let list: AppListResponse = lab
-            .ok(
-                "GET",
-                &format!("/api/v1/apps?{param}=stop"),
-                DEV_BOB_UPN,
-                None,
-            )
-            .await;
-        assert_eq!(
-            list.apps
-                .iter()
-                .map(|a| a.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec![slug.as_str()]
-        );
     }
 }
 

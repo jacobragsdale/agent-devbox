@@ -16,7 +16,6 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
-use sqlx::{Connection, PgConnection};
 use tower::ServiceExt;
 
 const TEST_JWT_SECRET: &str = "test-jwt-secret-0123456789abcdef";
@@ -180,36 +179,4 @@ async fn audit_events_survive_a_reconnect() {
     assert!(events
         .iter()
         .any(|e| e.id == event.id && e.detail_json == event.detail_json && e.actor_id == "bob"));
-}
-
-/// A database from before migration 5, with a workspace and a writer session in it, keeps its
-/// apps and audit events.
-#[tokio::test]
-async fn upgrading_drops_workspaces_and_keeps_apps_and_audit_events() {
-    let url = common::create("").await;
-    let mut old = PgConnection::connect(&url).await.unwrap();
-    for sql in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_apps.sql"),
-        include_str!("../migrations/0003_apps_release.sql"),
-        include_str!("../migrations/0004_apps_hardening.sql"),
-        include_str!("fixtures/before_0005.sql"),
-    ] {
-        sqlx::raw_sql(sql).execute(&mut old).await.unwrap();
-    }
-    let db = common::open(&url).await;
-    let left: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' \
-         AND (table_name IN ('workspaces', 'workspace_host_keys') \
-              OR column_name LIKE 'editor_session%' OR column_name = 'workspace_id')",
-    )
-    .fetch_one(db.store.pool())
-    .await
-    .unwrap();
-    assert_eq!(left, 0);
-    let app = db.apps.get_app("oldapp000001").await.unwrap().unwrap();
-    assert_eq!(app.slug, "tracker");
-    let events = db.store.list_audit_events(10).await.unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].action, "ws.up");
 }

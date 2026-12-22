@@ -384,15 +384,15 @@ async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others
     assert!(ok::<AppListResponse>(v).apps.is_empty());
 
     let (_, v) = lab
-        .user("GET", "/api/v1/apps?q=MILEST", DEV_BOB_UPN, None)
+        .user("GET", "/api/v1/apps?query=MILEST", DEV_BOB_UPN, None)
         .await;
     assert_eq!(ok::<AppListResponse>(v).apps.len(), 2);
     let (_, v) = lab
-        .user("GET", "/api/v1/apps?q=ops%20team", DEV_BOB_UPN, None)
+        .user("GET", "/api/v1/apps?query=ops%20team", DEV_BOB_UPN, None)
         .await;
     assert_eq!(ok::<AppListResponse>(v).apps.len(), 2);
     let (_, v) = lab
-        .user("GET", "/api/v1/apps?q=nope", DEV_BOB_UPN, None)
+        .user("GET", "/api/v1/apps?query=nope", DEV_BOB_UPN, None)
         .await;
     assert!(ok::<AppListResponse>(v).apps.is_empty());
 

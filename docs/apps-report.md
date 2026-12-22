@@ -8,12 +8,11 @@ This report omits host identifiers, network addresses and tokens. Bob, Carol and
 
 | Check | Stack | Result |
 | --- | --- | --- |
-| `./scripts/check.sh` | Format, Clippy with warnings denied, 190 tests in five crates on PostgreSQL 16, the server's again with Kerberos, public hygiene, pipeline rules, ShellCheck, actionlint, Helm lint and renders | **Pass** |
+| `./scripts/check.sh` | Format, Clippy with warnings denied, 188 tests in five crates on PostgreSQL 16, the server's again with Kerberos, public hygiene, pipeline rules, ShellCheck, actionlint, Helm lint and renders | **Pass** |
 | Windows cross-check | `cargo check` of the CLI for `x86_64-pc-windows-gnu` with MinGW | **Pass.** Compiled only, never run |
-| Database upgrade | PostgreSQL 16, a seeded version 4 database with a workspace and a writer session | **Pass.** Migration 0005 dropped both and kept the app and its audit events |
-| `scripts/apps-e2e.py` | Real API, PostgreSQL, local Git source, CLI and release build. The script plays the editing client through the source and save routes. A stand-in deployer follows the real one's passes | **Pass**, seven scenarios in 169 s with real image builds, and eight in 34 s with `--skip-build`, which adds the build script's own offline case |
+| `scripts/apps-e2e.py` | Real API, PostgreSQL, local Git source, CLI and release build. The script plays the editing client through the source and save routes. A stand-in deployer follows the real one's passes | **Pass**, seven scenarios in 169 s with real image builds, and eight in 29 s with `--skip-build`, which adds the build script's own offline case |
 | `scripts/apps-cluster-e2e.py` | K3s v1.37.4 and Traefik 3.8.1 in a throwaway VM. Real deployers, each with its own ServiceAccount token, real `skopeo`, a registry and the chart's app-side objects | **Pass**, eleven groups of checks in 268 s |
-| `scripts/template-check.sh` | Starter, development image and release recipe in Docker | **Pass**, from an empty builder |
+| `scripts/template-check.sh` | Starter, development image and release recipe in Docker | **Pass**, eight steps |
 | Release workflow | `scripts/pipeline-check.py` (38 unsafe variants refused) and actionlint | **Static pass.** No Actions run |
 
 ## What it showed
@@ -27,7 +26,7 @@ This report omits host identifiers, network addresses and tokens. Bob, Carol and
 | Recovery | After a restore, only owners could view and confirmations were refused until `admin reconcile` ran, which was refused until both deployers had reported. A release published after the dump was live again after one reconcile. A viewer added after the dump stayed removed. A pause made after the dump survived. Deployers pointed at an emptied database removed none of 15 objects. |
 | Viewing | Without a session the browser was sent to sign in on the app origin. The app received `X-Adb-User` and no `Cookie`. A forged identity header, its underscore alias and a forged or foreign session cookie did not get through. A protocol upgrade was refused. A missing Middleware answered 404. After removal, the next request was refused in 0.01 s. |
 | Containment | On K3s, DNS, the API, the registry, the Kubernetes API and a public address were all unreachable from the app pod, and another namespace could not reach it around the proxy. The deployer's own token could not mount a Secret, use `envFrom`, claim a host outside the apps domain, publish a route without forward auth or add an annotation of its own to one. |
-| Preview size | At 1 CPU and 1536 MiB with no network, the preview, checks and one Chromium screenshot peaked at 825 MiB of process memory with no out-of-memory kill. |
+| Preview size | At 1 CPU and 1536 MiB with no network, the preview, checks and one Chromium screenshot peaked at 976 MiB of process memory with no out-of-memory kill. |
 
 ## Not run, and known limits
 

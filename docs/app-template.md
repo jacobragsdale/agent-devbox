@@ -86,7 +86,7 @@ frozen files upgraded (the server's job) or a pipeline commit that still has the
 ## devbox.toml
 
 The commands that preview, screenshot and check the app, each run with `bash -lc` in `/work/repo`. Today only
-`scripts/workspace-resource-test.sh` reads it. The remote preview will too. The schema:
+`scripts/preview-test.sh` reads it. The remote preview will too. The schema:
 
 ```toml
 [preview]                 # optional; command is required when the section exists
@@ -210,15 +210,15 @@ No job can push an image. The dev deployer imports `image-<release_id>` (`crates
 
 | Script | What |
 | --- | --- |
-| `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`adb-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `workspace-resource-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`ADB_BASIS_UI_TGZ`). |
-| `scripts/workspace-resource-test.sh [--cpus N] [--memory-mib N]` | The preview loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
+| `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`adb-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `preview-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`ADB_BASIS_UI_TGZ`). |
+| `scripts/preview-test.sh [--cpus N] [--memory-mib N]` | The preview loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
 | `scripts/pipeline-check.py` | The workflow's rules: top-level and job keys from an allowlist (no top-level `env` or `defaults`, no job-level `uses`, `secrets`, `environment` or `container`), the expected `runs-on` per job, exact permissions per job (`id-token` nowhere), `secrets` only in fetch, no `github.token`, no content App secret names, the input check first in fetch and `needs: fetch` on build, an allowlist of SHA-pinned actions per job (so no checkout in build), exactly the artifact names each job may download or upload, no expressions in `run:`, no YAML anchors and no flow collections. Then it runs 38 rule-breaking copies of the workflow and fails unless each is refused for its rule, then actionlint if it is installed. |
 
 ## Measured
 
 On the home server (Docker 29.9, cgroup v2, shared with about 20 other containers), 2026-12-20, template 1.0.0. A rerun on
-2026-12-21, after the base image was folded in: image 1.78 GB in 103 s, cold start 5.7 s, screenshot 2.9 s, checks 11.0 s,
-peak process memory 825 MiB.
+2026-12-21, after the base image was folded in: image 1.78 GB in 125 s, cold start 5.2 s, screenshot 3.1 s, checks 9.6 s,
+peak process memory 976 MiB.
 
 | What | Result |
 | --- | --- |

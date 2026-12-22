@@ -201,7 +201,7 @@ def frontend(rest: str) -> FileResponse:
     if not index.is_file():
         raise HTTPException(
             status_code=404,
-            detail="The frontend is not built here. In the workspace, open the preview instead.",
+            detail="The frontend is not built here. Open the preview instead.",
         )
     if rest:
         candidate = (STATIC_DIR / rest).resolve()

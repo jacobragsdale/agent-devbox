@@ -1,8 +1,8 @@
-# Read by the workspace helper. Every command runs with `bash -lc` from the project root (/work/repo).
+# How the service previews and checks this app. Every command runs with `bash -lc` from the project root (/work/repo).
 
 [preview]
 # Starts FastAPI (127.0.0.1:8000) and Vite (0.0.0.0:5173) and stays in the foreground.
-# Stopping it stops both. On a fresh workspace it first installs dependencies offline.
+# Stopping it stops both. The first start installs the dependencies, offline.
 command = "scripts/dev.sh"
 health_path = "/"
 
@@ -10,7 +10,7 @@ health_path = "/"
 # Waits for the page's requests to settle, so the chart has drawn before the picture is taken.
 command = 'adb-screenshot "$ADB_SCREENSHOT_URL" "$ADB_SCREENSHOT_OUT" --width "$ADB_SCREENSHOT_WIDTH" --height "$ADB_SCREENSHOT_HEIGHT"'
 
-# The checks run in this order, after the helper's own frozen-file check. They are the steps the release build runs.
+# The checks run in this order. They are the steps the release build runs.
 [[check]]
 name = "install"
 command = "adb-app-install"

@@ -1,4 +1,4 @@
-# Frozen for this template version: the workspace and the release build install exactly
+# Frozen for this template version: the preview and the release build install exactly
 # what uv.lock lists, offline. Do not edit; ask for a template upgrade instead.
 [project]
 name = "dashboard-backend"

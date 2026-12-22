@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end check of templates/dashboard with real builds: the development image, a workspace's working loop in it,
+# End-to-end check of templates/dashboard with real builds: the development image, an app's preview loop in it,
 # the release recipe, the image it makes, and the recipe's refusals.
 #
 #   scripts/template-check.sh [--keep]
 #
 #   (a) render the template as the server does, and hold the result to the save rules (count, size, paths, secrets)
 #   (b) in the development image, with no network, 1 CPU and 1536 MiB: first-open install, preview, a page and an API
-#       value through Vite, a screenshot, stopping the preview, every devbox.toml check (scripts/workspace-resource-test.sh)
+#       value through Vite, a screenshot, stopping the preview, every devbox.toml check (scripts/preview-test.sh)
 #   (c) commit the rendered tree to a scratch bare repository and build it with pipeline/local-build.sh, as the home
 #       lab does; validate status.json, evidence.json and that image.tar is an OCI archive whose SHA-256 matches
 #   (d) run the image read-only, with no network, as UID 10001: /healthz, an /api route, a deep link, a JSON 404
@@ -196,15 +196,15 @@ else
   result a_render false "$(elapsed "$t0" "$(now)")" "$(echo "$detail" | tail -n 1)"
 fi
 
-# --- (b) the workspace loop -----------------------------------------------------------------------------------------
+# --- (b) the preview loop -----------------------------------------------------------------------------------------
 t0="$(now)"
-if "$repo/scripts/workspace-resource-test.sh" --cpus 1 --memory-mib 1536 --image "$dev_image" --tree "$scratch/app" \
-  --out "$scratch/workspace" > "$scratch/workspace.log" 2>&1; then
+if "$repo/scripts/preview-test.sh" --cpus 1 --memory-mib 1536 --image "$dev_image" --tree "$scratch/app" \
+  --out "$scratch/preview" > "$scratch/preview.log" 2>&1; then
   ok=true
 else
   ok=false
 fi
-detail="$(python3 - "$scratch/workspace/results.json" <<'PY' 2>/dev/null || echo "see $scratch/workspace.log"
+detail="$(python3 - "$scratch/preview/results.json" <<'PY' 2>/dev/null || echo "see $scratch/preview.log"
 import json, sys
 r = json.load(open(sys.argv[1]))
 steps = {s["name"]: s for s in r["steps"]}
@@ -215,7 +215,7 @@ print(f"cold start {steps['cold_start']['seconds']}s, screenshot {steps['screens
       f"OOM kills {r['oom_kills']}" + (f"; FAILED: {', '.join(failed)}" if failed else ""))
 PY
 )"
-result b_workspace "$ok" "$(elapsed "$t0" "$(now)")" "$detail"
+result b_preview "$ok" "$(elapsed "$t0" "$(now)")" "$detail"
 
 # --- (c) release build through local-build.sh ------------------------------------------------------------------------
 t0="$(now)"

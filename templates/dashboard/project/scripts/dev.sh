@@ -6,7 +6,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# First open of a fresh workspace: install the frozen dependencies, offline, from the image.
+# First start: install the frozen dependencies, offline, from the image.
 if [ ! -x "$root/frontend/node_modules/.bin/vp" ] || [ ! -x "$root/backend/.venv/bin/python" ]; then
   adb-app-install "$root"
 fi

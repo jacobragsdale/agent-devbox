@@ -1,4 +1,4 @@
-# Installed or generated, never saved. The helper and the server skip these directories at any depth.
+# Installed or generated, never saved. The server skips these directories at any depth.
 node_modules/
 dist/
 build/

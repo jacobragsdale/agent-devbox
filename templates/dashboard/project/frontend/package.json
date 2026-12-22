@@ -2,7 +2,7 @@
   "name": "dashboard-frontend",
   "version": "1.0.0",
   "private": true,
-  "description": "Frozen for this template version. The workspace and the release build install exactly what pnpm-lock.yaml lists, offline. Do not edit; ask for a template upgrade instead.",
+  "description": "Frozen for this template version. The preview and the release build install exactly what pnpm-lock.yaml lists, offline. Do not edit; ask for a template upgrade instead.",
   "type": "module",
   "scripts": {
     "dev": "vp dev",

@@ -1,7 +1,7 @@
 """Synthetic milestone data, generated in code.
 
 Every value here is made up. The generator is seeded, so the same rows come back on every
-start, in every workspace and in every release. There are no dataset files and nothing is
+start, in every preview and in every release. There are no dataset files and nothing is
 ever written: the app is a read-only pilot.
 
 To change the example, change the lists below or `build_milestones`. Keep it deterministic

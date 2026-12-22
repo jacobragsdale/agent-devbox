@@ -474,12 +474,8 @@ async fn resume_create(
 // List, status, history, restore
 // ---------------------------------------------------------------------------------------
 
-/// `query` is what the CLI sends; `q` is kept for older clients.
 #[derive(Debug, Default, Deserialize)]
 struct ListQuery {
-    #[serde(default)]
-    q: Option<String>,
-    #[serde(default)]
     query: Option<String>,
 }
 
@@ -491,7 +487,6 @@ async fn list_apps_handler(
     let q = query
         .query
         .as_deref()
-        .or(query.q.as_deref())
         .map(str::trim)
         .filter(|q| !q.is_empty());
     let apps = state

@@ -97,16 +97,6 @@ two annotations are for. The API reads the app host from `X-Forwarded-Host`, so 
 management site's own proxy must pass on the value this Traefik sends. PORT: verify; this
 shape has only been rendered.
 
-## Upgrading from the version with workspaces
-
-Migration `0005` drops the workspace tables when the API starts. The chart no longer
-renders the tunnel or the `adb-sbu-*` namespaces, and Helm deletes a Namespace it no
-longer renders **with every disk in it**. Before the upgrade, copy out anything a developer
-still needs, or keep a namespace with
-`kubectl annotate namespace <name> helm.sh/resource-policy=keep` and delete it by hand
-later. Then delete the Secret `agent-devbox-tunnel-secrets`, and remove `SSH_USER_CA_KEY`,
-`ADB_TICKET_SECRET` and `ADB_INTERNAL_SECRET` from `agent-devbox-api-secrets`.
-
 ## Values
 
 Every value added for apps, under `apps:`. `PORT:` marks a value that changes at work.
