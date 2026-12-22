@@ -454,7 +454,6 @@ pub async fn decide(
             .record_audit(
                 &actor.principal_id,
                 &actor.upn,
-                None,
                 "app.confirmation.decide",
                 false,
                 json!({ "app_id": app.id, "confirmation_id": rec.id, "reason": "wrong role" }),
@@ -520,7 +519,6 @@ pub async fn decide(
         .record_audit(
             &actor.principal_id,
             &actor.upn,
-            None,
             "app.confirmation.decide",
             matches!(
                 decision,

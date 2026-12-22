@@ -75,7 +75,7 @@ fn sign(
     ttl: Duration,
     claims: GatewayClaims,
 ) -> Result<String, ApiError> {
-    sign_token(&state.jwt_secret, kind, Some(Utc::now() + ttl), claims)
+    sign_token(&state.jwt_secret, kind, Utc::now() + ttl, claims)
 }
 
 /// Valid only for `kind` and exactly `host`.
@@ -530,9 +530,7 @@ async fn callback(
     }
     // Kept until the code can no longer verify, leeway included, so it is never accepted
     // twice.
-    let expires = code
-        .exp
-        .and_then(|exp| chrono::DateTime::from_timestamp(exp + TOKEN_LEEWAY_SECS as i64 + 1, 0))
+    let expires = chrono::DateTime::from_timestamp(code.exp + TOKEN_LEEWAY_SECS as i64 + 1, 0)
         .unwrap_or_else(Utc::now);
     let first_use = state
         .apps

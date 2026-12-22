@@ -45,16 +45,16 @@ refused() {
 }
 if command -v helm >/dev/null; then
   helm lint "$chart"
-  rendered --set api.storageClass=example --set api.rwoPod=true \
-    --set api.skillFetcherUrl=https://plugins.example.com --set api.skillAudience=example >/dev/null
+  rendered >/dev/null
   for values in "$chart"/ci/*.yaml; do
     helm lint "$chart" -f "$values"
     rendered -f "$values" >/dev/null
   done
-  for cidr in 169.254.169.254/32 168.0.0.0/7 0.0.0.0/0; do
-    refused 'egress (includes IMDS|requires a specific IPv4 CIDR)' --set "network.internalPypiCidrs[0]=$cidr"
-  done
   apps=(-f "$chart/ci/apps-traefik-values.yaml")
+  for cidr in 169.254.169.254/32 168.0.0.0/7 0.0.0.0/0; do
+    refused 'egress (includes IMDS|requires a specific IPv4 CIDR)' "${apps[@]}" \
+      --set "apps.deployer.kubeApiEgress.cidrs[0]=$cidr"
+  done
   refused 'app origins need a different registrable domain' "${apps[@]}" --set apps.domains.prod=apps.contoso.internal
   refused 'apps.gateway.podLabel must be key=value' "${apps[@]}" --set apps.gateway.podLabel=
   refused 'secretMiddleware is empty' "${apps[@]}" --set apps.gateway.traefik.secretMiddleware=

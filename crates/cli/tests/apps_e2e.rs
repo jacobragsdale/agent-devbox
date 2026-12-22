@@ -172,7 +172,7 @@ async fn deploy_release_and_access_verbs() {
         &["--json", "release", "request", "tracker", "99"],
     )
     .await;
-    assert_eq!(not_ready.code, ExitCode::ConflictOrQuota.as_i32());
+    assert_eq!(not_ready.code, ExitCode::Conflict.as_i32());
     let v = not_ready.json();
     assert_eq!(v["ok"], false);
     assert_eq!(v["error"]["code"], "conflict");
@@ -281,11 +281,6 @@ async fn deploy_release_and_access_verbs() {
     )
     .await;
     assert_eq!(confirm.json()["data"]["state"], "pending");
-    // Stopping from a terminal names no writer session and no digest: the server keeps the disk.
-    let stop = run(d, &mock.url, &["app", "stop", "tracker"]).await;
-    assert!(stop.stdout.contains("unsaved work"), "{}", stop.stdout);
-    let (request, session) = mock.state.stop_requests.lock().unwrap()[0].clone();
-    assert_eq!((request.tree_digest, session), (None, None));
     let history = run(d, &mock.url, &["app", "history", "tracker"]).await;
     assert!(history.stdout.contains("abc1234def"));
 }
@@ -305,7 +300,6 @@ async fn mutating_verbs_support_dry_run_without_a_server() {
             "fi/web-apps",
         ],
         vec!["app", "restore", "tracker", "abc1234"],
-        vec!["app", "stop", "tracker"],
         vec!["deploy", "dev", "tracker", "--commit", "abc1234"],
         vec!["release", "request", "tracker", "3"],
         vec!["release", "rollback", "tracker", "--to", "2"],
@@ -313,17 +307,6 @@ async fn mutating_verbs_support_dry_run_without_a_server() {
         vec!["access", "revoke", "tracker", "bob@contoso.com"],
         vec!["admin", "pause", "tracker", "--reason", "incident"],
         vec!["admin", "resume", "tracker"],
-        vec![
-            "admin",
-            "held-release",
-            "01j9x7k2ab",
-            "--action",
-            "extend",
-            "--days",
-            "7",
-            "--reason",
-            "owner away",
-        ],
         vec!["admin", "reconcile"],
         vec!["admin", "reconcile", "--after-restore"],
     ] {
@@ -345,8 +328,36 @@ async fn mutating_verbs_support_dry_run_without_a_server() {
             );
         }
     }
-    assert!(!dir.path().join("ssh").exists());
-    assert!(!dir.path().join("apps").exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn environments_and_identity() {
+    let mock = start_mock().await;
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    let list = run(d, &mock.url, &["env", "list"]).await;
+    assert!(
+        list.stdout.contains("fi/web-apps  FI web apps"),
+        "{}",
+        list.stdout
+    );
+    let allowed = run(d, &mock.url, &["env", "check", "fi/web-apps"]).await;
+    assert_eq!(allowed.code, 0, "{}", allowed.stderr);
+    let denied = run(d, &mock.url, &["--json", "env", "check", "risk/apps"]).await;
+    assert_eq!(denied.code, ExitCode::SetupOrAccess.as_i32());
+    let v = denied.json();
+    assert_eq!(v["data"]["allowed"], false);
+    assert_eq!(v["data"]["missing_groups"][0]["name"], "adb-risk-apps");
+    let me = run(d, &mock.url, &["whoami"]).await;
+    assert!(me.stdout.contains("alice@contoso.com"), "{}", me.stdout);
+    let doctor = run(d, &mock.url, &["--json", "doctor"]).await;
+    assert_eq!(
+        doctor.json()["data"]["overall_ok"],
+        true,
+        "{}",
+        doctor.stdout
+    );
 }
 
 #[tokio::test]

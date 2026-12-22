@@ -253,7 +253,6 @@ pub async fn create_release(
             .record_audit(
                 &caller.principal_id,
                 &caller.upn,
-                None,
                 "app.release.create",
                 true,
                 json!({
@@ -536,7 +535,6 @@ pub async fn record_built(
                     .record_audit(
                         "system:deployer-dev",
                         "deployer",
-                        None,
                         "app.release.built",
                         false,
                         json!({
@@ -567,7 +565,6 @@ pub async fn record_built(
                 .record_audit(
                     "system:deployer-dev",
                     "deployer",
-                    None,
                     "app.release.built",
                     true,
                     json!({
@@ -604,7 +601,6 @@ pub async fn record_built(
                 .record_audit(
                     "system:deployer-dev",
                     "deployer",
-                    None,
                     "app.release.import_failed",
                     true,
                     json!({ "app_id": app.id, "number": updated.number, "message": message }),
@@ -803,7 +799,6 @@ pub async fn promote(
         .record_audit(
             &caller.principal_id,
             &caller.upn,
-            None,
             "app.release.promote_requested",
             true,
             json!({ "app_id": app.id, "number": number, "image_digest": digest }),
@@ -935,7 +930,6 @@ pub async fn rollback(
         .record_audit(
             &caller.principal_id,
             &caller.upn,
-            None,
             "app.release.rollback_requested",
             true,
             json!({ "app_id": app.id, "from": live.number, "to": target.number }),

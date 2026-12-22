@@ -12,7 +12,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::api_routes::{map_store_err, ApiState};
+use crate::api_routes::ApiState;
 use crate::apps::deployer_api::{unknown_deployments, UnknownDeployment};
 use crate::apps::overview::{app_summary, release_overview};
 use crate::apps::release_store::{PauseInfo, RESTORE_PENDING};
@@ -55,12 +55,6 @@ pub async fn admin_row(state: &ApiState, app: &AppRecord) -> Result<AdminAppRow,
         .iter()
         .filter(|g| g.scope == AccessScope::Prod && g.is_active(now))
         .count() as u32;
-    let held_volumes = state
-        .store
-        .list_held_workspaces(Some(&app.id))
-        .await
-        .map_err(map_store_err)?
-        .len() as u32;
     Ok(AdminAppRow {
         app: app_summary(app, &overview),
         repo_id: app.repo_id,
@@ -69,7 +63,6 @@ pub async fn admin_row(state: &ApiState, app: &AppRecord) -> Result<AdminAppRow,
         live: overview.live.clone(),
         reviews: overview.reviews.len() as u32,
         prod_grants,
-        held_volumes,
     })
 }
 
@@ -108,8 +101,8 @@ async fn any_app(state: &ApiState, key: &str) -> Result<AppRecord, ApiError> {
 }
 
 /// Pauses an app: nobody, its owner included, can view it; deployers get `Paused` at a
-/// higher revision on both targets; pending confirmations are superseded. Opening and
-/// saving still work.
+/// higher revision on both targets; pending confirmations are superseded. Reading
+/// and saving its source still work.
 pub async fn pause(
     state: &ApiState,
     caller: &CallerIdentity,
@@ -143,7 +136,6 @@ pub async fn pause(
         .record_audit(
             &caller.principal_id,
             &caller.upn,
-            None,
             "app.admin.pause",
             true,
             json!({
@@ -175,7 +167,6 @@ pub async fn resume(
         .record_audit(
             &caller.principal_id,
             &caller.upn,
-            None,
             "app.admin.resume",
             true,
             json!({

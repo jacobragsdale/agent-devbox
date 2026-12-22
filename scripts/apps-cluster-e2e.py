@@ -16,7 +16,7 @@ What runs:
   registry.contoso.test:<port>/...; the guest's containerd pulls them over plain HTTP through a
   registries.yaml mirror to 10.0.2.2.
 - What the Helm chart renders for the app side (alpine/helm:3.19.0, values from
-  ci/apps-traefik-values.yaml plus target-scratch overrides: api and tunnel off, deployers at
+  ci/apps-traefik-values.yaml plus target-scratch overrides: api off, deployers at
   replicas 0), the deploy/gateway/ files, a self-signed wildcard certificate per app namespace.
 - The Part 1 lab from scripts/apps-e2e.py: PostgreSQL, the real server (dev auth, local source,
   the real pipeline/local-build.sh on the adb-apps-e2e-builder builder).
@@ -557,7 +557,6 @@ WantedBy=multi-user.target
         port, reg = self.lab.port, self.ports["registry"]
         return {
             "api": {"enabled": False},
-            "tunnel": {"enabled": False},
             "apps": {
                 "managementHost": PORTAL.split("//", 1)[1],
                 "domains": {"dev": DEV_DOMAIN, "prod": PROD_DOMAIN},
@@ -816,8 +815,8 @@ WantedBy=multi-user.target
 S = {}
 
 
-def release_view(lab, number, term="cl"):
-    return lab.cli_ok(BOB, term, "deploy", "status", SLUG, "--release", str(number))
+def release_view(lab, number):
+    return lab.cli_ok(BOB, "deploy", "status", SLUG, "--release", str(number))
 
 
 def wait_view(lab, number, pred, what, timeout=900):
@@ -833,10 +832,9 @@ def wait_view(lab, number, pred, what, timeout=900):
 
 def build_release(cl, c, number, text):
     lab = cl.lab
-    ws = S["ws"]
-    saved = E.save_change(lab, "cl", SLUG, ws, text, f"release {number}")
+    saved = E.save_change(lab, SLUG, text, f"release {number}")
     t0 = time.monotonic()
-    requested = lab.cli_ok(BOB, "cl", "deploy", "dev", SLUG)
+    requested = lab.cli_ok(BOB, "deploy", "dev", SLUG)
     expect(requested.get("number") == number, f"deploy dev returned {requested}")
     view = wait_view(lab, number, lambda v: v["build"] == "built" and v["dev"]["observed"] == "serving",
                      f"release {number} built, imported and serving on dev")
@@ -848,10 +846,9 @@ def build_release(cl, c, number, text):
 
 def c1_release_on_cluster(c, cl):
     lab = cl.lab
-    app = E.create_app(lab, "cl", "Cluster check", SLUG)["app"]
-    ws = E.open_app(lab, "cl", SLUG)
-    S.update(app=app, ws=ws, repo=lab.repo_id(SLUG))
-    main_py = lab.project(ws) / "backend/app/main.py"
+    app = E.create_app(lab, "Cluster check", SLUG)["app"]
+    S.update(app=app, repo=lab.repo_id(SLUG))
+    main_py = E.open_app(lab, SLUG) / "backend/app/main.py"
     text = main_py.read_text()
     expect("\napp = FastAPI(" in text, "the starter's main.py changed shape")
     main_py.write_text(text.replace("\napp = FastAPI(", HEADER_ROUTE + "\n\napp = FastAPI(", 1))
@@ -899,7 +896,7 @@ def c1_release_on_cluster(c, cl):
 
 def c4a_promote(c, cl):
     lab, app, r1 = cl.lab, S["app"], S["r1"]
-    asked = lab.cli_ok(BOB, "cl", "release", "request", SLUG, "1")
+    asked = lab.cli_ok(BOB, "release", "request", SLUG, "1")
     t0 = time.monotonic()
     lab.decide_all(asked)
     view = wait_view(lab, 1, lambda v: v["prod"]["observed"] == "serving", "release 1 serving on prod", timeout=600)
@@ -1055,12 +1052,12 @@ def c3_containment(c, cl):
 def c5_revocation(c, cl):
     lab = cl.lab
     host = f"{SLUG}.{PROD_DOMAIN}"
-    change = lab.cli_ok(BOB, "cl", "access", "grant", SLUG, CAROL)
+    change = lab.cli_ok(BOB, "access", "grant", SLUG, CAROL)
     lab.decide_all(change["pending"])
     session, _ = cl.proxy_sign_in(CAROL, host)
     st, _, _, b = cl.proxy(host, "/api/e2e-headers", cookie=session)
     expect(st == 200 and json.loads(b).get("x_adb_user") == CAROL, f"Carol could not view after the grant: {st}")
-    lab.cli_ok(BOB, "cl", "access", "revoke", SLUG, CAROL)
+    lab.cli_ok(BOB, "access", "revoke", SLUG, CAROL)
     t0 = time.monotonic()
     statuses = []
     while time.monotonic() - t0 < 60:
@@ -1080,7 +1077,7 @@ def c4b_pause_resume(c, cl):
     host = f"{SLUG}.{PROD_DOMAIN}"
     name = f"app-{app['id']}-r1"
     t0 = time.monotonic()
-    lab.cli_ok(DANA, "dana", "admin", "pause", SLUG, "--reason", "apps-cluster-e2e pause check")
+    lab.cli_ok(DANA, "admin", "pause", SLUG, "--reason", "apps-cluster-e2e pause check")
     denied = cl.proxy(host, "/api/teams", cookie=S["bob_prod"])[0]
 
     def scaled(n):
@@ -1097,7 +1094,7 @@ def c4b_pause_resume(c, cl):
            f"{t_zero:.0f}s later; API shows prod {view['prod']['observed']} at revision {view['prod']['revision']}")
     expect(denied == 403, f"the gateway answered {denied} for a paused app")
     t1 = time.monotonic()
-    lab.cli_ok(DANA, "dana", "admin", "resume", SLUG)
+    lab.cli_ok(DANA, "admin", "resume", SLUG)
     E.wait_until(lambda: scaled(1), 300, "the resumed Deployment Ready", interval=2)
     view = wait_view(lab, 1, lambda v: v["prod"]["observed"] == "serving", "release 1 serving again", timeout=120)
     allowed = E.wait_until(lambda: cl.proxy(host, "/api/teams", cookie=S["bob_prod"])[0] == 200, 60, "the app through the gateway")
@@ -1110,7 +1107,7 @@ def c4c_rollback(c, cl):
     lab, app = cl.lab, S["app"]
     host = f"{SLUG}.{PROD_DOMAIN}"
     r2 = build_release(cl, c, 2, "\nCluster release two.\n")
-    lab.decide_all(lab.cli_ok(BOB, "cl", "release", "request", SLUG, "2"))
+    lab.decide_all(lab.cli_ok(BOB, "release", "request", SLUG, "2"))
     wait_view(lab, 2, lambda v: v["prod"]["observed"] == "serving", "release 2 serving on prod", timeout=600)
 
     def backend():
@@ -1123,7 +1120,7 @@ def c4c_rollback(c, cl):
     c.note(f"release 2 live on prod: Ingress -> {backend()}; release 1 Deployment removed; main {main2[:12]} "
            f"(release 2 {r2['source_commit'][:12]}); prod objects {cl.managed('prod')}")
     expect(main2 == r2["source_commit"], "main did not move to release 2")
-    asked = lab.cli_ok(BOB, "cl", "release", "rollback", SLUG, "--to", "1")
+    asked = lab.cli_ok(BOB, "release", "rollback", SLUG, "--to", "1")
     t0 = time.monotonic()
     lab.decide_all(asked)
     view = wait_view(lab, 1, lambda v: v["prod"]["observed"] == "serving", "release 1 serving after the rollback", timeout=600)
@@ -1173,7 +1170,7 @@ def c4d_empty_database(c, cl):
     lab.psql("create database adb_empty")
     lab.db = "adb_empty"
     lab.start_server()
-    apps = lab.cli_ok(DANA, "dana", "admin", "apps")["apps"]
+    apps = lab.cli_ok(DANA, "admin", "apps")["apps"]
     runs = {}
     try:
         for t in APP_NS:

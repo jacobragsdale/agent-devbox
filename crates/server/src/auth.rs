@@ -589,49 +589,26 @@ impl DirectoryClient for StaticDevDirectory {
 /// Clock skew accepted on every token.
 pub const TOKEN_LEEWAY_SECS: u64 = 5;
 
-/// An HS256 token of one `kind`. The API's own key signs pod tokens, sign-in codes and
-/// viewer sessions; tunnel tickets have a separate key, the only one the relay holds.
+/// An HS256 token of one `kind`: a sign-in code or a viewer session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Token<T> {
     kind: String,
     pub jti: String,
-    /// `None` only for a pod token, which its generation revokes instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exp: Option<i64>,
+    pub exp: i64,
     #[serde(flatten)]
     pub body: T,
-}
-
-pub const POD_TOKEN: &str = "pod";
-pub const TUNNEL_TICKET: &str = "tunnel";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PodClaims {
-    pub ws_id: String,
-    pub generation: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TicketClaims {
-    pub ws_id: String,
-    pub generation: u64,
-    pub pod_addr: String,
-    /// An app workspace's writer session when the ticket was issued; the relay checks it
-    /// is still the live one before connecting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub editor_session: Option<String>,
 }
 
 pub fn sign_token<T: Serialize>(
     secret: &str,
     kind: &str,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: DateTime<Utc>,
     body: T,
 ) -> Result<String, ApiError> {
     let token = Token {
         kind: kind.to_string(),
         jti: Uuid::new_v4().to_string(),
-        exp: expires_at.map(|t| t.timestamp()),
+        exp: expires_at.timestamp(),
         body,
     };
     encode(
@@ -646,11 +623,10 @@ pub fn sign_token<T: Serialize>(
 pub fn verify_token<T: DeserializeOwned>(secret: &str, kind: &str, raw: &str) -> Option<Token<T>> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.leeway = TOKEN_LEEWAY_SECS;
-    validation.required_spec_claims.clear();
     validation.validate_aud = false;
     let key = DecodingKey::from_secret(secret.as_bytes());
     let token = decode::<Token<T>>(raw, &key, &validation).ok()?.claims;
-    (token.kind == kind && (token.exp.is_some() || kind == POD_TOKEN)).then_some(token)
+    (token.kind == kind).then_some(token)
 }
 
 /// Parses `X-Dev-Groups` header entries (`id:name` or `id=name` or bare `id`, comma-separated).
@@ -756,18 +732,6 @@ pub async fn authenticate_request(
         return Err(ApiError::unauthorized("account is disabled"));
     }
     Ok((identity, None))
-}
-
-/// Validates the internal service secret (`X-Internal-Secret`) used between `api` and `tunnel`.
-pub fn verify_internal_secret(headers: &HeaderMap, expected: &str) -> Result<(), ApiError> {
-    let provided = headers
-        .get("x-internal-secret")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::unauthorized("missing X-Internal-Secret header"))?;
-    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-        return Err(ApiError::unauthorized("invalid X-Internal-Secret header"));
-    }
-    Ok(())
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

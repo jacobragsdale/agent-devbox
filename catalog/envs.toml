@@ -1,16 +1,11 @@
-# Static, PR-reviewed catalog of SBU devbox environments.
-# All image references and skill archives MUST be pinned by immutable @sha256 / sha256: digests.
-# PORT: Replace contoso placeholders, digests, directory group GUIDs/OIDs, and egress CIDRs
-#       with real enterprise values before deploying to corporate AKS.
+# Who may build apps, by business unit. Reviewed through pull requests; the API reads it at start.
+# PORT: Replace the contoso placeholders and the directory group IDs with real values.
 
 [[env]]
 id = "fi/python-data"
 sbu = "fi"
-namespace = "adb-sbu-fi"
-name = "Fixed Income Python Data"
-description = "Tier A devbox with Python 3.12, uv, Polars, Pandas, DuckDB, and FI Data API client (zero DB credentials)."
-image = "contoso.azurecr.io/devbox-envs/fi-python@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-packages = ["fi-core", "fi-datasets", "httpx", "polars", "pandas", "duckdb"]
+name = "Fixed Income"
+description = "Small read-only apps for Fixed Income."
 owners = ["fi-platform@contoso.com"]
 
 [env.access]
@@ -22,41 +17,11 @@ required_groups = [
 request_url = "https://access.contoso.internal/request/sg-fi-dev-data"
 request_instructions = "Request membership in sg-fi-dev-data via the Contoso Access Portal (manager approval typically <1 hour)."
 
-[env.data]
-tier = "api"
-classification = "internal_dev"
-read_only = true
-owner = "fi-data-owner@contoso.com"
-attestation = "All members of sg-fi-dev-data are entitled to the read-only FI dev dataset catalog via the FI Data API."
-workload_identity_sa = "adb-fi-data-reader"
-
-[env.skills]
-install = [
-  # PORT: Replace with published agent-plugins archive digests
-  { id = "official/agent-devbox-workspace", digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
-  { id = "fi/fi-datasets", digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
-]
-
-[env.egress]
-internal_pypi = true
-# PORT: Replace with approved FI Data API CIDRs
-allowed_cidrs = ["10.20.40.0/24"]
-
-[env.runtime]
-cpu = "2"
-memory = "4Gi"
-disk_gb = 20
-default_lease_minutes = 120
-max_lease_minutes = 480
-
 [[env]]
 id = "risk/legacy-analytics"
 sbu = "risk"
-namespace = "adb-sbu-risk"
-name = "Risk Legacy Analytics"
-description = "Tier B devbox with Python 3.12, unixODBC runtime, and read-only Risk UAT credentials via External Secrets Operator."
-image = "contoso.azurecr.io/devbox-envs/risk-legacy@sha256:2222222222222222222222222222222222222222222222222222222222222222"
-packages = ["risk-analytics", "pyodbc", "pandas", "sqlalchemy"]
+name = "Risk"
+description = "Small read-only apps for Risk."
 owners = ["risk-platform@contoso.com"]
 
 [env.access]
@@ -68,42 +33,11 @@ required_groups = [
 request_url = "https://access.contoso.internal/request/sg-risk-dev-ro"
 request_instructions = "Request membership in sg-risk-dev-ro with Risk Data Owner approval."
 
-[env.data]
-tier = "service_account"
-classification = "restricted_ro"
-read_only = true
-owner = "risk-data-owner@contoso.com"
-attestation = "All members of sg-risk-uat-ro are entitled to read-only Risk UAT replica access under the risk-uat-ro service account (zero prod write credentials)."
-secret_refs = ["risk-uat-odbc-ro"]
-
-[env.skills]
-install = [
-  # PORT: Replace with published agent-plugins archive digests
-  { id = "official/agent-devbox-workspace", digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
-  { id = "risk/risk-odbc-guide", digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
-]
-
-[env.egress]
-internal_pypi = true
-# PORT: Replace with approved Risk UAT replica DB CIDRs
-allowed_cidrs = ["10.30.50.0/24"]
-
-[env.runtime]
-cpu = "2"
-memory = "4Gi"
-disk_gb = 30
-default_lease_minutes = 120
-max_lease_minutes = 480
-
 [[env]]
 id = "pmo/project-reporting"
 sbu = "pmo"
-namespace = "adb-sbu-pmo"
-name = "Project Reporting Apps"
-description = "Build a read-only dashboard for project reporting: overdue milestones, owners, teams, status tables and charts. Basis UI and FastAPI starter with synthetic project data. No outbound network and no data credentials."
-# Built from examples/apps-dashboard. Holds the frozen pnpm store, uv cache and headless Chromium.
-image = "contoso.azurecr.io/devbox-envs/apps-dashboard@sha256:3333333333333333333333333333333333333333333333333333333333333333"
-packages = ["@basis/ui", "react", "vite", "fastapi", "uvicorn", "pytest"]
+name = "Project Reporting"
+description = "Read-only dashboards for project reporting: overdue milestones, owners, teams, status tables and charts, on synthetic project data."
 owners = ["pmo-platform@contoso.com"]
 
 [env.access]
@@ -114,30 +48,3 @@ required_groups = [
 ]
 request_url = "https://access.contoso.internal/request/sg-pmo-app-builders"
 request_instructions = "Request membership in sg-pmo-app-builders with your manager's approval."
-
-[env.data]
-tier = "api"
-classification = "synthetic"
-read_only = true
-owner = "pmo-data-owner@contoso.com"
-attestation = "Synthetic project data generated in code. The SBU lead must approve any real data source before it is added."
-
-[env.skills]
-install = [
-  # PORT: Replace with published agent-plugins archive digests
-  { id = "official/agent-devbox-workspace", digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
-]
-
-[env.egress]
-# Dependencies are frozen and pre-staged in the image, so the workspace needs no package index.
-internal_pypi = false
-allowed_cidrs = []
-
-[env.runtime]
-# Measured with scripts/workspace-resource-test.sh: Vite, FastAPI, the checks and one Chromium
-# screenshot peak near 870 MiB of process memory at 1 CPU. See docs/app-template.md.
-cpu = "1"
-memory = "2Gi"
-disk_gb = 10
-default_lease_minutes = 120
-max_lease_minutes = 480

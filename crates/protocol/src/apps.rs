@@ -1,6 +1,5 @@
 //! Wire types for managed applications: the app record, saves, releases,
-//! access, confirmations, the deployer and gateway contracts, and the bounded
-//! tool protocol spoken between the desktop MCP adapter and the in-pod helper.
+//! access, confirmations, and the deployer and gateway contracts.
 //!
 //! PostgreSQL and the per-target deployer are the only enforcement points.
 //! GitHub stores source and runs builds; nothing here relies on a GitHub-side
@@ -10,15 +9,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::api::WorkspaceView;
-
 /// Routes added for managed applications. `{app}` accepts the immutable app ID or the slug.
 pub mod app_routes {
-    // Builder-facing (same authentication as the workspace routes).
+    // Builder-facing: the signed-in owner.
     pub const APPS: &str = "/api/v1/apps";
     pub const APP: &str = "/api/v1/apps/{app}";
-    pub const APP_OPEN: &str = "/api/v1/apps/{app}/open";
-    pub const APP_STOP: &str = "/api/v1/apps/{app}/stop";
+    pub const APP_SOURCE: &str = "/api/v1/apps/{app}/source";
+    pub const APP_SAVE: &str = "/api/v1/apps/{app}/save";
     pub const APP_HISTORY: &str = "/api/v1/apps/{app}/history";
     pub const APP_RESTORE: &str = "/api/v1/apps/{app}/restore";
     pub const APP_RELEASES: &str = "/api/v1/apps/{app}/releases";
@@ -33,14 +30,7 @@ pub mod app_routes {
     pub const ADMIN_APPS: &str = "/api/v1/admin/apps";
     pub const ADMIN_APP_PAUSE: &str = "/api/v1/admin/apps/{app}/pause";
     pub const ADMIN_APP_RESUME: &str = "/api/v1/admin/apps/{app}/resume";
-    pub const ADMIN_HELD: &str = "/api/v1/admin/held";
-    pub const ADMIN_HELD_RELEASE: &str = "/api/v1/admin/held/{workspace_id}/release";
     pub const ADMIN_RECONCILE: &str = "/api/v1/admin/reconcile";
-
-    // In-pod helper (workspace token).
-    pub const POD_APP: &str = "/api/v1/pod/app";
-    pub const POD_APP_SOURCE: &str = "/api/v1/pod/app/source";
-    pub const POD_APP_SAVE: &str = "/api/v1/pod/app/save";
 
     // Per-target deployer (deployer token). `{target}` is `dev` or `prod`.
     pub const DEPLOYER_DESIRED: &str = "/deployer/v1/{target}/desired";
@@ -67,20 +57,10 @@ pub mod reasons {
     pub const DEPENDENCIES_FROZEN: &str = "dependencies_frozen";
     pub const SAVE_PARENT_MISMATCH: &str = "save_parent_mismatch";
     pub const SAVE_TOO_LARGE: &str = "save_too_large";
-    pub const WRITER_SESSION_ACTIVE: &str = "writer_session_active";
-    pub const WRITER_SESSION_REPLACED: &str = "writer_session_replaced";
-    pub const WORKSPACE_HELD: &str = "workspace_held";
-    pub const WORKSPACE_DIRTY: &str = "workspace_dirty";
     pub const APP_PAUSED: &str = "app_paused";
     pub const BUILD_NOT_READY: &str = "build_not_ready";
     pub const BUILD_FAILED: &str = "build_failed";
-    pub const CONFIRMATION_PENDING: &str = "confirmation_pending";
-    pub const APPROVAL_REQUIRED: &str = "approval_required";
     pub const NOT_REVIEWED: &str = "not_reviewed";
-    pub const STALE_REVISION: &str = "stale_revision";
-    pub const REVISION_MISMATCH: &str = "revision_mismatch";
-    pub const PATH_OUTSIDE_PROJECT: &str = "path_outside_project";
-    pub const READ_ONLY_PILOT: &str = "read_only_pilot";
     /// The database was restored from a backup and `admin reconcile` has not run yet.
     pub const RESTORE_PENDING: &str = "restore_pending";
     /// A restore is reconciled only against what the deployers run now.
@@ -101,23 +81,17 @@ pub mod reasons {
     pub const FILE_FROZEN: &str = "frozen_file_changed";
 }
 
-/// Limits enforced on a save. The helper pre-checks them; the server enforces them.
+/// Limits the server enforces on a save, and how long things last.
 pub mod limits {
     pub const MAX_SAVE_FILES: usize = 600;
     pub const MAX_SAVE_FILE_BYTES: usize = 512 * 1024;
     pub const MAX_SAVE_TOTAL_BYTES: usize = 12 * 1024 * 1024;
-    /// One tool response never exceeds this many bytes of text.
-    pub const MAX_TOOL_TEXT_BYTES: usize = 48 * 1024;
-    /// A screenshot is re-encoded or downscaled until it fits.
-    pub const MAX_SCREENSHOT_BYTES: usize = 900 * 1024;
     pub const REVIEW_TTL_HOURS: i64 = 72;
     pub const CONFIRMATION_TTL_MINUTES: i64 = 15;
-    pub const EDITOR_SESSION_TTL_MINUTES: i64 = 30;
-    pub const HELD_VOLUME_DAYS: i64 = 14;
 }
 
-/// Directory names that are never part of a saved project, at any depth. The helper skips
-/// them when it collects a save and the server refuses them.
+/// Directory names that are never part of a saved project, at any depth. The server refuses
+/// them; a client skips them when it collects a save.
 pub const SAVE_IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -137,13 +111,6 @@ pub const SAVE_IGNORED_DIRS: &[&str] = &[
 
 /// Project brief kept in every app repository and shown in `app status`.
 pub const PROJECT_BRIEF_PATH: &str = "PROJECT.md";
-/// Project settings read by the helper (preview and check commands).
-pub const PROJECT_CONFIG_PATH: &str = "devbox.toml";
-/// Root of the project inside a workspace.
-pub const PROJECT_ROOT: &str = "/work/repo";
-/// Helper state (base commit, preview log). Never saved.
-pub const PROJECT_STATE_DIR: &str = "/work/.adb";
-
 /// Draft saves advance this branch. `main` moves only when a release reaches production.
 pub const DRAFT_BRANCH: &str = "draft";
 pub const RELEASED_BRANCH: &str = "main";
@@ -243,17 +210,6 @@ pub struct AppListResponse {
     pub apps: Vec<AppSummary>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiskState {
-    /// The disk matched the saved draft when it was last reported.
-    Clean,
-    /// The helper reported edits that are not in the saved draft.
-    Dirty,
-    /// The workspace stopped without reporting (lease expiry, revocation, crash).
-    Unknown,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftView {
     pub commit: String,
@@ -264,47 +220,11 @@ pub struct DraftView {
     pub ahead_of_latest_release: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldVolumeView {
-    pub workspace_id: String,
-    pub app_id: String,
-    pub owner_upn: String,
-    pub reason: String,
-    pub disk_state: DiskState,
-    pub held_at: DateTime<Utc>,
-    /// The disk is disposed of after this time unless an administrator acts.
-    pub held_until: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorSession {
-    /// The secret that proves a client holds the session. Only the answer to the `open`
-    /// that issued or renewed it carries one. Status uses [`EditorSessionHolder`].
-    pub id: String,
-    pub holder_upn: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-/// Who holds the writer session, without the secret that proves it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorSessionHolder {
-    pub holder_upn: String,
-    pub expires_at: DateTime<Utc>,
-}
-
 /// Everything a fresh chat needs to resume an app without history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatus {
     pub app: AppSummary,
     pub draft: DraftView,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<WorkspaceView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disk_state: Option<DiskState>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub editor_session: Option<EditorSessionHolder>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub held: Vec<HeldVolumeView>,
     /// The release currently requested in production, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<ReleaseView>,
@@ -321,28 +241,6 @@ pub struct AppStatus {
     pub summary: String,
     /// The single most useful next command or question.
     pub next_action: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppOpenRequest {
-    /// The writer session this chat already holds, to renew it. Two chats of the same
-    /// person are different writers: without this or `take_over`, an app that has a live
-    /// session answers `writer_session_active`.
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// Replace another chat's writer session. The old session's SSH connections are cut first.
-    #[serde(default)]
-    pub take_over: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppOpenResponse {
-    pub app: AppSummary,
-    pub workspace: WorkspaceView,
-    pub editor_session: EditorSession,
-    /// True when a new disk was created and will be filled from the saved draft.
-    pub workspace_created: bool,
-    pub draft_commit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,8 +270,6 @@ pub struct AppRestoreRequest {
 pub struct AppRestoreResponse {
     pub draft: DraftView,
     pub restored_from: String,
-    /// True when a workspace disk exists and must run `sync` to show the restored draft.
-    pub workspace_sync_required: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -397,10 +293,10 @@ pub struct SaveRequest {
     pub request_id: String,
     #[serde(default)]
     pub message: Option<String>,
-    /// The draft commit this workspace was hydrated from or last saved as.
+    /// The draft commit these files were read from or last saved as.
     pub expected_parent: String,
     pub files: Vec<SourceFile>,
-    /// Entries on the disk that are not sent, with why: a file over the size limit, a link,
+    /// Entries in the folder that are not sent, with why: a file over the size limit, a link,
     /// a special file or a name that is not a project path. The server returns each as
     /// rejected and keeps what the draft has at or below that path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -412,7 +308,7 @@ pub struct SaveRequest {
 pub enum SaveStatus {
     /// Every file was saved.
     Saved,
-    /// The named files were refused and the rest was saved. The workspace stays dirty.
+    /// The named files were refused and the rest was saved.
     SavedPartial,
     /// The tree equals the draft head. No commit was made.
     Unchanged,
@@ -440,28 +336,12 @@ pub struct SaveResponse {
     pub rejected: Vec<RejectedFile>,
 }
 
-/// A saved tree sent to a workspace to fill an empty disk or to sync after a restore.
+/// A saved project tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSnapshot {
     pub commit: String,
     pub tree_digest: String,
     pub files: Vec<SourceFile>,
-}
-
-/// What the helper needs to know about the app its workspace belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PodAppContext {
-    pub app_id: String,
-    pub slug: String,
-    pub name: String,
-    pub template: String,
-    pub template_version: String,
-    pub draft_commit: String,
-    pub draft_tree_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft_saved_at: Option<DateTime<Utc>>,
-    /// Frozen dependency files and the SHA-256 (hex) each must keep.
-    pub frozen_files: Vec<FrozenFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,15 +350,14 @@ pub struct FrozenFile {
     pub sha256: String,
 }
 
-/// Sent with a helper-initiated stop so the server knows whether the disk is safe to recycle.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PodStopRequest {
-    /// `tree_digest` of the project files at the moment of the stop.
-    #[serde(default)]
-    pub tree_digest: Option<String>,
+/// Longest slug: it is also a DNS label, with a release suffix added on review addresses.
+pub const MAX_APP_SLUG_LEN: usize = 32;
+
+pub fn is_valid_app_slug(slug: &str) -> bool {
+    slug.len() <= MAX_APP_SLUG_LEN && crate::catalog::is_valid_slug(slug)
 }
 
-/// Canonical digest of a project tree, shared by the helper and the server.
+/// Canonical digest of a project tree.
 ///
 /// `entries` are `(path, executable, sha256_hex_of_content)`. The digest is the SHA-256 of
 /// the entries sorted by path, one line each: `<100755|100644> <sha256> <path>\n`.
@@ -760,7 +639,6 @@ pub struct AdminAppRow {
     pub live: Option<ReleaseView>,
     pub reviews: u32,
     pub prod_grants: u32,
-    pub held_volumes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -770,30 +648,6 @@ pub struct AdminAppListResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminPauseRequest {
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldListResponse {
-    pub held: Vec<HeldVolumeView>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HeldAction {
-    /// Delete the disk now. The unsaved work is lost.
-    Discard,
-    /// Keep the disk for `days` more.
-    Extend,
-    /// Hand the disk back to its owner as a stopped workspace.
-    Return,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldReleaseRequest {
-    pub action: HeldAction,
-    #[serde(default)]
-    pub days: Option<u32>,
     pub reason: String,
 }
 
@@ -967,283 +821,6 @@ pub struct ObservedAck {
     pub stale: u32,
 }
 
-// ---------------------------------------------------------------------------
-// Tool protocol (desktop adapter <-> in-pod helper)
-// ---------------------------------------------------------------------------
-//
-// The adapter starts `workspace-ctl tool-server` once over the managed SSH connection and
-// keeps it. Each side writes one JSON object per line. The helper answers every request
-// with exactly one `ToolReply` carrying the same `id`, in any order. Stdout carries nothing
-// but replies. Every path is relative to the project root, `/work/repo`.
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolRequest {
-    pub id: u64,
-    #[serde(flatten)]
-    pub op: ToolOp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum ToolOp {
-    /// Protocol handshake. The helper replies with `ToolResult::Hello`.
-    Hello,
-    Read {
-        path: String,
-        /// 1-based first line. Defaults to 1.
-        #[serde(default)]
-        offset: Option<u32>,
-        /// Maximum lines. Defaults to 400.
-        #[serde(default)]
-        limit: Option<u32>,
-    },
-    /// Create or replace a whole file.
-    Write {
-        path: String,
-        content: String,
-        /// Revision the caller last read. `None` means the file must not exist.
-        #[serde(default)]
-        expected_revision: Option<String>,
-    },
-    /// Replace exact text in a file.
-    Edit {
-        path: String,
-        expected_revision: String,
-        edits: Vec<TextEdit>,
-    },
-    Delete {
-        path: String,
-        expected_revision: String,
-    },
-    List {
-        /// Directory relative to the project root. Empty means the root.
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        depth: Option<u32>,
-    },
-    Search {
-        /// Regular expression.
-        pattern: String,
-        /// Optional glob limiting which files are searched.
-        #[serde(default)]
-        glob: Option<String>,
-        #[serde(default)]
-        max_results: Option<u32>,
-    },
-    /// Run a shell command in the project. Output is the bounded tail.
-    Run {
-        command: String,
-        /// Directory relative to the project root.
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        timeout_secs: Option<u32>,
-    },
-    /// Stop a running `Run` by its request ID.
-    Cancel {
-        target: u64,
-    },
-    Preview {
-        action: PreviewAction,
-    },
-    Screenshot {
-        /// Path on the preview, such as `/` or `/milestones?team=ops`.
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        width: Option<u32>,
-        #[serde(default)]
-        height: Option<u32>,
-    },
-    /// Run the template's checks (types, tests, frozen dependencies).
-    Check,
-    /// Save the project as a draft checkpoint.
-    Save {
-        request_id: String,
-        #[serde(default)]
-        message: Option<String>,
-    },
-    /// Replace the project files with the saved draft. Refused while dirty unless `force`.
-    Sync {
-        #[serde(default)]
-        force: bool,
-    },
-    /// Report base commit and whether the disk differs from it.
-    Status,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextEdit {
-    pub old: String,
-    pub new: String,
-    /// Replace every occurrence. Otherwise `old` must occur exactly once.
-    #[serde(default)]
-    pub replace_all: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreviewAction {
-    Start,
-    Status,
-    Stop,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolReply {
-    pub id: u64,
-    #[serde(flatten)]
-    pub outcome: ToolOutcome,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ToolOutcome {
-    Ok { ok: bool, result: Box<ToolResult> },
-    Err { ok: bool, error: ToolError },
-}
-
-impl ToolOutcome {
-    pub fn ok(result: ToolResult) -> Self {
-        Self::Ok {
-            ok: true,
-            result: Box::new(result),
-        }
-    }
-
-    pub fn err(reason: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::Err {
-            ok: false,
-            error: ToolError {
-                reason: reason.into(),
-                message: message.into(),
-                hint: None,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolError {
-    /// `not_found`, `invalid_input`, `timeout`, `cancelled`, `internal`, or a `reasons::*` value.
-    pub reason: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolResult {
-    Hello {
-        protocol: u32,
-        app_id: String,
-        base_commit: String,
-        project_root: String,
-        preview_port: u16,
-    },
-    File {
-        path: String,
-        content: String,
-        /// `sha256:<hex>` of the whole file. Pass it back as `expected_revision`.
-        revision: String,
-        total_lines: u32,
-        first_line: u32,
-        truncated: bool,
-    },
-    Written {
-        path: String,
-        revision: String,
-        #[serde(default)]
-        replacements: u32,
-    },
-    Deleted {
-        path: String,
-    },
-    Listing {
-        entries: Vec<ListEntry>,
-        truncated: bool,
-    },
-    Matches {
-        matches: Vec<SearchMatch>,
-        truncated: bool,
-    },
-    Ran {
-        exit_code: i32,
-        /// Bounded tail of stdout then stderr.
-        stdout: String,
-        stderr: String,
-        truncated: bool,
-        duration_ms: u64,
-    },
-    Cancelled {
-        target: u64,
-    },
-    Preview {
-        running: bool,
-        healthy: bool,
-        port: u16,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        log_tail: String,
-    },
-    Screenshot {
-        mime: String,
-        data_b64: String,
-        width: u32,
-        height: u32,
-        /// Console errors and failed requests seen while the page loaded.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        page_errors: Vec<String>,
-    },
-    Checked {
-        passed: bool,
-        checks: Vec<CheckResult>,
-    },
-    Saved(SaveResponse),
-    Synced {
-        commit: String,
-        files: u32,
-    },
-    Status {
-        app_id: String,
-        base_commit: String,
-        dirty: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        changed: Vec<String>,
-        tree_digest: String,
-        /// The saved draft moved on since this disk was based on `base_commit`.
-        #[serde(default)]
-        behind: bool,
-        /// The saved draft's head, when the helper could reach the API.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        draft_commit: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListEntry {
-    pub path: String,
-    pub dir: bool,
-    #[serde(default)]
-    pub bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchMatch {
-    pub path: String,
-    pub line: u32,
-    pub text: String,
-}
-
-pub const TOOL_PROTOCOL_VERSION: u32 = 1;
-/// Port the template's dev server listens on inside the workspace.
-pub const PREVIEW_PORT: u16 = 5173;
-/// Environment variable that carries the writer session to `ssh-proxy`.
-pub const EDITOR_SESSION_ENV: &str = "AGENT_DEVBOX_EDITOR_SESSION";
-/// Header the CLI sends on the tunnel-ticket request for an app workspace.
-pub const EDITOR_SESSION_HEADER: &str = "x-adb-editor-session";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,44 +858,6 @@ mod tests {
         ] {
             assert!(!is_valid_project_path(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn tool_request_and_reply_round_trip_as_single_lines() {
-        let req = ToolRequest {
-            id: 7,
-            op: ToolOp::Edit {
-                path: "frontend/src/App.tsx".into(),
-                expected_revision: "sha256:ab".into(),
-                edits: vec![TextEdit {
-                    old: "a\r\nb".into(),
-                    new: "c".into(),
-                    replace_all: false,
-                }],
-            },
-        };
-        let line = serde_json::to_string(&req).unwrap();
-        assert!(!line.contains('\n'));
-        assert_eq!(serde_json::from_str::<ToolRequest>(&line).unwrap(), req);
-        assert!(line.contains("\"op\":\"edit\""));
-
-        let reply = ToolReply {
-            id: 7,
-            outcome: ToolOutcome::ok(ToolResult::Written {
-                path: "frontend/src/App.tsx".into(),
-                revision: "sha256:cd".into(),
-                replacements: 1,
-            }),
-        };
-        let line = serde_json::to_string(&reply).unwrap();
-        assert_eq!(serde_json::from_str::<ToolReply>(&line).unwrap(), reply);
-
-        let err = ToolReply {
-            id: 8,
-            outcome: ToolOutcome::err(reasons::REVISION_MISMATCH, "file changed"),
-        };
-        let line = serde_json::to_string(&err).unwrap();
-        assert_eq!(serde_json::from_str::<ToolReply>(&line).unwrap(), err);
     }
 
     #[test]

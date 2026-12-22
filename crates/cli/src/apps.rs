@@ -1,20 +1,17 @@
 //! CLI verbs for managed apps: `app`, `deploy`, `release`, `access`, `confirm`, `admin`.
 //!
-//! Editing (files, commands, preview, checks, saves) needs a live workspace session, which
-//! only the MCP server holds; these verbs use the management API alone. Nothing here can
-//! confirm a release, rollback or grant. Those return the page where the owner (and, for a
-//! new audience, an approver) confirms in a browser.
+//! Nothing here can confirm a release, rollback or grant. Those return the page where the
+//! owner (and, for a new audience, an approver) confirms in a browser.
 
 use agent_devbox_protocol::{
     AccessChangeResponse, AccessScope, ConfirmationRequired, ConfirmationView, ExitCode,
-    HeldAction, ReleaseView,
+    ReleaseView,
 };
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::args::{
-    AccessCommand, AdminCommand, AppCommand, ConfirmCommand, DeployCommand, HeldActionArg,
-    ReleaseCommand,
+    AccessCommand, AdminCommand, AppCommand, ConfirmCommand, DeployCommand, ReleaseCommand,
 };
 use crate::commands::{Ctx, Said};
 use crate::error::CliResult;
@@ -71,10 +68,7 @@ pub async fn cmd_app(ctx: &Ctx<'_>, command: AppCommand) -> CliResult<ExitCode> 
                 let made = if r.created { "created" } else { "already exists:" };
                 (
                     format!("{made} {} ({}, slug {})", r.app.name, r.app.id, r.app.slug),
-                    Some(format!(
-                        "ask your agent to open {} for editing (app_open)",
-                        r.app.slug
-                    )),
+                    Some(format!("agent-devbox app status {}", r.app.slug)),
                 )
             })
             .await
@@ -117,20 +111,6 @@ pub async fn cmd_app(ctx: &Ctx<'_>, command: AppCommand) -> CliResult<ExitCode> 
                     }
                 ),
             ];
-            if let Some(ws) = &s.workspace {
-                lines.push(format!("workspace: {}", wire(&ws.status)));
-            }
-            if let Some(disk) = s.disk_state {
-                lines.push(format!("disk: {}", wire(&disk)));
-            }
-            for held in &s.held {
-                lines.push(format!(
-                    "held disk {} until {}: {}",
-                    held.workspace_id,
-                    held.held_until.to_rfc3339(),
-                    held.reason
-                ));
-            }
             if let Some(live) = &s.live {
                 lines.push(format!(
                     "production: release {}{}",
@@ -193,27 +173,13 @@ pub async fn cmd_app(ctx: &Ctx<'_>, command: AppCommand) -> CliResult<ExitCode> 
             request_id,
         } => {
             ctx.change(ops::app_restore(&app, commit, request_id)?, |r| {
-                let next = if r.workspace_sync_required {
-                    "the open workspace still has the old files; ask your agent to run `sync`"
-                } else {
-                    "ask your agent to open the app (app_open)"
-                };
                 (
                     format!(
                         "draft restored from {}; new draft {}",
                         short(&r.restored_from),
                         short(&r.draft.commit)
                     ),
-                    Some(next.into()),
-                )
-            })
-            .await
-        }
-        AppCommand::Stop { app } => {
-            ctx.change(ops::app_stop(&app, None)?, |_| {
-                (
-                    format!("stopped {app}; its disk is kept, with any unsaved work"),
-                    Some("app_open in a chat resumes it".into()),
+                    Some(format!("agent-devbox deploy dev {app}")),
                 )
             })
             .await
@@ -468,16 +434,18 @@ pub async fn cmd_admin(ctx: &Ctx<'_>, command: AdminCommand) -> CliResult<ExitCo
                 .iter()
                 .map(|r| {
                     format!(
-                        "{}  {}  {}  owner {}  repo {}  live {}  reviews {}  prod grants {}  held {}",
+                        "{}  {}  {}  owner {}  repo {}  live {}  reviews {}  prod grants {}",
                         r.app.id,
                         r.app.slug,
                         wire(&r.app.state),
                         r.app.owner_upn,
                         r.repo_full_name,
-                        r.live.as_ref().map(|l| l.number.to_string()).unwrap_or_else(|| "-".into()),
+                        r.live
+                            .as_ref()
+                            .map(|l| l.number.to_string())
+                            .unwrap_or_else(|| "-".into()),
                         r.reviews,
-                        r.prod_grants,
-                        r.held_volumes
+                        r.prod_grants
                     )
                 })
                 .collect::<Vec<_>>()
@@ -493,43 +461,8 @@ pub async fn cmd_admin(ctx: &Ctx<'_>, command: AdminCommand) -> CliResult<ExitCo
             .await
         }
         AdminCommand::Resume { app } => {
-            ctx.change(ops::admin_resume(&app)?, |_| (format!("resumed {app}"), None))
-                .await
-        }
-        AdminCommand::Held => ctx.show(&ctx.client.admin_held().await?, |l| {
-            if l.held.is_empty() {
-                return "no held disks".into();
-            }
-            l.held
-                .iter()
-                .map(|h| {
-                    format!(
-                        "{}  app {}  owner {}  {}  until {}  {}",
-                        h.workspace_id,
-                        h.app_id,
-                        h.owner_upn,
-                        wire(&h.disk_state),
-                        h.held_until.to_rfc3339(),
-                        h.reason
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }),
-        AdminCommand::HeldRelease {
-            workspace_id,
-            action,
-            days,
-            reason,
-        } => {
-            let action = match action {
-                HeldActionArg::Discard => HeldAction::Discard,
-                HeldActionArg::Extend => HeldAction::Extend,
-                HeldActionArg::Return => HeldAction::Return,
-            };
-            let change = ops::admin_held_release(&workspace_id, action, days, reason)?;
-            ctx.change(change, |_| {
-                (format!("{workspace_id}: {} done", wire(&action)), None)
+            ctx.change(ops::admin_resume(&app)?, |_| {
+                (format!("resumed {app}"), None)
             })
             .await
         }

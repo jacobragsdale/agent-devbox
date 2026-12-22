@@ -1,19 +1,15 @@
 //! HTTP handlers for managed applications.
 //!
-//! Builder routes use the same authentication as the workspace routes. Only an app's
-//! owner can see or act on it here; anyone else gets `not_found`, so app IDs and slugs do
-//! not leak. Pod routes use the workspace token.
+//! Only an app's owner can see or act on it here; anyone else gets `not_found`, so app IDs
+//! and slugs do not leak.
 
 use agent_devbox_protocol::{
-    app_routes, is_valid_slug, is_valid_workspace_name, reasons, AppCreateRequest,
-    AppCreateResponse, AppHistoryResponse, AppListResponse, AppOpenRequest, AppOpenResponse,
-    AppRestoreRequest, AppRestoreResponse, AppState, AppStatus, CheckpointView, HeldListResponse,
-    HeldReleaseRequest, PodAppContext, PodStopRequest, SaveRequest, SaveResponse, SourceFile,
-    SourceSnapshot, WorkspaceDesiredState, WorkspaceView, DRAFT_BRANCH,
+    app_routes, is_valid_app_slug, AppCreateRequest, AppCreateResponse, AppHistoryResponse,
+    AppListResponse, AppRestoreRequest, AppRestoreResponse, AppState, AppStatus, CheckpointView,
+    SaveRequest, SaveResponse, SourceFile, SourceSnapshot, DRAFT_BRANCH, MAX_APP_SLUG_LEN,
 };
 use agent_devbox_source::{CommitSpec, ProvisionRepo, RefAdvance, Signature, TreeSource};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -21,31 +17,24 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::api_routes::{
-    bring_up_workspace, check_env_access_or_err, map_store_err, require_pod_workspace, ApiState,
-};
-use crate::apps::disks::{held_view, release_held, stop_from_pod};
+use crate::api_routes::{check_env_access_or_err, ApiState};
 use crate::apps::overview::{app_summary, build_app_status, release_overview};
 use crate::apps::save::{
-    digest_of_files, frozen_files_for_app, in_draft_history, process_failpoint, read_commit_files,
-    recover_app_operations, restore_app, save_for_workspace,
-};
-use crate::apps::session::{
-    clear_writer_session, extend_for_activity, issued_for, new_session_id, presented_session,
-    require_live_session, same_session, session_expiry,
+    digest_of_files, in_draft_history, process_failpoint, read_commit_files,
+    recover_app_operations, restore_app, save_app,
 };
 use crate::apps::store::{
-    op_kinds, slug_reservation_key, AppRecord, EditorSessionRecord, NewOperation, OperationRecord,
+    new_app_id, op_kinds, slug_reservation_key, AppRecord, NewOperation, OperationRecord,
     DATA_MODE_SYNTHETIC,
 };
 use crate::apps::templates::{TemplateVars, DEFAULT_TEMPLATE};
 use crate::apps::{
-    app_store_err, decode_json, error_from_json, now_seconds, source_err, validate_request_id,
-    OperationState,
+    app_store_err, decode_json, ensure_owner_env_access, error_from_json, now_seconds, source_err,
+    validate_request_id, OperationState,
 };
 use crate::auth::CallerIdentity;
 use crate::error::{ok_json, ApiError, ApiResult};
-use crate::store::{generate_workspace_id, StoreError};
+use crate::store::StoreError;
 
 /// A save carries up to `MAX_SAVE_TOTAL_BYTES` of file content, base64-encoded in JSON.
 const SAVE_BODY_LIMIT: usize = 24 * 1024 * 1024;
@@ -53,9 +42,6 @@ const MAX_NAME_CHARS: usize = 80;
 const MAX_PURPOSE_CHARS: usize = 500;
 const DEFAULT_HISTORY: usize = 50;
 const MAX_HISTORY: usize = 200;
-/// Workspace names are at most 32 characters and an app's workspace is named after its
-/// slug, so slugs are held to the same limit.
-const MAX_SLUG_LEN: usize = 32;
 
 /// Builder routes. Registered before the authentication layer.
 pub fn user_routes(router: Router<ApiState>) -> Router<ApiState> {
@@ -70,26 +56,13 @@ pub fn user_routes(router: Router<ApiState>) -> Router<ApiState> {
             get(list_apps_handler).post(create_app_handler),
         )
         .route(app_routes::APP, get(app_status_handler))
-        .route(app_routes::APP_OPEN, post(app_open_handler))
-        .route(app_routes::APP_STOP, post(app_stop_handler))
+        .route(app_routes::APP_SOURCE, get(app_source_handler))
+        .route(
+            app_routes::APP_SAVE,
+            post(app_save_handler).layer(DefaultBodyLimit::max(SAVE_BODY_LIMIT)),
+        )
         .route(app_routes::APP_HISTORY, get(app_history_handler))
         .route(app_routes::APP_RESTORE, post(app_restore_handler))
-        .route(app_routes::ADMIN_HELD, get(admin_held_list_handler))
-        .route(
-            app_routes::ADMIN_HELD_RELEASE,
-            post(admin_held_release_handler),
-        )
-}
-
-/// In-pod helper routes (workspace token). Registered after the authentication layer.
-pub fn pod_routes(router: Router<ApiState>) -> Router<ApiState> {
-    router
-        .route(app_routes::POD_APP, get(pod_app_handler))
-        .route(app_routes::POD_APP_SOURCE, get(pod_app_source_handler))
-        .route(
-            app_routes::POD_APP_SAVE,
-            post(pod_app_save_handler).layer(DefaultBodyLimit::max(SAVE_BODY_LIMIT)),
-        )
 }
 
 fn app_not_found(key: &str) -> ApiError {
@@ -153,10 +126,6 @@ fn validate_text(
     Ok(())
 }
 
-fn valid_app_slug(slug: &str) -> bool {
-    is_valid_slug(slug) && is_valid_workspace_name(slug) && slug.len() <= MAX_SLUG_LEN
-}
-
 /// A slug derived from a name: lowercase ASCII letters and digits joined by single
 /// hyphens, at most 32 characters.
 pub fn derive_slug(name: &str) -> String {
@@ -169,7 +138,7 @@ pub fn derive_slug(name: &str) -> String {
             out.push('-');
         }
     }
-    let mut out: String = out.chars().take(MAX_SLUG_LEN).collect();
+    let mut out: String = out.chars().take(MAX_APP_SLUG_LEN).collect();
     while out.ends_with('-') {
         out.pop();
     }
@@ -185,7 +154,7 @@ fn slug_candidate(base: &str, n: usize) -> String {
         return base.to_string();
     }
     let suffix = format!("-{n}");
-    let keep = MAX_SLUG_LEN - suffix.len();
+    let keep = MAX_APP_SLUG_LEN - suffix.len();
     let head: String = base.chars().take(keep).collect();
     format!("{}{suffix}", head.trim_end_matches('-'))
 }
@@ -231,7 +200,6 @@ pub async fn create_app(
             .record_audit(
                 &caller.principal_id,
                 &caller.upn,
-                None,
                 "app.create",
                 false,
                 json!({ "env_id": env.id, "name": name, "reason": err.message }),
@@ -259,9 +227,9 @@ pub async fn create_app(
 
     let explicit = req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if let Some(slug) = explicit {
-        if !valid_app_slug(slug) {
+        if !is_valid_app_slug(slug) {
             return Err(ApiError::invalid_input(format!(
-                "invalid slug `{slug}` (use 1-{MAX_SLUG_LEN} lowercase letters, digits or hyphens)"
+                "invalid slug `{slug}` (use 1-{MAX_APP_SLUG_LEN} lowercase letters, digits or hyphens)"
             )));
         }
     }
@@ -270,7 +238,7 @@ pub async fn create_app(
         .unwrap_or_else(|| derive_slug(name));
     let attempts = if explicit.is_some() { 1 } else { 50 };
 
-    let app_id = generate_workspace_id();
+    let app_id = new_app_id();
     let timestamp = now_seconds();
     for n in 1..=attempts {
         let slug = slug_candidate(&base, n);
@@ -470,7 +438,6 @@ async fn resume_create(
             saved_at: input.timestamp,
             message: Some(message),
         },
-        editor_session: None,
         access_revision: 0,
         dev_revision: 0,
         prod_revision: 0,
@@ -490,7 +457,6 @@ async fn resume_create(
         .record_audit(
             &caller.principal_id,
             &caller.upn,
-            None,
             "app.create",
             true,
             json!({ "app_id": app.id, "slug": app.slug, "repo_id": app.repo_id, "template": app.template, "template_version": app.template_version }),
@@ -595,265 +561,13 @@ async fn app_restore_handler(
     Json(req): Json<AppRestoreRequest>,
 ) -> ApiResult<AppRestoreResponse> {
     let app = load_owned_app(&state, &caller, &key).await?;
-    let env = state
-        .catalog
-        .get(&app.env_id)
-        .ok_or_else(|| ApiError::not_found("the app's environment is no longer in the catalog"))?;
-    check_env_access_or_err(&state, &caller, env).await?;
+    ensure_owner_env_access(&state, &caller, &app).await?;
     ok_json(restore_app(&state, &caller, app, req).await?)
 }
 
 // ---------------------------------------------------------------------------------------
-// Open and stop
+// Read and save the project
 // ---------------------------------------------------------------------------------------
-
-async fn app_open_handler(
-    State(state): State<ApiState>,
-    axum::Extension(caller): axum::Extension<CallerIdentity>,
-    Path(key): Path<String>,
-    body: Option<Json<AppOpenRequest>>,
-) -> ApiResult<AppOpenResponse> {
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    ok_json(open_app(&state, &caller, &key, req).await?)
-}
-
-/// `replaced`: the caller presented a session this server issued for the app, which is no
-/// longer the live one, so its chat was taken over (as the tunnel ticket check answers).
-fn session_active(app: &AppRecord, session: &EditorSessionRecord, replaced: bool) -> ApiError {
-    let reason = if replaced {
-        reasons::WRITER_SESSION_REPLACED
-    } else {
-        reasons::WRITER_SESSION_ACTIVE
-    };
-    ApiError::conflict(format!(
-        "another chat is editing `{}` until {}",
-        app.slug,
-        session.expires_at.format("%H:%M UTC")
-    ))
-    .with_hint("Ask whether to take over; taking over disconnects the other chat.")
-    .with_details(json!({
-        "reason": reason,
-        "app_id": app.id,
-        "holder_upn": session.holder_upn,
-        "expires_at": session.expires_at,
-    }))
-}
-
-/// `POST /api/v1/apps/{app}/open`: takes or renews the writer session and makes sure the
-/// app's workspace is running.
-pub async fn open_app(
-    state: &ApiState,
-    caller: &CallerIdentity,
-    key: &str,
-    req: AppOpenRequest,
-) -> Result<AppOpenResponse, ApiError> {
-    let app = load_owned_app(state, caller, key).await?;
-    let app = recover_app_operations(state, app).await?;
-    let env = state
-        .catalog
-        .get(&app.env_id)
-        .ok_or_else(|| ApiError::not_found("the app's environment is no longer in the catalog"))?;
-    if let Err(err) = check_env_access_or_err(state, caller, env).await {
-        state
-            .record_audit(
-                &caller.principal_id,
-                &caller.upn,
-                None,
-                "app.open",
-                false,
-                json!({ "app_id": app.id, "reason": err.message }),
-            )
-            .await;
-        return Err(err);
-    }
-
-    let now = Utc::now();
-    let stored = app.editor_session.clone();
-    let live = stored.as_ref().filter(|s| s.is_live(now));
-    let presented = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let renewing = matches!((live, presented), (Some(s), Some(p)) if same_session(&s.id, p));
-    if let Some(session) = live {
-        if !renewing && !req.take_over {
-            let replaced = presented.is_some_and(|p| issued_for(&state.jwt_secret, &app.id, p));
-            return Err(session_active(&app, session, replaced));
-        }
-    }
-
-    // A held disk never blocks opening: the app gets a fresh workspace.
-    let existing = state
-        .store
-        .get_app_workspace(&app.id)
-        .await
-        .map_err(map_store_err)?;
-    let (ws, workspace_created) =
-        bring_up_workspace(state, caller, env, &app.slug, None, Some(&app.id), existing)
-            .await
-            .map_err(|err| match err.details.as_ref() {
-                None if err.code == agent_devbox_protocol::ErrorCode::Conflict => {
-                    err.with_hint(format!(
-                        "A standalone workspace is already named `{}`; remove or rename it.",
-                        app.slug
-                    ))
-                }
-                _ => err,
-            })?;
-
-    // The same chat keeps its ID; a chat returning to its own expired session gets it back.
-    let session_id = match (&stored, presented) {
-        (Some(s), Some(p)) if same_session(&s.id, p) => s.id.clone(),
-        _ => new_session_id(&state.jwt_secret, &app.id),
-    };
-    let record = EditorSessionRecord {
-        id: session_id.clone(),
-        holder_id: caller.principal_id.clone(),
-        holder_upn: caller.upn.clone(),
-        expires_at: session_expiry(now),
-    };
-    let updated = match state
-        .apps
-        .set_editor_session(
-            &app.id,
-            stored.as_ref().map(|s| s.id.as_str()),
-            Some(record),
-        )
-        .await
-    {
-        Ok(app) => app,
-        Err(StoreError::Conflict(_)) => {
-            // Another chat took the session between the read and the write.
-            let current = load_owned_app(state, caller, &app.id).await?;
-            return Err(match current.live_session(Utc::now()) {
-                Some(session) => session_active(&current, session, false),
-                None => ApiError::conflict("the writer session changed; open again"),
-            });
-        }
-        Err(err) => return Err(app_store_err(err)),
-    };
-    // The old session is invalid from the write above, so it cannot get a new ticket;
-    // cutting its connections now leaves the new chat as the only writer.
-    let replaced = stored.as_ref().is_some_and(|s| s.id != session_id);
-    if replaced {
-        state
-            .notify_tunnel_revoke(&ws.id, "writer session replaced")
-            .await;
-    }
-    state
-        .record_audit(
-            &caller.principal_id,
-            &caller.upn,
-            Some(&ws.id),
-            "app.open",
-            true,
-            json!({
-                "app_id": updated.id,
-                "take_over": req.take_over && live.is_some() && !renewing,
-                "session_replaced": replaced,
-                "workspace_created": workspace_created,
-            }),
-        )
-        .await;
-    let overview = release_overview(state, &updated).await?;
-    let session = updated
-        .editor_session
-        .as_ref()
-        .ok_or_else(|| ApiError::internal("writer session missing after open"))?
-        .view();
-    Ok(AppOpenResponse {
-        app: app_summary(&updated, &overview),
-        workspace: state.build_workspace_view(&ws).await?,
-        editor_session: session,
-        workspace_created,
-        draft_commit: updated.draft.commit.clone(),
-    })
-}
-
-/// `POST /api/v1/apps/{app}/stop`: while the workspace runs, a tree digest equal to the
-/// saved draft's marks the disk clean, any other digest dirty, as a pod stop does. Once it
-/// is stopped a digest is ignored: nothing can then have read the disk, and a clean mark
-/// lets the disk be disposed of. A chat that names its writer session may stop the app only
-/// while that session is the live one; a stop that names none is the owner's own.
-async fn app_stop_handler(
-    State(state): State<ApiState>,
-    axum::Extension(caller): axum::Extension<CallerIdentity>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    stop: Option<Json<PodStopRequest>>,
-) -> ApiResult<AppStatus> {
-    let app = load_owned_app(&state, &caller, &key).await?;
-    if presented_session(&headers).is_some() {
-        require_live_session(&state, &app, &headers)?;
-    }
-    if let Some(ws) = state
-        .store
-        .get_app_workspace(&app.id)
-        .await
-        .map_err(map_store_err)?
-        .filter(|ws| ws.desired_state == WorkspaceDesiredState::Running)
-    {
-        let report = stop.map(|Json(r)| r).unwrap_or_default();
-        stop_from_pod(&state, &ws, "app stopped", report).await?;
-    }
-    clear_writer_session(&state, &app.id).await?;
-    state
-        .record_audit(
-            &caller.principal_id,
-            &caller.upn,
-            None,
-            "app.stop",
-            true,
-            json!({ "app_id": app.id }),
-        )
-        .await;
-    let app = load_owned_app(&state, &caller, &app.id).await?;
-    ok_json(build_app_status(&state, app).await?)
-}
-
-// ---------------------------------------------------------------------------------------
-// Pod helper routes
-// ---------------------------------------------------------------------------------------
-
-async fn pod_app_record(
-    state: &ApiState,
-    headers: &HeaderMap,
-) -> Result<(crate::store::WorkspaceRecord, AppRecord), ApiError> {
-    let ws = require_pod_workspace(state, headers).await?;
-    let app_id = ws
-        .app_id
-        .clone()
-        .ok_or_else(|| ApiError::not_found("this workspace does not belong to an app"))?;
-    let app = state
-        .apps
-        .get_app(&app_id)
-        .await
-        .map_err(app_store_err)?
-        .ok_or_else(|| ApiError::not_found("app not found"))?;
-    Ok((ws, app))
-}
-
-async fn pod_app_handler(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-) -> ApiResult<PodAppContext> {
-    let (_, app) = pod_app_record(&state, &headers).await?;
-    let app = recover_app_operations(&state, app).await?;
-    extend_for_activity(&state, &app.id).await;
-    let frozen_files = frozen_files_for_app(&state, &app).await?;
-    ok_json(PodAppContext {
-        app_id: app.id.clone(),
-        slug: app.slug.clone(),
-        name: app.name.clone(),
-        template: app.template.clone(),
-        template_version: app.template_version.clone(),
-        draft_commit: app.draft.commit.clone(),
-        draft_tree_digest: app.draft.tree_digest.clone(),
-        draft_saved_at: Some(app.draft.saved_at),
-        frozen_files,
-    })
-}
 
 #[derive(Debug, Default, Deserialize)]
 struct SourceQuery {
@@ -861,12 +575,15 @@ struct SourceQuery {
     commit: Option<String>,
 }
 
-async fn pod_app_source_handler(
+/// `GET /api/v1/apps/{app}/source`: the saved draft, or an earlier commit of it.
+async fn app_source_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
+    Path(key): Path<String>,
     Query(query): Query<SourceQuery>,
 ) -> ApiResult<SourceSnapshot> {
-    let (_, app) = pod_app_record(&state, &headers).await?;
+    let app = load_owned_app(&state, &caller, &key).await?;
+    ensure_owner_env_access(&state, &caller, &app).await?;
     let _busy = crate::apps::io_lock::try_lock(&app.id)?;
     let app = recover_app_operations(&state, app).await?;
     let commit = match query
@@ -888,9 +605,6 @@ async fn pod_app_source_handler(
     };
     let files = read_commit_files(&state, app.repo_id, &commit).await?;
     let tree_digest = digest_of_files(&files);
-    if commit == app.draft.commit {
-        crate::apps::save::mark_workspace_synced(&state, &app.id).await;
-    }
     ok_json(SourceSnapshot {
         commit,
         tree_digest,
@@ -905,19 +619,18 @@ async fn pod_app_source_handler(
     })
 }
 
-async fn pod_app_save_handler(
+/// `POST /api/v1/apps/{app}/save`.
+async fn app_save_handler(
     State(state): State<ApiState>,
-    headers: HeaderMap,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
+    Path(key): Path<String>,
     Json(req): Json<SaveRequest>,
 ) -> ApiResult<SaveResponse> {
-    let ws = require_pod_workspace(&state, &headers).await?;
+    let app = load_owned_app(&state, &caller, &key).await?;
+    ensure_owner_env_access(&state, &caller, &app).await?;
     let failpoint = process_failpoint(&state);
-    ok_json(save_for_workspace(&state, &ws, req, &failpoint).await?)
+    ok_json(save_app(&state, &caller, &app.id, req, &failpoint).await?)
 }
-
-// ---------------------------------------------------------------------------------------
-// Administrator: held disks
-// ---------------------------------------------------------------------------------------
 
 /// Allows members of the configured administrator group, resolved in the audience
 /// directory.
@@ -938,39 +651,12 @@ pub async fn require_admin(state: &ApiState, caller: &CallerIdentity) -> Result<
     }
 }
 
-async fn admin_held_list_handler(
-    State(state): State<ApiState>,
-    axum::Extension(caller): axum::Extension<CallerIdentity>,
-) -> ApiResult<HeldListResponse> {
-    require_admin(&state, &caller).await?;
-    let held = state
-        .store
-        .list_held_workspaces(None)
-        .await
-        .map_err(map_store_err)?
-        .iter()
-        .filter_map(held_view)
-        .collect();
-    ok_json(HeldListResponse { held })
-}
-
-async fn admin_held_release_handler(
-    State(state): State<ApiState>,
-    axum::Extension(caller): axum::Extension<CallerIdentity>,
-    Path(workspace_id): Path<String>,
-    Json(req): Json<HeldReleaseRequest>,
-) -> ApiResult<WorkspaceView> {
-    require_admin(&state, &caller).await?;
-    let ws = release_held(&state, &workspace_id, &req, &caller).await?;
-    ok_json(state.build_workspace_view(&ws).await?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn derived_slugs_are_valid_workspace_names() {
+    fn derived_slugs_are_valid() {
         for (name, slug) in [
             ("Ops Milestones", "ops-milestones"),
             ("  --Q3 / Budget!! ", "q3-budget"),
@@ -978,11 +664,11 @@ mod tests {
             ("!!!", "app"),
         ] {
             assert_eq!(derive_slug(name), slug);
-            assert!(valid_app_slug(&derive_slug(name)));
+            assert!(is_valid_app_slug(&derive_slug(name)));
         }
         let long = derive_slug(&"a".repeat(80));
         assert_eq!(long.len(), 32);
         let candidate = slug_candidate(&long, 12);
-        assert!(candidate.ends_with("-12") && valid_app_slug(&candidate));
+        assert!(candidate.ends_with("-12") && is_valid_app_slug(&candidate));
     }
 }

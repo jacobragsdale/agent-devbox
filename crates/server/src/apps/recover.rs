@@ -15,8 +15,7 @@ use agent_devbox_source::{CommitInfo, RepoRef};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use crate::api_routes::{map_store_err, ApiState};
-use crate::apps::disks::hold_deadline;
+use crate::api_routes::ApiState;
 use crate::apps::release_store::{
     review_host, PauseInfo, ReleaseRecord, TargetRecord, RESTORE_PENDING,
 };
@@ -169,22 +168,6 @@ pub async fn reconcile(
             "every grant is suspended until its owner adds it again and the confirmations complete"
                 .into(),
         );
-        // A disk held in the dump may have been returned to its owner since.
-        for ws in state
-            .store
-            .list_held_workspaces(None)
-            .await
-            .map_err(map_store_err)?
-        {
-            let until = hold_deadline(now);
-            if ws.held_until.is_some_and(|held| held < until) {
-                state
-                    .store
-                    .extend_hold(&ws.id, until)
-                    .await
-                    .map_err(map_store_err)?;
-            }
-        }
         // Cleared only now: a pass that failed above leaves the restore pending.
         if restore_pending.is_some() && retry {
             report.notes.push(
@@ -206,7 +189,6 @@ pub async fn reconcile(
         .record_audit(
             &caller.principal_id,
             &caller.upn,
-            None,
             "app.admin.reconcile",
             true,
             json!({
@@ -356,7 +338,6 @@ impl Pass<'_> {
             frozen_paths,
             initial_commit: first.id.clone(),
             draft: pointer(head, digest_of_files(&files)),
-            editor_session: None,
             access_revision: 0,
             dev_revision: 0,
             prod_revision: 0,
@@ -443,7 +424,6 @@ impl Pass<'_> {
             .await
         {
             Ok(_) => {
-                crate::apps::save::mark_draft_moved(state, &app.id).await;
                 self.report.drafts_advanced.push(app.slug.clone());
             }
             Err(StoreError::Conflict(_)) => {

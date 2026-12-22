@@ -185,7 +185,7 @@ traefik.ingress.kubernetes.io/router.entrypoints: {{ . | quote }}
 {{- end }}
 {{- end -}}
 
-{{/* Cluster DNS egress, from the same values as the SBU policies. */}}
+{{/* Cluster DNS egress. */}}
 {{- define "agent-devbox.apps.dnsEgress" -}}
 - to:
     - namespaceSelector:

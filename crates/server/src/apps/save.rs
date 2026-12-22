@@ -8,8 +8,8 @@
 //! parent: a different head is `save_parent_mismatch` and nothing moves.
 
 use agent_devbox_protocol::{
-    is_at_or_below, reasons, tree_digest, AppRestoreRequest, AppRestoreResponse, DiskState,
-    FrozenFile, RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, DRAFT_BRANCH,
+    is_at_or_below, reasons, tree_digest, AppRestoreRequest, AppRestoreResponse, FrozenFile,
+    RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, DRAFT_BRANCH,
 };
 use agent_devbox_source::validate::sha256_hex;
 use agent_devbox_source::{
@@ -21,9 +21,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::api_routes::{map_store_err, ApiState};
+use crate::api_routes::ApiState;
 use crate::apps::overview::{draft_view, release_overview};
-use crate::apps::session::extend_for_activity;
 use crate::apps::store::{op_kinds, AppRecord, DraftPointer, NewOperation, OperationRecord};
 use crate::apps::{
     app_store_err, decode_json, error_from_json, error_to_json, now_seconds, source_err,
@@ -31,7 +30,7 @@ use crate::apps::{
 };
 use crate::auth::CallerIdentity;
 use crate::error::ApiError;
-use crate::store::{StoreError, WorkspaceRecord};
+use crate::store::StoreError;
 
 /// How far back `draft` history is searched for a commit a restore or a snapshot names.
 pub const HISTORY_SCAN_LIMIT: usize = 2000;
@@ -87,7 +86,7 @@ pub struct CommitOpInput {
     pub rejected: Vec<RejectedFile>,
     #[serde(default)]
     pub restored_from: Option<String>,
-    /// Paths the helper did not send. A retry rebuilds the tree with their kept versions
+    /// Paths the client did not send. A retry rebuilds the tree with their kept versions
     /// from this list, so its digest matches the one persisted here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<RejectedFile>,
@@ -127,8 +126,8 @@ fn recorded_commit(op: &OperationRecord) -> Option<String> {
 }
 
 fn parent_mismatch(expected: &str, actual: Option<&str>) -> ApiError {
-    ApiError::conflict("the saved draft moved since this workspace last synced")
-        .with_hint("Sync the workspace with the saved draft, then save again.")
+    ApiError::conflict("a newer version was saved since these files were last read")
+        .with_hint("Get the newer version, make the change again, then save.")
         .with_details(json!({
             "reason": reasons::SAVE_PARENT_MISMATCH,
             "expected_parent": expected,
@@ -278,7 +277,7 @@ fn ensure_frozen_known(state: &ApiState, app: &AppRecord) -> Result<(), ApiError
     .with_details(json!({ "reason": TEMPLATE_UNKNOWN_REASON })))
 }
 
-/// Refuses a save that sends a path the helper also reports as not sent.
+/// Refuses a save that sends a path it also reports as not sent.
 fn check_skipped(sent: &[SourceFile], skipped: &[RejectedFile]) -> Result<(), ApiError> {
     match skipped
         .iter()
@@ -292,8 +291,8 @@ fn check_skipped(sent: &[SourceFile], skipped: &[RejectedFile]) -> Result<(), Ap
     }
 }
 
-/// A frozen file is held to its template hash, never to the per-file size limit: the
-/// helper always sends it, whatever its size. `validate_save` has already refused the save
+/// A frozen file is held to its template hash, never to the per-file size limit: it is
+/// always sent, whatever its size. `validate_save` has already refused the save
 /// unless every frozen file matches its hash, so one rejected only for its size is the
 /// template's own content and is accepted.
 fn accept_oversize_frozen(
@@ -403,10 +402,6 @@ pub async fn drive_commit_operation(
     tree: Option<TreeSource>,
     failpoint: Failpoint<'_>,
 ) -> Result<(AppRecord, SaveResponse), ApiError> {
-    // Recorded before the draft moves, so a crash after the move still prompts a sync.
-    if input.restored_from.is_some() {
-        mark_draft_moved(state, &app.id).await;
-    }
     let commit = match recorded_commit(op) {
         Some(commit) => commit,
         None => {
@@ -548,7 +543,6 @@ pub async fn recover_app_operations(
                         .record_audit(
                             &op.actor_id,
                             &app.owner_upn,
-                            None,
                             "app.save_recovered",
                             true,
                             json!({ "app_id": app.id, "commit": commit, "kind": op.kind, "request_id": op.request_id }),
@@ -581,55 +575,17 @@ fn save_message(raw: Option<&str>) -> String {
     }
 }
 
-/// Control flag set while the draft has moved without the app's workspace (a restore, a
-/// rollback checkpoint, recovery) and cleared when the workspace saves or loads the draft.
-pub fn sync_flag(app_id: &str) -> String {
-    format!("workspace_sync:{app_id}")
-}
-
-pub(crate) async fn mark_draft_moved(state: &ApiState, app_id: &str) {
-    if let Err(err) = state
-        .apps
-        .set_control_flag(&sync_flag(app_id), Utc::now())
-        .await
-    {
-        tracing::warn!(app_id = %app_id, error = %err, "could not record that the draft moved");
-    }
-}
-
-pub(crate) async fn mark_workspace_synced(state: &ApiState, app_id: &str) {
-    if let Err(err) = state.apps.clear_control_flag(&sync_flag(app_id)).await {
-        tracing::warn!(app_id = %app_id, error = %err, "could not record the workspace sync");
-    }
-}
-
-async fn after_save(state: &ApiState, ws: &WorkspaceRecord, app_id: &str, response: &SaveResponse) {
-    // Saved from this workspace onto the current draft: the two agree again.
-    mark_workspace_synced(state, app_id).await;
-    let disk = if response.rejected.is_empty() {
-        DiskState::Clean
-    } else {
-        DiskState::Dirty
-    };
-    if let Err(err) = state.store.set_disk_state(&ws.id, disk).await {
-        tracing::warn!(workspace_id = %ws.id, error = %err, "could not record the disk state");
-    }
-    extend_for_activity(state, app_id).await;
-}
-
-/// `POST /api/v1/pod/app/save` for the app `ws` belongs to.
-pub async fn save_for_workspace(
+/// Saves the whole project tree as one commit on `draft`, as `caller`.
+pub async fn save_app(
     state: &ApiState,
-    ws: &WorkspaceRecord,
+    caller: &CallerIdentity,
+    app_id: &str,
     req: SaveRequest,
     failpoint: Failpoint<'_>,
 ) -> Result<SaveResponse, ApiError> {
     validate_request_id(&req.request_id)?;
-    let app_id = ws
-        .app_id
-        .as_deref()
-        .ok_or_else(|| ApiError::not_found("this workspace does not belong to an app"))?;
     let _busy = crate::apps::io_lock::try_lock(app_id)?;
+    // Read once the lock is held, so the draft is the one the last save left.
     let app = state
         .apps
         .get_app(app_id)
@@ -640,11 +596,11 @@ pub async fn save_for_workspace(
 
     if let Some(op) = state
         .apps
-        .get_operation(&ws.owner_id, op_kinds::APP_SAVE, &req.request_id)
+        .get_operation(&caller.principal_id, op_kinds::APP_SAVE, &req.request_id)
         .await
         .map_err(app_store_err)?
     {
-        return resume_save(state, ws, &app, op, &req, failpoint).await;
+        return resume_save(state, &app, op, &req, failpoint).await;
     }
 
     // 1. Validate. A refused save changes nothing.
@@ -653,18 +609,18 @@ pub async fn save_for_workspace(
     check_skipped(&req.files, &req.skipped)?;
     let (tree, rejected) =
         build_save_tree(state, &app, &app.draft.commit, files, req.skipped.clone()).await?;
-    // 2. The workspace must be based on the current draft.
+    // 2. The files must be based on the current draft.
     if req.expected_parent != app.draft.commit {
         return Err(parent_mismatch(
             &req.expected_parent,
             Some(&app.draft.commit),
         ));
     }
-    // 3. Nothing to commit. With a refused or skipped file the disk still differs from the
-    // draft, so the save is partial and the disk stays dirty.
+    // 3. Nothing to commit. With a refused or skipped file the folder still differs from the
+    // draft, so the save is partial.
     let digest = digest_of_files(&tree);
     if digest == app.draft.tree_digest {
-        let response = SaveResponse {
+        return Ok(SaveResponse {
             status: if rejected.is_empty() {
                 SaveStatus::Unchanged
             } else {
@@ -675,16 +631,14 @@ pub async fn save_for_workspace(
             saved_at: app.draft.saved_at,
             tree_digest: digest,
             rejected,
-        };
-        after_save(state, ws, &app.id, &response).await;
-        return Ok(response);
+        });
     }
     // 4. Persist everything the commit depends on before touching the host.
     let input = CommitOpInput {
         parent: app.draft.commit.clone(),
         tree_digest: digest,
-        author_name: app.owner_name.clone(),
-        author_email: app.owner_upn.clone(),
+        author_name: caller.display_name.clone(),
+        author_email: caller.upn.clone(),
         message: save_message(req.message.as_deref()),
         timestamp: now_seconds(),
         rejected,
@@ -694,7 +648,7 @@ pub async fn save_for_workspace(
     let (op, created) = state
         .apps
         .begin_operation(NewOperation {
-            actor_id: ws.owner_id.clone(),
+            actor_id: caller.principal_id.clone(),
             kind: op_kinds::APP_SAVE.into(),
             request_id: req.request_id.clone(),
             app_id: Some(app.id.clone()),
@@ -704,7 +658,7 @@ pub async fn save_for_workspace(
         .await
         .map_err(app_store_err)?;
     if !created {
-        return resume_save(state, ws, &app, op, &req, failpoint).await;
+        return resume_save(state, &app, op, &req, failpoint).await;
     }
     if failpoint(SaveStep::OperationBegun) {
         return Err(failpoint_hit(SaveStep::OperationBegun));
@@ -719,14 +673,12 @@ pub async fn save_for_workspace(
         failpoint,
     )
     .await?;
-    after_save(state, ws, &app.id, &response).await;
     Ok(response)
 }
 
 /// A retry of a known request ID: every persisted value is reused, never recomputed.
 async fn resume_save(
     state: &ApiState,
-    ws: &WorkspaceRecord,
     app: &AppRecord,
     op: OperationRecord,
     req: &SaveRequest,
@@ -744,7 +696,6 @@ async fn resume_save(
                 op.result.as_ref().unwrap_or(&serde_json::Value::Null),
                 "save result",
             )?;
-            extend_for_activity(state, &app.id).await;
             return Ok(response);
         }
         OperationState::Failed => return Err(error_from_json(op.result.as_ref())),
@@ -771,7 +722,6 @@ async fn resume_save(
         Some(TreeSource::Files(tree))
     };
     let (_, response) = drive_commit_operation(state, app, &op, &input, tree, failpoint).await?;
-    after_save(state, ws, &app.id, &response).await;
     Ok(response)
 }
 
@@ -872,7 +822,6 @@ pub async fn restore_app_with_message(
                 .record_audit(
                     &caller.principal_id,
                     &caller.upn,
-                    None,
                     "app.restore",
                     true,
                     json!({ "app_id": updated.id, "restored_from": restored_from, "commit": updated.draft.commit }),
@@ -890,15 +839,9 @@ async fn restore_response(
     restored_from: &str,
 ) -> Result<AppRestoreResponse, ApiError> {
     let overview = release_overview(state, app).await?;
-    let workspace = state
-        .store
-        .get_app_workspace(&app.id)
-        .await
-        .map_err(map_store_err)?;
     Ok(AppRestoreResponse {
         draft: draft_view(app, &overview),
         restored_from: restored_from.to_string(),
-        workspace_sync_required: workspace.is_some(),
     })
 }
 

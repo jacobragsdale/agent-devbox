@@ -45,8 +45,6 @@ use crate::tree_cache::{self, Tree, TreeCache, MAX_CACHED_TREE_ENTRIES};
 pub const BUILD_REQUEST_FILE: &str = "request.json";
 pub const BUILD_STATUS_FILE: &str = "status.json";
 pub const BUILD_LAUNCHED_FILE: &str = "launched";
-pub const BUILD_IMAGE_FILE: &str = "image.tar";
-pub const BUILD_EVIDENCE_FILE: &str = "evidence.json";
 pub const BUILD_LOG_FILE: &str = "build.log";
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";

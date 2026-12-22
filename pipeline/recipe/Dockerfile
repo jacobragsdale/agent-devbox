@@ -15,7 +15,7 @@
 #   recipe     written by build.sh: frozen.sha256 (from templates/<template>/template.toml), vendor.sha256 and the
 #              Basis UI tarball.
 #
-# The project is built at /work/repo, where a workspace keeps it: the pnpm lockfile names the Basis UI tarball by a
+# The project is built at /work/repo, where the development image keeps it: the pnpm lockfile names the Basis UI tarball by a
 # path relative to frontend/, /opt/adb/vendor/basis-ui-<version>.tgz.
 #
 # PORT: the three images and NPM_REGISTRY / UV_INDEX_URL point at internal mirrors at work.

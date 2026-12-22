@@ -21,16 +21,12 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
-futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
 jsonwebtoken.workspace = true
-k8s-openapi.workspace = true
-kube.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -38,10 +34,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-ssh-key.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 toml.workspace = true
 tower.workspace = true
 tower-http.workspace = true
@@ -56,9 +50,8 @@ libgssapi = { version = "0.9", optional = true }
 ldap3 = { version = "0.12", optional = true, default-features = false, features = ["gssapi", "tls-rustls-aws-lc-rs"] }
 
 [dev-dependencies]
+futures-util.workspace = true
 tempfile.workspace = true
-zip.workspace = true
-tokio-tungstenite.workspace = true
 
 [lints]
 workspace = true

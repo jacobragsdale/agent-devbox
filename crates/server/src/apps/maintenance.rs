@@ -1,7 +1,8 @@
-//! The periodic pass for apps, run with the workspace reconciler: build tracking, review
-//! expiry, confirmation expiry, and retrying `main`.
+//! The periodic pass: build tracking, review expiry, confirmation expiry, and retrying
+//! `main`.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use agent_devbox_protocol::{BuildStatus, ObservedState, RequestedState};
 use chrono::{DateTime, Utc};
@@ -63,4 +64,19 @@ pub async fn apps_tick(state: &ApiState, now: DateTime<Utc>) -> AppsTickReport {
         Err(err) => tracing::error!(error = %err, "could not expire confirmations"),
     }
     report
+}
+
+/// Runs [`apps_tick`] every `period`, for as long as the process lives.
+pub fn spawn(state: ApiState, period: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let report = apps_tick(&state, Utc::now()).await;
+            if report != AppsTickReport::default() {
+                tracing::debug!(?report, "apps pass");
+            }
+        }
+    })
 }

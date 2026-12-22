@@ -347,7 +347,6 @@ pub async fn record_observed_report(
             .record_audit(
                 &format!("system:deployer-{}", target.as_str()),
                 "deployer",
-                None,
                 "app.deployer.refused",
                 false,
                 json!({ "target": target.as_str(), "deployments": refused }),
@@ -364,7 +363,6 @@ pub async fn record_observed_report(
             .record_audit(
                 &format!("system:deployer-{}", target.as_str()),
                 "deployer",
-                None,
                 "app.deployer.unknown",
                 false,
                 json!({ "target": target.as_str(), "deployments": unknown }),

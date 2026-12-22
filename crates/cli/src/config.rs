@@ -54,34 +54,6 @@ pub fn resolve_state_dir() -> CliResult<PathBuf> {
     Ok(base.join("agent-devbox"))
 }
 
-pub fn ssh_dir(state_dir: &Path) -> PathBuf {
-    state_dir.join("ssh")
-}
-
-pub fn ssh_certs_dir(state_dir: &Path) -> PathBuf {
-    ssh_dir(state_dir).join("certs")
-}
-
-pub fn ssh_private_key_path(state_dir: &Path) -> PathBuf {
-    ssh_dir(state_dir).join("id_ed25519")
-}
-
-pub fn ssh_public_key_path(state_dir: &Path) -> PathBuf {
-    ssh_dir(state_dir).join("id_ed25519.pub")
-}
-
-pub fn ssh_cert_path(state_dir: &Path, host_alias: &str) -> PathBuf {
-    ssh_certs_dir(state_dir).join(format!("{host_alias}-cert.pub"))
-}
-
-pub fn ssh_known_hosts_path(state_dir: &Path) -> PathBuf {
-    ssh_dir(state_dir).join("known_hosts")
-}
-
-pub fn ssh_config_path(state_dir: &Path) -> PathBuf {
-    ssh_dir(state_dir).join("config")
-}
-
 pub fn spill_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("spill")
 }
@@ -111,7 +83,7 @@ pub fn parse_base_url(raw: &str) -> CliResult<Url> {
             format!("control-plane URL `{raw}` is missing a host"),
         ));
     }
-    // The URL is printed and written into the SSH config.
+    // The URL is printed.
     if !url.username().is_empty() || url.password().is_some() {
         return Err(CliError::new(
             ErrorCode::InvalidInput,
@@ -146,21 +118,6 @@ impl ProxyEnv {
             no_proxy: self.no_proxy,
         }
     }
-
-    /// Returns the proxy URL to use for a target URL, respecting `NO_PROXY`.
-    pub fn proxy_for(&self, target: &Url) -> Option<&str> {
-        let host = target.host_str()?;
-        if let Some(no_proxy) = self.no_proxy.as_deref() {
-            if matches_no_proxy(host, target.port_or_known_default(), no_proxy) {
-                return None;
-            }
-        }
-        match target.scheme() {
-            "wss" | "https" => self.https_proxy.as_deref().or(self.http_proxy.as_deref()),
-            "ws" | "http" => self.http_proxy.as_deref(),
-            _ => None,
-        }
-    }
 }
 
 /// `http://user:pass@host` as `http://***@host`. Works without a scheme and on a value that is
@@ -188,47 +145,6 @@ fn first_env(keys: &[&str]) -> Option<String> {
     None
 }
 
-pub fn matches_no_proxy(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
-    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    for entry in no_proxy.split(',') {
-        let pattern = entry.trim().to_ascii_lowercase();
-        if pattern.is_empty() {
-            continue;
-        }
-        if pattern == "*" {
-            return true;
-        }
-        let (pat_host, pat_port) = split_host_port(&pattern);
-        if let Some(pp) = pat_port {
-            if Some(pp) != port {
-                continue;
-            }
-        }
-        let pat_host = pat_host.trim_end_matches('.');
-        if let Some(suffix) = pat_host.strip_prefix("*.") {
-            if host_lower == suffix || host_lower.ends_with(&format!(".{suffix}")) {
-                return true;
-            }
-        } else if let Some(suffix) = pat_host.strip_prefix('.') {
-            if host_lower == suffix || host_lower.ends_with(&format!(".{suffix}")) {
-                return true;
-            }
-        } else if host_lower == pat_host || host_lower.ends_with(&format!(".{pat_host}")) {
-            return true;
-        }
-    }
-    false
-}
-
-fn split_host_port(entry: &str) -> (&str, Option<u16>) {
-    if let Some((h, p)) = entry.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (h.trim_matches(|c| c == '[' || c == ']'), Some(port));
-        }
-    }
-    (entry.trim_matches(|c| c == '[' || c == ']'), None)
-}
-
 /// Validates an environment ID (`<sbu>/<name>`) and returns its two slug components.
 pub fn parse_env_id(id: &str) -> CliResult<(&str, &str)> {
     let (sbu, name) = id.split_once('/').ok_or_else(|| {
@@ -246,21 +162,4 @@ pub fn parse_env_id(id: &str) -> CliResult<(&str, &str)> {
         ));
     }
     Ok((sbu, name))
-}
-
-/// Validates an `adb-<workspace_id>` host alias and returns the inner workspace ID.
-pub fn parse_host_alias(alias: &str) -> CliResult<&str> {
-    let ws_id = alias.strip_prefix("adb-").ok_or_else(|| {
-        CliError::new(
-            ErrorCode::InvalidInput,
-            format!("invalid host alias `{alias}` (expected `adb-<workspace_id>`)"),
-        )
-    })?;
-    if !agent_devbox_protocol::is_valid_workspace_id(ws_id) {
-        return Err(CliError::new(
-            ErrorCode::InvalidInput,
-            format!("invalid workspace id `{ws_id}` in host alias `{alias}`"),
-        ));
-    }
-    Ok(ws_id)
 }

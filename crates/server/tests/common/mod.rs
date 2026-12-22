@@ -23,7 +23,8 @@ async fn server() -> (String, PgConnection) {
     (url, conn)
 }
 
-async fn create(options: &str) -> Db {
+/// A new database without any table.
+pub async fn create(options: &str) -> String {
     let (server, mut conn) = server().await;
     let name = format!("adb_test_{}", uuid::Uuid::new_v4().simple());
     sqlx::query(&format!("CREATE DATABASE {name} {options}"))
@@ -32,7 +33,7 @@ async fn create(options: &str) -> Db {
         .expect("create a test database");
     let mut url = url::Url::parse(&server).expect("TEST_DATABASE_URL is a URL");
     url.set_path(&name);
-    open(url.as_str()).await
+    url.into()
 }
 
 pub async fn open(url: &str) -> Db {
@@ -45,7 +46,7 @@ pub async fn open(url: &str) -> Db {
 }
 
 pub async fn db() -> Db {
-    create("").await
+    open(&create("").await).await
 }
 
 impl Db {
@@ -60,7 +61,7 @@ impl Db {
             .execute(&mut conn)
             .await
             .unwrap();
-        create(&format!("TEMPLATE {name}")).await
+        open(&create(&format!("TEMPLATE {name}")).await).await
     }
 
     pub async fn execute(&self, sql: &str) {

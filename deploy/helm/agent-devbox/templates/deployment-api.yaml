@@ -9,6 +9,7 @@ metadata:
   labels:
     app.kubernetes.io/name: agent-devbox
     app.kubernetes.io/component: api
+automountServiceAccountToken: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -31,6 +32,8 @@ spec:
         app.kubernetes.io/component: api
     spec:
       serviceAccountName: {{ .Values.api.serviceAccountName }}
+      # The API holds no cluster permission and never calls Kubernetes.
+      automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -47,10 +50,6 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - "--role"
-            - "api"
-            - "--runtime"
-            - "kube"
             - "--listen"
             - "0.0.0.0:{{ .Values.api.port }}"
             - "--catalog"
@@ -75,22 +74,6 @@ spec:
             - name: KRB5RCACHEDIR
               value: /tmp
             {{- end }}
-            {{- with .Values.api.skillFetcherUrl }}
-            - name: ADB_SKILL_FETCHER_URL
-              value: {{ . | quote }}
-            - name: ADB_SKILL_FETCHER_TOKEN_FILE
-              value: /run/skill-identity/token
-            {{- end }}
-            {{- with .Values.api.storageClass }}
-            - name: ADB_STORAGE_CLASS
-              value: {{ . | quote }}
-            {{- end }}
-            - name: ADB_RWO_POD
-              value: {{ .Values.api.rwoPod | quote }}
-            - name: ADB_POD_INIT_IMAGE
-              value: {{ .Values.api.podInitImage | quote }}
-            - name: ADB_API_INTERNAL_URL
-              value: {{ .Values.tunnel.apiHeartbeatUrl | quote }}
             - name: ADB_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -101,22 +84,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.api.existingSecret }}
                   key: ADB_JWT_SECRET
-            - name: ADB_TICKET_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.api.existingSecret }}
-                  key: ADB_TICKET_SECRET
-            - name: ADB_INTERNAL_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.api.existingSecret }}
-                  key: ADB_INTERNAL_SECRET
-            - name: ADB_SSH_CA_KEY_PATH
-              value: "/run/secrets/ssh-ca/id_ed25519"
-            - name: ADB_TUNNEL_INTERNAL_URL
-              value: {{ .Values.api.tunnelInternalUrl | quote }}
-            - name: ADB_TUNNEL_PUBLIC_WS_URL
-              value: {{ .Values.api.tunnelPublicWsUrl | quote }}
             - name: RUST_LOG
               value: "info"
             {{- if $apps.enabled }}
@@ -211,16 +178,8 @@ spec:
               mountPath: /run/kerberos
               readOnly: true
             {{- end }}
-            {{- if .Values.api.skillFetcherUrl }}
-            - name: skill-identity
-              mountPath: /run/skill-identity
-              readOnly: true
-            {{- end }}
             - name: tmp
               mountPath: /tmp
-            - name: ssh-ca
-              mountPath: /run/secrets/ssh-ca
-              readOnly: true
             {{- if and $apps.enabled $appKeys }}
             - name: apps-secrets
               mountPath: /run/secrets/apps
@@ -240,24 +199,8 @@ spec:
             secretName: {{ . | quote }}
             defaultMode: 0440
         {{- end }}
-        {{- if .Values.api.skillFetcherUrl }}
-        - name: skill-identity
-          projected:
-            sources:
-              - serviceAccountToken:
-                  path: token
-                  expirationSeconds: 3600
-                  audience: {{ required "api.skillAudience is required" .Values.api.skillAudience | quote }}
-        {{- end }}
         - name: tmp
           emptyDir: {}
-        - name: ssh-ca
-          secret:
-            secretName: {{ .Values.api.existingSecret }}
-            defaultMode: 0400
-            items:
-              - key: SSH_USER_CA_KEY
-                path: id_ed25519
         {{- if and $apps.enabled $appKeys }}
         - name: apps-secrets
           secret:

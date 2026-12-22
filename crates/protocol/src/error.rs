@@ -10,7 +10,7 @@ pub enum ExitCode {
     Usage = 2,
     SetupOrAccess = 3,
     NotFound = 4,
-    ConflictOrQuota = 5,
+    Conflict = 5,
     Auth = 7,
     Timeout = 124,
 }
@@ -31,8 +31,6 @@ pub enum ErrorCode {
     AccessDenied,
     NotFound,
     Conflict,
-    QuotaExceeded,
-    WorkspaceStopped,
     Unauthorized,
     DirectoryUnavailable,
     Timeout,
@@ -44,11 +42,9 @@ impl ErrorCode {
         match self {
             Self::Internal | Self::RuntimeError | Self::DirectoryUnavailable => ExitCode::Internal,
             Self::InvalidInput => ExitCode::Usage,
-            Self::SetupRequired | Self::AccessDenied | Self::WorkspaceStopped => {
-                ExitCode::SetupOrAccess
-            }
+            Self::SetupRequired | Self::AccessDenied => ExitCode::SetupOrAccess,
             Self::NotFound => ExitCode::NotFound,
-            Self::Conflict | Self::QuotaExceeded => ExitCode::ConflictOrQuota,
+            Self::Conflict => ExitCode::Conflict,
             Self::Unauthorized => ExitCode::Auth,
             Self::Timeout => ExitCode::Timeout,
         }
@@ -60,8 +56,7 @@ impl ErrorCode {
             Self::Unauthorized => 401,
             Self::AccessDenied => 403,
             Self::NotFound => 404,
-            Self::Conflict | Self::WorkspaceStopped => 409,
-            Self::QuotaExceeded => 429,
+            Self::Conflict => 409,
             Self::Timeout => 504,
             Self::DirectoryUnavailable => 503,
             Self::SetupRequired => 412,
@@ -138,13 +133,13 @@ mod tests {
         assert_eq!(v["data"]["id"], "fi/python-data");
 
         let err: Envelope<Value> =
-            Envelope::err_with_hint(ErrorCode::WorkspaceStopped, "stopped", "run open");
+            Envelope::err_with_hint(ErrorCode::SetupRequired, "stopped", "run open");
         let ev = serde_json::to_value(&err).unwrap();
         assert_eq!(ev["ok"], false);
-        assert_eq!(ev["error"]["code"], "workspace_stopped");
+        assert_eq!(ev["error"]["code"], "setup_required");
         assert_eq!(ev["error"]["hint"], "run open");
         assert_eq!(
-            ErrorCode::WorkspaceStopped.exit_code(),
+            ErrorCode::SetupRequired.exit_code(),
             ExitCode::SetupOrAccess
         );
         assert_eq!(ErrorCode::Timeout.exit_code().as_i32(), 124);

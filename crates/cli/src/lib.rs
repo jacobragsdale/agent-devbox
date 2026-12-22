@@ -6,21 +6,14 @@ pub mod client;
 pub mod commands;
 pub mod config;
 pub mod doctor;
-mod editor;
 pub mod error;
 pub mod explain;
 pub mod ids;
-pub mod lines;
-pub mod mcp;
 pub mod ops;
 pub mod output;
-pub mod proxy;
-pub mod session;
-pub mod ssh;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod sspi;
-pub mod workspace;
 
 use std::ffi::OsString;
 

@@ -640,7 +640,6 @@ pub async fn change_access(
                     .record_audit(
                         &caller.principal_id,
                         &caller.upn,
-                        None,
                         "app.access.remove",
                         true,
                         json!({
@@ -764,7 +763,6 @@ pub async fn change_access(
             .record_audit(
                 &caller.principal_id,
                 &caller.upn,
-                None,
                 "app.access.add_requested",
                 true,
                 json!({

@@ -1,21 +1,18 @@
-//! The rules of the app records and the workspace disks, on PostgreSQL.
+//! The rules of the app records, on PostgreSQL.
 
 mod common;
 
 use agent_devbox_protocol::{
-    compute_initial_lease, AccessScope, AppRole, AppState, BuildStatus, ConfirmationKind,
-    ConfirmationState, DiskState, ObservedDeployment, ObservedReport, ObservedState, PrincipalKind,
-    RequestedState, Target,
+    AccessScope, AppRole, AppState, BuildStatus, ConfirmationKind, ConfirmationState,
+    ObservedDeployment, ObservedReport, ObservedState, PrincipalKind, RequestedState, Target,
 };
 use agent_devbox_server::apps::release_store::{
     new_grant_id, review_host, BuildUpdate, ConfirmEffect, ConfirmationRecord, DecideOutcome,
     DecideRequest, GrantRecord, NewRelease, ObservedOutcome, ObservedUpdate, PauseInfo,
     ReleaseRecord, TargetRecord,
 };
-use agent_devbox_server::apps::{
-    AppRecord, AppStore, DraftPointer, EditorSessionRecord, NewOperation, OperationState,
-};
-use agent_devbox_server::store::{generate_workspace_id, NewWorkspaceInput, Store, StoreError};
+use agent_devbox_server::apps::{AppRecord, AppStore, DraftPointer, NewOperation, OperationState};
+use agent_devbox_server::store::StoreError;
 use agent_devbox_source::BuildRunState;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::join_all;
@@ -66,7 +63,6 @@ fn app(id: &str, slug: &str, owner: &str, commit: &str) -> AppRecord {
             saved_at: at,
             message: Some("first".into()),
         },
-        editor_session: None,
         access_revision: 0,
         dev_revision: 0,
         prod_revision: 0,
@@ -78,24 +74,6 @@ fn app(id: &str, slug: &str, owner: &str, commit: &str) -> AppRecord {
 fn rand_repo_id() -> u64 {
     // Unique per run so a shared test database never collides.
     u64::from(uuid::Uuid::new_v4().as_fields().0) + 1_000_000
-}
-
-fn workspace(owner: &str, slug: &str, app_id: Option<&str>) -> NewWorkspaceInput {
-    NewWorkspaceInput {
-        id: generate_workspace_id(),
-        slug: slug.into(),
-        owner_id: owner.into(),
-        owner_upn: "bob@contoso.com".into(),
-        env_id: "fi/python-data".into(),
-        namespace: "adb-sbu-fi".into(),
-        pinned_digest: format!("contoso.azurecr.io/dev@sha256:{}", "a".repeat(64)),
-        repo_provider_id: None,
-        repo_url: None,
-        lease: compute_initial_lease(now(), 10, 480),
-        host_pubkey: "fixture-public-key".into(),
-        secret_name: "test-host".into(),
-        app_id: app_id.map(Into::into),
-    }
 }
 
 async fn app_store_conformance(apps: AppStore) {
@@ -285,229 +263,12 @@ async fn app_store_conformance(apps: AppStore) {
         .unwrap();
     assert_eq!(failed.state, OperationState::Failed);
 
-    // Writer session: compare-and-set on the stored session ID; extension only when live.
-    let t = now();
-    let s1 = EditorSessionRecord {
-        id: "es-1".into(),
-        holder_id: owner.clone(),
-        holder_upn: "bob@contoso.com".into(),
-        expires_at: t + Duration::minutes(30),
-    };
-    apps.set_editor_session(&app_id, None, Some(s1.clone()))
-        .await
-        .unwrap();
-    assert!(matches!(
-        apps.set_editor_session(&app_id, None, Some(s1.clone()))
-            .await,
-        Err(StoreError::Conflict(_))
-    ));
-    let s2 = EditorSessionRecord {
-        id: "es-2".into(),
-        ..s1.clone()
-    };
-    let racers = (0..4).map(|_| apps.set_editor_session(&app_id, Some("es-1"), Some(s2.clone())));
-    let won = join_all(racers)
-        .await
-        .into_iter()
-        .filter(|r| r.is_ok())
-        .count();
-    assert_eq!(won, 1, "exactly one take-over wins");
-    let extended = apps
-        .extend_editor_session(&app_id, t, t + Duration::minutes(45))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(extended.id, "es-2");
-    assert_eq!(extended.expires_at, t + Duration::minutes(45));
-    // Never shortened.
-    let kept = apps
-        .extend_editor_session(&app_id, t, t + Duration::minutes(5))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(kept.expires_at, t + Duration::minutes(45));
-    // Not revived once expired.
-    assert!(apps
-        .extend_editor_session(&app_id, t + Duration::hours(2), t + Duration::hours(3))
-        .await
-        .unwrap()
-        .is_none());
-    let cleared = apps
-        .set_editor_session(&app_id, Some("es-2"), None)
-        .await
-        .unwrap();
-    assert!(cleared.editor_session.is_none());
     assert!(apps
         .list_apps()
         .await
         .unwrap()
         .iter()
         .any(|a| a.id == app_id));
-}
-
-async fn disk_conformance(store: Store, apps: AppStore) {
-    let owner = uuid::Uuid::new_v4().to_string();
-    let tag = &owner[..8];
-    let app_id = format!("d{tag}");
-    let (create, _) = apps
-        .begin_operation(op(&owner, "c", &app_id, None))
-        .await
-        .unwrap();
-    apps.insert_app(
-        app(&app_id, &format!("disk-{tag}"), &owner, "c1"),
-        &create.id,
-        json!({}),
-    )
-    .await
-    .unwrap();
-
-    let ws = store
-        .create_workspace_with_quota(workspace(&owner, "keeper", Some(&app_id)), 2, 5)
-        .await
-        .unwrap();
-    assert_eq!(ws.app_id.as_deref(), Some(app_id.as_str()));
-    assert_eq!(ws.disk_state, Some(DiskState::Clean));
-    assert_eq!(
-        store.get_app_workspace(&app_id).await.unwrap().unwrap().id,
-        ws.id
-    );
-
-    // A save's report, then an unreported stop of a running workspace: dirty stays dirty.
-    store
-        .set_disk_state(&ws.id, DiskState::Dirty)
-        .await
-        .unwrap();
-    let stopped = store.set_workspace_stopped(&ws, None).await.unwrap();
-    assert_eq!(stopped.disk_state, Some(DiskState::Dirty));
-    // A helper report wins.
-    let reported = store
-        .set_workspace_stopped(&ws, Some(DiskState::Clean))
-        .await
-        .unwrap();
-    assert_eq!(reported.disk_state, Some(DiskState::Clean));
-    // An unreported stop of a running clean workspace: unknown.
-    let (woke, _) = store
-        .set_workspace_running(&ws, compute_initial_lease(now(), 10, 480), None, 2)
-        .await
-        .unwrap();
-    // A stop decided before the workspace was started again does not stop it.
-    assert!(matches!(
-        store.set_workspace_stopped(&ws, None).await,
-        Err(StoreError::Conflict(_))
-    ));
-    assert_eq!(
-        store
-            .set_workspace_stopped(&woke, None)
-            .await
-            .unwrap()
-            .disk_state,
-        Some(DiskState::Unknown)
-    );
-    // Standalone workspaces carry no disk state.
-    let plain = store
-        .create_workspace_with_quota(workspace(&owner, "plain", None), 2, 5)
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .set_workspace_stopped(&plain, None)
-            .await
-            .unwrap()
-            .disk_state,
-        None
-    );
-
-    // Hold: out of the quota, frees the name, cannot start, listed until released.
-    let t = now();
-    let held = store
-        .hold_workspace(&ws.id, t + Duration::days(14), "workspace deleted", t)
-        .await
-        .unwrap();
-    assert!(held.is_held());
-    assert_eq!(held.held_until, Some(t + Duration::days(14)));
-    assert_eq!(held.held_at, Some(t));
-    let quota = store.quota_for_owner(&owner, 2, 5).await.unwrap();
-    assert_eq!(quota.total_workspaces, 1);
-    assert_eq!(quota.running_workspaces, 0);
-    assert!(store.get_app_workspace(&app_id).await.unwrap().is_none());
-    assert!(matches!(
-        store
-            .set_workspace_running(&ws, compute_initial_lease(now(), 10, 480), None, 2)
-            .await,
-        Err(StoreError::Conflict(_))
-    ));
-    let listed = store.list_held_workspaces(Some(&app_id)).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    assert!(store
-        .list_held_workspaces(None)
-        .await
-        .unwrap()
-        .iter()
-        .any(|w| w.id == ws.id));
-    assert!(store
-        .list_held_workspaces(Some("no-such-app"))
-        .await
-        .unwrap()
-        .is_empty());
-
-    // A fresh workspace takes the name while the old disk is held.
-    let fresh = store
-        .create_workspace_with_quota(workspace(&owner, "keeper", Some(&app_id)), 2, 5)
-        .await
-        .unwrap();
-    assert_eq!(
-        store.get_app_workspace(&app_id).await.unwrap().unwrap().id,
-        fresh.id
-    );
-    assert_eq!(
-        store
-            .get_workspace_for_owner(&owner, "keeper")
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        fresh.id,
-        "the live workspace wins the name"
-    );
-    assert_eq!(
-        store
-            .get_workspace_for_owner(&owner, &ws.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        ws.id
-    );
-
-    let later = t + Duration::days(30);
-    assert_eq!(
-        store.extend_hold(&ws.id, later).await.unwrap().held_until,
-        Some(later)
-    );
-    // Returned beside a live workspace of the same name: renamed.
-    let returned = store.return_held(&ws.id).await.unwrap();
-    assert!(!returned.is_held());
-    assert_ne!(returned.slug, "keeper");
-    assert!(returned.slug.starts_with("keeper-"));
-    assert!(returned.slug.len() <= 32);
-    assert!(store
-        .list_held_workspaces(Some(&app_id))
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        store
-            .quota_for_owner(&owner, 2, 5)
-            .await
-            .unwrap()
-            .total_workspaces,
-        3
-    );
-    assert!(matches!(
-        store.extend_hold(&returned.id, later).await,
-        Err(StoreError::NotFound)
-    ));
-    store.set_workspace_deleted(&returned.id).await.unwrap();
 }
 
 const DEV_DOMAIN: &str = "review.example.org";
@@ -1566,9 +1327,7 @@ async fn release_records() {
 }
 
 #[tokio::test]
-async fn workspace_disks() {
+async fn migrating_again_changes_nothing() {
     let db = common::db().await;
-    // Migrating again changes nothing.
     common::open(&db.url).await;
-    disk_conformance(db.store, db.apps).await;
 }

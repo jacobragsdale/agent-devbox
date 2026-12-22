@@ -1,9 +1,6 @@
-//! Hints for reasons whose way out is in this client rather than in the sender's message.
-//!
-//! The management API and the workspace helper word their own hints. Only the client knows
-//! its tool names, so for these reasons its hint replaces theirs.
+//! Hints for reasons whose way out is in this client rather than in the server's message.
 
-use agent_devbox_protocol::{reasons, ToolError};
+use agent_devbox_protocol::reasons;
 use serde_json::Value;
 
 use crate::error::CliError;
@@ -13,17 +10,15 @@ const MAX_CANDIDATES: usize = 20;
 
 fn hint_for(reason: &str) -> Option<&'static str> {
     Some(match reason {
-        reasons::WRITER_SESSION_ACTIVE => "Another chat is editing this app. Ask the person whether to take over; only then call app_open with take_over true (it disconnects the other chat).",
-        reasons::WRITER_SESSION_REPLACED => "Another chat took over this app. Ask the person before calling app_open with take_over true; it disconnects the other chat.",
         reasons::AMBIGUOUS_NAME => "Several people or groups have that display name. Use the email address or directory ID of the one that is meant; ask the person if unsure.",
         reasons::RESTORE_PENDING => "The service was restored from a backup. Retrying will not help until an administrator runs `agent-devbox admin reconcile --after-restore`.",
         _ => return None,
     })
 }
 
-/// `message` followed by the candidates the server listed for an `ambiguous_name`, so they
-/// survive surfaces that keep only the message (MCP tool errors have no details).
-pub fn with_candidates(message: String, details: Option<&Value>) -> String {
+/// `message` followed by the candidates the server listed for an `ambiguous_name`: plain
+/// output does not show the details.
+fn with_candidates(message: String, details: Option<&Value>) -> String {
     let Some(candidates) = details
         .and_then(|d| d.get("candidates"))
         .and_then(Value::as_array)
@@ -53,19 +48,12 @@ pub fn with_candidates(message: String, details: Option<&Value>) -> String {
     format!("{message}\ncandidates:\n{}", lines.join("\n"))
 }
 
-pub fn explain_cli(mut err: CliError) -> CliError {
+pub fn explain(mut err: CliError) -> CliError {
     let reason = err.detail("reason").unwrap_or_default();
     if let Some(hint) = hint_for(reason) {
         if reason == reasons::AMBIGUOUS_NAME {
             err.message = with_candidates(err.message, err.details.as_ref());
         }
-        err.hint = Some(hint.into());
-    }
-    err
-}
-
-pub fn explain_tool(mut err: ToolError) -> ToolError {
-    if let Some(hint) = hint_for(&err.reason) {
         err.hint = Some(hint.into());
     }
     err
@@ -79,7 +67,7 @@ fn known_reasons_get_this_clients_hint_and_others_keep_the_senders() {
         hint: Some("server hint".into()),
         details: Some(details),
     };
-    let err = explain_cli(api_error(serde_json::json!({
+    let err = explain(api_error(serde_json::json!({
         "reason": reasons::AMBIGUOUS_NAME,
         "candidates": [
             { "principal_id": "2222", "kind": "user", "display_name": "Bob" },
@@ -91,10 +79,6 @@ fn known_reasons_get_this_clients_hint_and_others_keep_the_senders() {
     ));
     assert!(err.hint.unwrap().contains("email address"));
 
-    let replaced = serde_json::json!({ "reason": reasons::WRITER_SESSION_REPLACED });
-    let tool = explain_tool(ToolError::from(api_error(replaced)));
-    assert!(tool.hint.unwrap().contains("take_over true"));
-
-    let other = explain_cli(api_error(serde_json::json!({ "reason": "something_new" })));
+    let other = explain(api_error(serde_json::json!({ "reason": "something_new" })));
     assert_eq!(other.hint.as_deref(), Some("server hint"));
 }

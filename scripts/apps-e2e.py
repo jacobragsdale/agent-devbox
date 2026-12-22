@@ -5,14 +5,11 @@
 
 What runs:
 - PostgreSQL 16 in the container adb-apps-e2e-pg (127.0.0.1, a free port, --memory 512m).
-- The real agent-devbox-server: --role all --dev-auth --runtime memory --source local, the real
-  templates/, deployer token files and a gateway secret file. --memory-runtime-dir makes the memory
-  runtime write each workspace token where a pod's Secret mount would put it.
-- The real workspace-ctl helper on a scratch project directory per workspace.
-- The real agent-devbox CLI (verbs with --json) and `agent-devbox mcp` over stdio. AGENT_DEVBOX_SSH
-  points at bin/ssh-shim, which stands in for ssh + tunnel + sshd: it asks the API for a tunnel
-  ticket with the chat's writer session exactly as `agent-devbox ssh-proxy` does (refusing like ssh
-  when the API refuses), then execs the local workspace-ctl tool-server with the pod's environment.
+- The real agent-devbox-server: --dev-auth --source local, the real templates/, deployer token files
+  and a gateway secret file.
+- The real agent-devbox CLI (verbs with --json).
+- The builder's project folder, on this machine: open_app fills it from the source route, and save
+  sends the whole folder to the save route, as the owner.
 - A stand-in deployer (StandInDeployer below) that calls the real /deployer/v1/{target} routes with
   each target's token, sending what agent-devbox-deployer sends. The real one runs in
   scripts/apps-cluster-e2e.py.
@@ -38,7 +35,6 @@ import base64
 import hashlib
 import json
 import os
-import queue
 import re
 import secrets
 import shutil
@@ -47,7 +43,6 @@ import socket
 import subprocess as sp
 import sys
 import tarfile
-import threading
 import time
 import traceback
 import urllib.error
@@ -201,65 +196,6 @@ def parse_time(raw):
 # Files written into scratch
 # ---------------------------------------------------------------------------------------------
 
-SSH_SHIM = r'''#!/usr/bin/env python3
-# apps-e2e stand-in for ssh + tunnel + sshd. Takes the arguments the adapter gives ssh
-# (-T -F CONFIG -o ... -L ... adb-<workspace> workspace-ctl tool-server), asks the API for a
-# tunnel ticket with the chat's writer session as `agent-devbox ssh-proxy` does, and on success
-# execs the local workspace-ctl with the pod's environment. Refuses with exit 255 like ssh.
-import json, os, sys, urllib.request, urllib.error
-SCRATCH = __SCRATCH__
-args = sys.argv[1:]
-i, rest = 0, []
-while i < len(args):
-    a = args[i]
-    if a in ("-F", "-o", "-L", "-p", "-i", "-l"):
-        i += 2
-        continue
-    if a.startswith("-"):
-        i += 1
-        continue
-    rest = args[i:]
-    break
-with open(os.path.join(SCRATCH, "logs", "shim.log"), "a") as log:
-    log.write(json.dumps({"pid": os.getpid(), "argv": args}) + "\n")
-if len(rest) < 2 or not rest[0].startswith("adb-") or rest[1:] != ["workspace-ctl", "tool-server"]:
-    sys.stderr.write("ssh-shim: unexpected arguments %r\n" % (args,))
-    sys.exit(255)
-ws = rest[0][len("adb-"):]
-api = os.environ["AGENT_DEVBOX_URL"].rstrip("/")
-headers = {"X-Dev-User": os.environ.get("AGENT_DEVBOX_DEV_USER", "")}
-if os.environ.get("AGENT_DEVBOX_DEV_GROUPS"):
-    headers["X-Dev-Groups"] = os.environ["AGENT_DEVBOX_DEV_GROUPS"]
-if os.environ.get("AGENT_DEVBOX_EDITOR_SESSION"):
-    headers["x-adb-editor-session"] = os.environ["AGENT_DEVBOX_EDITOR_SESSION"]
-req = urllib.request.Request(api + "/api/v1/workspaces/" + ws + "/tunnel-ticket", data=b"", method="POST", headers=headers)
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-try:
-    opener.open(req, timeout=30).read()
-except urllib.error.HTTPError as err:
-    sys.stderr.write("ssh-shim: tunnel ticket refused (%d): %s\n" % (err.code, err.read().decode(errors="replace")[:600]))
-    sys.exit(255)
-except OSError as err:
-    sys.stderr.write("ssh-shim: cannot reach the API: %s\n" % err)
-    sys.exit(255)
-with open(os.path.join(SCRATCH, "logs", "shim-pids"), "a") as pids:
-    pids.write("%d\n" % os.getpid())
-home = os.path.join(SCRATCH, "ws", ws)
-os.makedirs(os.path.join(home, "repo"), exist_ok=True)
-os.makedirs(os.path.join(home, "state"), exist_ok=True)
-env = {
-    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-    "HOME": home,
-    "LANG": "C.UTF-8",
-    "AGENT_DEVBOX_POD_API_URL": api,
-    "AGENT_DEVBOX_POD_TOKEN_FILE": os.path.join(SCRATCH, "runtime", ws, "workspace_token"),
-    "AGENT_DEVBOX_PROJECT_ROOT": os.path.join(home, "repo"),
-    "AGENT_DEVBOX_STATE_DIR": os.path.join(home, "state"),
-}
-helper = os.path.join(SCRATCH, "bin", "workspace-ctl")
-os.execve(helper, [helper, "tool-server"], env)
-'''
-
 # The server runs the build command with a cleared environment; this records which variable
 # names reached it (never their values) beside the request, then execs the real build.
 ENV_RECORDER = r'''#!/usr/bin/env python3
@@ -340,87 +276,6 @@ except Exception as err:
 # ---------------------------------------------------------------------------------------------
 # The lab
 # ---------------------------------------------------------------------------------------------
-
-
-class Mcp:
-    """`agent-devbox mcp` over stdio: one JSON-RPC message per line."""
-
-    def __init__(self, lab, user, term):
-        self.lab = lab
-        log = open(lab.logs / f"mcp-{term}.log", "ab")
-        self.proc = sp.Popen(
-            [str(lab.bin / "agent-devbox"), "mcp"],
-            stdin=sp.PIPE, stdout=sp.PIPE, stderr=log, env=lab.cli_env(user, term), cwd=SCRATCH,
-        )
-        lab.children.append(self.proc)
-        self.replies = queue.Queue()
-        self.next_id = 1
-        threading.Thread(target=self._read, daemon=True).start()
-        self.init = self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                                                "clientInfo": {"name": "apps-e2e", "version": "1"}})
-        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-    def _read(self):
-        for line in self.proc.stdout:
-            try:
-                self.replies.put(json.loads(line))
-            except ValueError:
-                self.replies.put({"unparsed": line.decode(errors="replace")})
-        self.replies.put(None)
-
-    def send(self, message):
-        self.proc.stdin.write((json.dumps(message) + "\n").encode())
-        self.proc.stdin.flush()
-
-    def request(self, method, params=None, timeout=240):
-        rid = self.next_id
-        self.next_id += 1
-        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
-        deadline = time.monotonic() + timeout
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise Failure(f"MCP {method} got no reply in {timeout}s")
-            try:
-                msg = self.replies.get(timeout=left)
-            except queue.Empty:
-                continue
-            if msg is None:
-                raise Failure(f"MCP server exited during {method} (exit {self.proc.poll()})")
-            if msg.get("id") == rid:
-                if "error" in msg:
-                    raise Failure(f"MCP {method} JSON-RPC error: {msg['error']}")
-                return msg["result"]
-
-    def call(self, tool, /, **arguments):
-        """(error reason or None, parsed JSON or text)."""
-        result = self.request("tools/call", {"name": tool, "arguments": arguments})
-        text = result["content"][0]["text"] if result.get("content") else ""
-        if result.get("isError"):
-            m = re.match(r"error \(([^)]*)\): (.*)", text, re.S)
-            return (m.group(1) if m else "unknown"), text
-        try:
-            return None, json.loads(text)
-        except ValueError:
-            return None, text
-
-    def ok(self, tool, /, **arguments):
-        reason, value = self.call(tool, **arguments)
-        expect(reason is None, f"MCP {tool} failed: {value}")
-        return value
-
-    def close(self):
-        if self.proc.poll() is None:
-            try:
-                self.proc.stdin.close()
-                self.proc.wait(timeout=15)
-            except (sp.TimeoutExpired, BrokenPipeError):
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except sp.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait()
 
 
 def one_label_under(host, domain):
@@ -632,18 +487,15 @@ class Lab:
         self.logs = SCRATCH / "logs"
         self.secrets = SCRATCH / "secrets"
         self.source = SCRATCH / "source"
-        self.runtime = SCRATCH / "runtime"
         self.home = SCRATCH / "home"
         self.backups = SCRATCH / "backups"
         self.docker_config = SCRATCH / "docker"
-        self.children = []
+        self.bases = {}  # slug -> the draft commit the project folder is based on
         self.server = None
         self.port = None
         self.pg_port = None
         self.pg_password = secrets.token_hex(16)
         self.jwt_secret = secrets.token_hex(32)
-        self.ticket_secret = secrets.token_hex(32)
-        self.internal_secret = secrets.token_hex(32)
         self.gateway_secret = secrets.token_hex(32)
         self.created_builder = False
         self.pulled_buildkit = False
@@ -663,15 +515,11 @@ class Lab:
         print(f"building binaries into {target}", flush=True)
         env = dict(os.environ, CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "2"))
         sp.run(["cargo", "build", "--locked", "--workspace", "--bins"], cwd=ROOT, env=env, check=True)
-        for d in [self.bin, self.logs, self.secrets, self.source, self.runtime, self.home / ".ssh",
-                  self.backups, self.docker_config, SCRATCH / "ws", SCRATCH / "cli", SCRATCH / "tmp"]:
+        for d in [self.bin, self.logs, self.secrets, self.source, self.home, self.backups,
+                  self.docker_config, SCRATCH / "projects", SCRATCH / "cli", SCRATCH / "tmp"]:
             d.mkdir(parents=True, exist_ok=True)
-        for name in ["agent-devbox", "agent-devbox-server", "agent-devbox-pod", "agent-devbox-deployer"]:
+        for name in ["agent-devbox", "agent-devbox-server", "agent-devbox-deployer"]:
             shutil.copy2(target / name, self.bin / name)
-        (self.bin / "workspace-ctl").symlink_to("agent-devbox-pod")
-        shim = self.bin / "ssh-shim"
-        shim.write_text(SSH_SHIM.replace("__SCRATCH__", repr(str(SCRATCH))))
-        shim.chmod(0o755)
         build = self.bin / "stand-in-build"
         build.write_text(STAND_IN_BUILD)
         build.chmod(0o755)
@@ -729,9 +577,7 @@ class Lab:
     def start_server(self, failpoint=None):
         expect(self.server is None or self.server.poll() is not None, "a server is already running")
         env = self.base_env()
-        env.update(ADB_JWT_SECRET=self.jwt_secret, ADB_TICKET_SECRET=self.ticket_secret,
-                   ADB_INTERNAL_SECRET=self.internal_secret,
-                   RUST_LOG="info", TMPDIR=str(SCRATCH / "tmp"),
+        env.update(ADB_JWT_SECRET=self.jwt_secret, RUST_LOG="info", TMPDIR=str(SCRATCH / "tmp"),
                    # Decoys: the first must reach the build, the second must not.
                    ADB_BUILD_E2E_MARK="1", ADB_E2E_NOT_FOR_BUILDS="1")
         if failpoint:
@@ -743,8 +589,7 @@ class Lab:
                        ADB_BUILDX_BUILDER=BUILDER if self.build_mode == "real" else NO_BUILDER)
             build_command = self.bin / "record-env-real"
         args = [
-            self.bin / "agent-devbox-server", "--role", "all", "--dev-auth", "--runtime", "memory",
-            "--memory-runtime-dir", self.runtime, "--listen", f"127.0.0.1:{self.port}",
+            self.bin / "agent-devbox-server", "--dev-auth", "--listen", f"127.0.0.1:{self.port}",
             "--database-url", self.database_url(), "--catalog", ROOT / "catalog/envs.toml",
             "--templates-dir", ROOT / "templates", "--source", "local",
             "--source-local-dir", self.source, "--source-local-build-command", build_command,
@@ -753,9 +598,7 @@ class Lab:
             "--deployer-token-dev-file", self.secrets / "deployer-dev.token",
             "--deployer-token-prod-file", self.secrets / "deployer-prod.token",
             "--gateway-secret-file", self.secrets / "gateway.secret",
-            "--reconcile-interval-secs", "1", "--max-running-per-user", "10", "--max-total-per-user", "20",
-            "--tunnel-public-ws-url", f"ws://127.0.0.1:{self.port}/api/v1/tunnel/ws",
-            "--api-internal-url", self.url, "--tunnel-internal-url", self.url, *self.extra_server_args,
+            "--reconcile-interval-secs", "1", *self.extra_server_args,
         ]
         self.server_starts += 1
         log = open(self.logs / "server.log", "ab")
@@ -789,43 +632,30 @@ class Lab:
         self.start_server(failpoint)
 
     def save_pids(self):
-        pids = [p.pid for p in self.children + [self.server] if p and p.poll() is None]
+        pids = [self.server.pid] if self.server and self.server.poll() is None else []
         (SCRATCH / "pids.json").write_text(json.dumps(pids))
 
     def base_env(self):
         keep = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME")}
         return {**keep, "HOME": str(self.home), "NO_PROXY": "127.0.0.1,localhost", "KUBECONFIG": str(SCRATCH / "no-kubeconfig")}
 
-    def cli_env(self, user, term):
+    def cli_env(self, user):
         env = self.base_env()
-        env.update(
-            AGENT_DEVBOX_URL=self.url, AGENT_DEVBOX_DEV_USER=user,
-            AGENT_DEVBOX_STATE_DIR=str(SCRATCH / "cli" / term), AGENT_DEVBOX_SSH=str(self.bin / "ssh-shim"),
-            AGENT_DEVBOX_USER_SSH_CONFIG=str(self.home / ".ssh" / "config"),
-        )
+        env.update(AGENT_DEVBOX_URL=self.url, AGENT_DEVBOX_DEV_USER=user, AGENT_DEVBOX_STATE_DIR=str(SCRATCH / "cli" / user))
         return env
 
-    def pod_env(self, ws):
-        home = SCRATCH / "ws" / ws
-        (home / "repo").mkdir(parents=True, exist_ok=True)
-        (home / "state").mkdir(parents=True, exist_ok=True)
-        env = self.base_env()
-        env.update(HOME=str(home), AGENT_DEVBOX_POD_API_URL=self.url,
-                   AGENT_DEVBOX_POD_TOKEN_FILE=str(self.runtime / ws / "workspace_token"),
-                   AGENT_DEVBOX_PROJECT_ROOT=str(home / "repo"), AGENT_DEVBOX_STATE_DIR=str(home / "state"))
-        return env
-
-    def project(self, ws):
-        return SCRATCH / "ws" / ws / "repo"
+    def project(self, slug):
+        """The builder's folder for this app."""
+        return SCRATCH / "projects" / slug
 
     # -- actors --------------------------------------------------------------------------------
 
-    def cli(self, user, term, *args, timeout=300):
+    def cli(self, user, *args, timeout=300):
         """(exit code, envelope) of `agent-devbox --json ARGS`."""
         proc = run([self.bin / "agent-devbox", "--json", *args], timeout=timeout, check=False,
-                   env=self.cli_env(user, term), cwd=SCRATCH)
+                   env=self.cli_env(user), cwd=SCRATCH)
         with open(self.logs / "cli.log", "a") as log:
-            log.write(json.dumps({"user": user, "term": term, "args": list(map(str, args)), "exit": proc.returncode,
+            log.write(json.dumps({"user": user, "args": list(map(str, args)), "exit": proc.returncode,
                                   "stdout": proc.stdout[-4000:], "stderr": proc.stderr[-2000:]}) + "\n")
         try:
             out = json.loads(proc.stdout) if proc.stdout.strip() else None
@@ -833,18 +663,10 @@ class Lab:
             out = {"unparsed": proc.stdout}
         return proc.returncode, out
 
-    def cli_ok(self, user, term, *args, timeout=300):
-        code, out = self.cli(user, term, *args, timeout=timeout)
+    def cli_ok(self, user, *args, timeout=300):
+        code, out = self.cli(user, *args, timeout=timeout)
         expect(code == 0 and out and out.get("ok"), f"agent-devbox {' '.join(map(str, args))} exited {code}: {out}")
         return out["data"]
-
-    def helper(self, ws, *args, timeout=300):
-        proc = run([self.bin / "workspace-ctl", *args], timeout=timeout, check=False, env=self.pod_env(ws), cwd=SCRATCH)
-        with open(self.logs / "helper.log", "a") as log:
-            log.write(json.dumps({"ws": ws, "args": list(map(str, args)), "exit": proc.returncode,
-                                  "stdout": proc.stdout[-4000:], "stderr": proc.stderr[-2000:]}) + "\n")
-        out = unwrap(proc.stdout) if proc.stdout.strip() else None
-        return proc.returncode, out, proc.stderr
 
     def api(self, user, method, path, body=None, headers=None):
         status, hdrs, raw = http(method, self.url + path, headers={"X-Dev-User": user, **(headers or {})}, body=body)
@@ -857,7 +679,7 @@ class Lab:
         return run(["git", "--git-dir", self.source / "repos" / f"{repo_id}.git", *args], check=check)
 
     def repo_id(self, app):
-        rows = self.cli_ok(DANA, "dana", "admin", "apps")["apps"]
+        rows = self.cli_ok(DANA, "admin", "apps")["apps"]
         row = next((r for r in rows if r["app"]["slug"] == app or r["app"]["id"] == app), None)
         expect(row, f"admin apps does not list {app}")
         return row["repo_id"]
@@ -958,16 +780,7 @@ class Lab:
                 "prelogin": prelogin, "login": login_query, "location": hdrs.get("Location")}
 
     def cleanup(self, keep):
-        for proc in self.children:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except sp.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
         self.stop_server()
-        kill_listed_pids(SCRATCH / "logs" / "shim-pids")
         remove_container(BACKUP)
         remove_container(PG)
         if self.created_builder:
@@ -1004,18 +817,6 @@ def pid_is_ours(pid):
         return False
 
 
-def kill_listed_pids(path):
-    if not path.exists():
-        return
-    for line in path.read_text().split():
-        try:
-            pid = int(line)
-        except ValueError:
-            continue
-        if pid_is_ours(pid):
-            os.kill(pid, signal.SIGTERM)
-
-
 def remove_scratch():
     target = SCRATCH.resolve()
     if target.exists():
@@ -1031,7 +832,6 @@ def leftovers():
         for pid in json.loads(pids.read_text() or "[]"):
             if pid_is_ours(pid):
                 os.kill(pid, signal.SIGTERM)
-    kill_listed_pids(SCRATCH / "logs" / "shim-pids")
     remove_container(BACKUP)
     remove_container(PG)
     created = SCRATCH / "created.json"
@@ -1058,40 +858,64 @@ class Ctx:
 STATE = {}
 
 
-def create_app(lab, term, name, slug):
-    data = lab.cli_ok(BOB, term, "app", "create", "--name", name, "--purpose", f"End-to-end check: {name}.",
+def create_app(lab, name, slug):
+    data = lab.cli_ok(BOB, "app", "create", "--name", name, "--purpose", f"End-to-end check: {name}.",
                       "--env", ENV_ID, "--slug", slug, "--template", "dashboard")
     expect(data["created"] and data["app"]["slug"] == slug, f"app create returned {data}")
     return data
 
 
-def chat(lab, term):
-    """The MCP server of this terminal's chat; it keeps the writer session between calls."""
-    chats = STATE.setdefault("chats", {})
-    if term not in chats:
-        chats[term] = Mcp(lab, BOB, term)
-    return chats[term]
+def open_app(lab, slug):
+    """Fills the project folder from the saved draft and returns it."""
+    status, snapshot, _ = lab.api(BOB, "GET", f"/api/v1/apps/{slug}/source")
+    expect(status == 200, f"source of {slug} answered {status}: {snapshot}")
+    root = lab.project(slug)
+    if root.exists():
+        shutil.rmtree(root)
+    for f in snapshot["files"]:
+        path = root / f["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(base64.b64decode(f["content_b64"]))
+        path.chmod(0o755 if f["executable"] else 0o644)
+    lab.bases[slug] = snapshot["commit"]
+    return root
 
 
-def open_app(lab, term, slug, **extra):
-    """Opens the app in this terminal's chat, which fills the project, and returns the workspace."""
-    return chat(lab, term).ok("app_open", app=slug, **extra)["workspace"]["id"]
+def save_request(lab, slug, message="e2e", request_id=None):
+    """The whole project folder as a save, based on the draft the folder came from."""
+    root = lab.project(slug)
+    files = [{"path": rel, "executable": mode == "100755",
+              "content_b64": base64.b64encode((root / rel).read_bytes()).decode()}
+             for rel, (mode, _) in sorted(project_tree(root).items())]
+    return {"request_id": request_id or f"save-{uuid.uuid4()}", "message": message,
+            "expected_parent": lab.bases[slug], "files": files}
 
 
-def helper_status(lab, ws):
-    code, out, err = lab.helper(ws, "app", "status", "--json")
-    expect(code == 0 and out, f"workspace-ctl app status exited {code}: {out} {err[-300:]}")
-    return out
+def post_save(lab, slug, request):
+    status, body, _ = lab.api(BOB, "POST", f"/api/v1/apps/{slug}/save", body=request)
+    if status == 200:
+        lab.bases[slug] = body["commit"]
+    return status, body
 
 
-def tree_matches(lab, repo_id, ref, ws):
+def save(lab, slug, message="e2e"):
+    status, body = post_save(lab, slug, save_request(lab, slug, message))
+    expect(status == 200, f"save of {slug} answered {status}: {body}")
+    return body
+
+
+def append(path, text):
+    path.write_text(path.read_text() + text)
+
+
+def tree_matches(lab, repo_id, ref, slug):
     listed = lab.git(repo_id, "ls-tree", "-r", "--full-tree", ref).stdout
     git_tree = {}
     for line in listed.splitlines():
         meta, path = line.split("\t", 1)
         mode, _, sha = meta.split()
         git_tree[path] = (mode, sha)
-    local = project_tree(lab.project(ws))
+    local = project_tree(lab.project(slug))
     only_git = sorted(set(git_tree) - set(local))
     only_disk = sorted(set(local) - set(git_tree))
     differ = sorted(p for p in set(git_tree) & set(local) if git_tree[p] != local[p])
@@ -1103,98 +927,71 @@ def unique_line(text):
     return next(line for line in lines if text.count(line) == 1)
 
 
-def s1_create_open_edit_save(lab, c):
-    mcp = STATE["mcp1"] = Mcp(lab, BOB, "chat-1")
-    tools = {t["name"] for t in mcp.request("tools/list")["tools"]}
-    c.note(f"initialize: protocol {mcp.init['protocolVersion']}; tools/list: {len(tools)} tools")
-    expect(len(tools) == 32, f"tools/list has {len(tools)} tools, docs say 32: {sorted(tools)}")
-    expect({"env_list", "env_check", "app_create", "app_open", "read_file", "edit_file", "save"} <= tools,
-           f"tools/list lacks core tools: {tools}")
-    envs = mcp.ok("env_list")
-    ids = [e.get("id") for e in (envs.get("envs") if isinstance(envs, dict) else envs) or []]
-    checked = mcp.ok("env_check", env=ENV_ID)
-    c.note(f"env_list: {ids}; env_check {ENV_ID}: allowed {checked.get('allowed')}, next {checked.get('next', '')[:60]!r}")
-    expect(ENV_ID in ids and checked.get("allowed") is True, f"env_list/env_check: {envs} {checked}")
-
-    created = mcp.ok("app_create", name="Bond desk", purpose="End-to-end check of editing.", env=ENV_ID,
-                     slug="e2e-edit", template="dashboard", request_id=f"create-{uuid.uuid4()}")
-    app = created["app"]
-    first = created["draft_commit"]
-    c.note(f"app_create: {app['id']} slug {app['slug']} template {app['template']}@{app['template_version']} draft {first[:12]}")
-    opened = mcp.ok("app_open", app="e2e-edit")
-    ws = opened["workspace"]["id"]
-    expect((lab.runtime / ws / "workspace_token").exists(), "the memory runtime wrote no workspace token")
-    repo = lab.repo_id("e2e-edit")
-    STATE.update(s1_app=app, s1_ws=ws, s1_repo=repo)
-    c.note(f"app_open: workspace {ws}; repo {repo}")
-    path = "backend/app/data.py"
-    read = mcp.ok("read_file", app="e2e-edit", path=path)
-    expect((lab.project(ws) / path).exists(), "the helper did not fill the project from the saved draft")
-    old = unique_line(read["content"])
-    edit = mcp.ok("edit_file", app="e2e-edit", path=path, expected_revision=read["revision"],
-                  edits=[{"old": old, "new": old + "  # e2e edit"}])
-    c.note(f"read_file {path} rev {read['revision'][:19]}; edit_file -> rev {edit.get('revision', '?')[:19]}")
+def s1_create_edit_save(lab, c):
+    slug = "e2e-edit"
+    ids = [e["id"] for e in lab.cli_ok(BOB, "env", "list")["envs"]]
+    checked = lab.cli_ok(BOB, "env", "check", ENV_ID)
+    c.note(f"env list: {ids}; env check {ENV_ID}: allowed {checked.get('allowed')}")
+    expect(ENV_ID in ids and checked.get("allowed") is True, f"env list/check: {ids} {checked}")
+    created = create_app(lab, "Bond desk", slug)
+    app, first = created["app"], created["draft_commit"]
+    c.note(f"app create: {app['id']} template {app['template']}@{app['template_version']} draft {first[:12]}")
+    root = open_app(lab, slug)
+    repo = lab.repo_id(slug)
+    expect(lab.bases[slug] == first, f"the source is of {lab.bases[slug]}, not the first draft {first}")
+    status, body, _ = lab.api(DANA, "GET", f"/api/v1/apps/{slug}/source")
+    c.note(f"source for someone who is not the owner: HTTP {status}")
+    expect(status == 404, f"another person read the source: {status} {body}")
+    path = root / "backend/app/data.py"
+    old = unique_line(path.read_text())
+    path.write_text(path.read_text().replace(old, old + "  # e2e edit"))
     before = int(lab.git(repo, "rev-list", "--count", "draft").stdout)
-    saved = mcp.ok("save", app="e2e-edit", message="e2e: first edit", request_id=f"save-{uuid.uuid4()}")
+    saved = save(lab, slug, "e2e: first edit")
     expect(saved["status"] == "saved", f"save returned {saved}")
     head = lab.git(repo, "rev-parse", "draft").stdout.strip()
     after = int(lab.git(repo, "rev-list", "--count", "draft").stdout)
     author = lab.git(repo, "log", "-1", "--format=%an <%ae>", "draft").stdout.strip()
     parent = lab.git(repo, "rev-parse", "draft^").stdout.strip()
     main = lab.git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/main", check=False)
-    same, diff = tree_matches(lab, repo, "draft", ws)
+    same, diff = tree_matches(lab, repo, "draft", slug)
     c.note(f"save: {saved['status']} commit {saved['commit'][:12]}; draft {before} -> {after} commits; author {author}")
     expect(head == saved["commit"], f"draft is {head}, save said {saved['commit']}")
     expect(after == before + 1 and parent == first, f"draft {before}->{after}, parent {parent} (first {first})")
     expect(author.endswith(f"<{BOB}>"), f"commit author is {author}")
     expect(main.returncode != 0, f"main exists: {main.stdout.strip()}")
-    expect(same, f"draft tree differs from the project directory: {diff}")
+    expect(same, f"draft tree differs from the project folder: {diff}")
     db = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
     expect(db == head, f"database draft pointer {db} != branch head {head}")
-    c.note(f"main absent; tree == project dir ({len(project_tree(lab.project(ws)))} files); DB draft pointer == {head[:12]}")
+    again = save(lab, slug)
+    expect(again["status"] == "unchanged" and again["commit"] == head, f"a save without edits returned {again}")
+    c.note(f"main absent; tree == project folder ({len(project_tree(root))} files); DB draft pointer == {head[:12]}; "
+           f"a save without edits: {again['status']}")
+    STATE.update(s1_repo=repo)
 
 
 def s2_frozen_and_rejected(lab, c):
-    mcp, ws, repo = STATE["mcp1"], STATE["s1_ws"], STATE["s1_repo"]
+    slug, repo = "e2e-edit", STATE["s1_repo"]
+    root = lab.project(slug)
     head0 = lab.git(repo, "rev-parse", "draft").stdout.strip()
-    pkg = "frontend/package.json"
-    read = mcp.ok("read_file", app="e2e-edit", path=pkg)
-    original = (lab.project(ws) / pkg).read_text()
+    pkg = root / "frontend/package.json"
+    original = pkg.read_text()
     expect('"scripts": {' in original, "package.json has no scripts block")
-    edit = mcp.ok("edit_file", app="e2e-edit", path=pkg, expected_revision=read["revision"],
-                  edits=[{"old": '"scripts": {', "new": '"scripts": {\n    "postinstall": "node -e 1",'}])
-    reason, text = mcp.call("save", app="e2e-edit", message="e2e: postinstall", request_id=f"save-{uuid.uuid4()}")
-    c.note(f"helper save with a postinstall: error reason {reason}")
-    expect(reason == "dependencies_frozen", f"save with a changed package.json: {reason} {text}")
-    # The server refuses on its own, too: the same tree straight to the pod save route.
-    files = []
-    root = lab.project(ws)
-    for rel, (mode, _) in sorted(project_tree(root).items()):
-        files.append({"path": rel, "executable": mode == "100755",
-                      "content_b64": base64.b64encode((root / rel).read_bytes()).decode()})
-    token = (lab.runtime / ws / "workspace_token").read_text().strip()
-    status, _, raw = http("POST", lab.url + "/api/v1/pod/app/save", headers={"Authorization": f"Bearer {token}"},
-                          body={"request_id": f"direct-{uuid.uuid4()}", "message": "direct", "expected_parent": head0, "files": files})
-    body = unwrap(raw)
-    c.note(f"pod save route with the same tree: HTTP {status}, reason {reason_of(body)}")
-    expect(status == 409 and reason_of(body) == "dependencies_frozen", f"server answered {status}: {body}")
+    pkg.write_text(original.replace('"scripts": {', '"scripts": {\n    "postinstall": "node -e 1",', 1))
+    status, body = post_save(lab, slug, save_request(lab, slug))
+    c.note(f"save with a postinstall: HTTP {status}, reason {reason_of(body)}")
+    expect(status == 409 and reason_of(body) == "dependencies_frozen", f"save with a changed package.json: {status} {body}")
     expect(lab.git(repo, "rev-parse", "draft").stdout.strip() == head0, "a frozen-file save moved draft")
-    mcp.ok("write_file", app="e2e-edit", path=pkg, content=original, expected_revision=edit["revision"])
+    pkg.write_text(original)
 
     # One save with a suspected credential, a file over 512 KiB and a normal edit.
     secret_path, normal_path, big_path = "backend/app/main.py", "PROJECT.md", "backend/app/e2e_big.py"
     saved_before = lab.git(repo, "rev-parse", f"draft:{secret_path}").stdout.strip()
-    r1 = mcp.ok("read_file", app="e2e-edit", path=secret_path)
-    old = unique_line(r1["content"])
-    mcp.ok("edit_file", app="e2e-edit", path=secret_path, expected_revision=r1["revision"],
-           edits=[{"old": old, "new": old + "\n" + credential_line().rstrip("\n")}])
-    r2 = mcp.ok("read_file", app="e2e-edit", path=normal_path)
-    mcp.ok("write_file", app="e2e-edit", path=normal_path, content=r2["content"] + "\nEdited by apps-e2e.\n",
-           expected_revision=r2["revision"])
-    big = lab.project(ws) / big_path
+    append(root / secret_path, credential_line())
+    append(root / normal_path, "\nEdited by apps-e2e.\n")
+    big = root / big_path
     big.write_text("# apps-e2e oversize file\n" + ("# " + "x" * 98 + "\n") * 5400)
     size = big.stat().st_size
-    saved = mcp.ok("save", app="e2e-edit", message="e2e: partial", request_id=f"save-{uuid.uuid4()}")
+    saved = save(lab, slug, "e2e: partial")
     rejected = sorted((r["path"], r["reason"]) for r in saved.get("rejected", []))
     c.note(f"save with a credential, a {size // 1024} KiB file and a normal edit: {saved['status']} rejected {rejected} "
            f"commit {saved['commit'][:12]}")
@@ -1208,131 +1005,94 @@ def s2_frozen_and_rejected(lab, c):
     expect(lab.git(repo, "cat-file", "-e", f"draft:{big_path}", check=False).returncode != 0, "the oversize file was committed")
     committed = lab.git(repo, "show", f"draft:{normal_path}").stdout
     expect(committed.endswith("Edited by apps-e2e.\n"), "the normal edit is not in the commit")
-    status = helper_status(lab, ws)
-    c.note(f"{secret_path} kept at blob {kept[:12]}; {big_path} not committed; {normal_path} committed; "
-           f"helper status dirty {status.get('dirty')} changed {status.get('changed')}")
-    expect(status.get("dirty") is True and any(big_path in ch for ch in status.get("changed") or []),
-           f"the disk with refused files is not dirty: {status}")
-    big.unlink()
-    mcp.close()
+    c.note(f"{secret_path} kept at blob {kept[:12]}; {big_path} not committed; {normal_path} committed")
 
 
 def s3_crash_between_ref_and_db(lab, c):
-    term = "crash"
-    app = create_app(lab, term, "Crash check", "e2e-crash")["app"]
-    ws = open_app(lab, term, "e2e-crash")
-    repo = lab.repo_id("e2e-crash")
-    target = lab.project(ws) / "PROJECT.md"
+    slug = "e2e-crash"
+    app = create_app(lab, "Crash check", slug)["app"]
+    target = open_app(lab, slug) / "PROJECT.md"
+    repo = lab.repo_id(slug)
 
-    def crash_save(text, request_id):
-        target.write_text(target.read_text() + text)
+    def crash_save(text):
+        """A save whose server dies once the branch moved: (request, commits before, moved head)."""
+        append(target, text)
+        request = save_request(lab, slug)
         head = lab.git(repo, "rev-parse", "draft").stdout.strip()
         count = int(lab.git(repo, "rev-list", "--count", "draft").stdout)
         lab.restart_server(failpoint="save_after_ref_advance")
-        code, out, err = lab.helper(ws, "app", "save", "--request-id", request_id, "--json")
+        try:
+            answer = post_save(lab, slug, request)
+        except OSError as err:  # the connection closes without an answer
+            answer = type(err).__name__
         lab.server.wait(timeout=30)
         moved = lab.git(repo, "rev-parse", "draft").stdout.strip()
         db = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
-        c.note(f"failpoint save {request_id[:13]}: server exit {lab.server.returncode}; helper exit {code}; "
+        c.note(f"failpoint save: server exit {lab.server.returncode}; the client got {answer}; "
                f"draft {head[:12]} -> {moved[:12]}; DB pointer {db[:12]}")
         expect(lab.server.returncode == FAILPOINT_EXIT, f"server exit {lab.server.returncode}, wanted {FAILPOINT_EXIT}")
         expect(moved != head, "the branch did not move before the crash")
         expect(db == head, f"the DB pointer moved before the crash: {db}")
         lab.start_server()
-        return head, count, moved
+        return request, count, moved
 
-    rid = f"crash-retry-{uuid.uuid4()}"
-    head, count, moved = crash_save("\nCrash check one.\n", rid)
-    stored = sorted(p.name for p in (SCRATCH / "ws" / ws / "state").rglob("*") if p.is_file())
-    # Edit the disk between the crash and the retry: the retry must resend the stored request.
-    target.write_text(target.read_text() + "\nLater edit, after the crash.\n")
-    code, out, err = lab.helper(ws, "app", "save", "--request-id", rid, "--json")
-    expect(code == 0 and out, f"retry exited {code}: {out} {err[-300:]}")
-    after = lab.git(repo, "rev-parse", "draft").stdout.strip()
-    n = int(lab.git(repo, "rev-list", "--count", "draft").stdout)
-    db = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
-    committed = lab.git(repo, "show", f"{after}:PROJECT.md").stdout
-    c.note(f"helper state files before the retry: {stored}")
-    c.note(f"retry with the same request ID after a later edit: {out.get('status')} {out.get('commit', '')[:12]}; "
-           f"commits {count} -> {n}; DB {db[:12]}; commit has the later edit: {'Later edit' in committed}")
-    expect(out.get("commit") == moved == after and n == count + 1 and db == after,
-           f"retry: commit {out.get('commit')}, branch {after}, commits {count}->{n}, db {db}")
-    expect("Crash check one." in committed and "Later edit" not in committed,
-           "the retried commit is not the request stored before the crash")
-    status = helper_status(lab, ws)
-    expect(status.get("dirty") is True, f"the later edit does not count as unsaved: {status}")
+    def now():
+        return (lab.git(repo, "rev-parse", "draft").stdout.strip(),
+                int(lab.git(repo, "rev-list", "--count", "draft").stdout),
+                lab.psql(f"select draft_commit from apps where id = '{app['id']}'"))
 
-    rid = f"crash-status-{uuid.uuid4()}"
-    head, count, moved = crash_save("\nCrash check two.\n", rid)
-    status = lab.cli_ok(BOB, term, "app", "status", "e2e-crash")
-    after = lab.git(repo, "rev-parse", "draft").stdout.strip()
-    n = int(lab.git(repo, "rev-list", "--count", "draft").stdout)
-    db = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
-    c.note(f"status alone: draft {status['draft']['commit'][:12]}; commits {count} -> {n}; DB {db[:12]}")
-    expect(status["draft"]["commit"] == moved == after == db and n == count + 1,
-           f"status: {status['draft']['commit']} branch {after} db {db} commits {count}->{n}")
+    request, count, moved = crash_save("\nCrash check one.\n")
+    status, out = post_save(lab, slug, request)
+    after, n, db = now()
+    c.note(f"retry with the same request ID: HTTP {status} {out.get('status')} {out.get('commit', '')[:12]}; "
+           f"commits {count} -> {n}; DB {db[:12]}")
+    expect(status == 200 and out["commit"] == moved == after == db and n == count + 1,
+           f"retry: {status} {out}, branch {after}, commits {count}->{n}, db {db}")
+
+    request, count, moved = crash_save("\nCrash check two.\n")
+    view = lab.cli_ok(BOB, "app", "status", slug)
+    after, n, db = now()
+    c.note(f"status alone: draft {view['draft']['commit'][:12]}; commits {count} -> {n}; DB {db[:12]}")
+    expect(view["draft"]["commit"] == moved == after == db and n == count + 1,
+           f"status: {view['draft']['commit']} branch {after} db {db} commits {count}->{n}")
     ops = lab.psql(f"select count(*) from operations where app_id = '{app['id']}' and state = 'pending'")
     expect(ops == "0", f"{ops} operations still pending")
-    # The helper still holds the pre-crash base; one more save from it must be a no-op or a
-    # clean parent check, never a second commit of the same tree.
-    code, out, err = lab.helper(ws, "app", "save", "--request-id", f"after-{uuid.uuid4()}", "--json")
-    n2 = int(lab.git(repo, "rev-list", "--count", "draft").stdout)
-    c.note(f"next helper save after recovery: exit {code} {((out or {}).get('kind'), (out or {}).get('status')) if code == 0 else (out or {}).get('error')}; "
-           f"commits {n} -> {n2}")
-    expect(n2 == n, "a save after recovery added a commit for an unchanged tree")
+    # The folder still names the draft from before the crash. A new save from it is refused
+    # by the parent check and adds no second commit of the same tree.
+    status, body = post_save(lab, slug, dict(request, request_id=f"after-{uuid.uuid4()}"))
+    c.note(f"a new save from the old base after recovery: HTTP {status}, reason {reason_of(body)}; commits {n} -> {now()[1]}")
+    expect(status == 409 and reason_of(body) == "save_parent_mismatch" and now()[1] == n,
+           f"a save after recovery: {status} {body}, commits {n}->{now()[1]}")
 
 
-def s4_one_writer(lab, c):
-    app = create_app(lab, "writer-a", "Writer check", "e2e-writer")["app"]
-    ws = open_app(lab, "writer-a", "e2e-writer")
-    first_connection = int((SCRATCH / "logs" / "shim-pids").read_text().split()[-1])
-    repo = lab.repo_id("e2e-writer")
+def s4_stale_copy(lab, c):
+    """Two copies of one project: the copy that is behind cannot overwrite the other's work."""
+    slug = "e2e-stale"
+    create_app(lab, "Stale copy check", slug)
+    target = open_app(lab, slug) / "PROJECT.md"
+    repo = lab.repo_id(slug)
+    append(target, "\nThe second copy.\n")
+    behind = save_request(lab, slug)
+    open_app(lab, slug)
+    append(target, "\nThe first copy.\n")
+    saved = save(lab, slug)
+    status, body = post_save(lab, slug, behind)
     head = lab.git(repo, "rev-parse", "draft").stdout.strip()
-    first, second = chat(lab, "writer-a"), chat(lab, "writer-b")
-    reason, text = second.call("app_open", app="e2e-writer")
-    c.note(f"second chat app_open: reason {reason}")
-    expect(reason == "writer_session_active", f"second open: {text}")
-    opened = second.ok("app_open", app="e2e-writer", take_over=True)
-    session = lab.psql(f"select editor_session_id from apps where id = '{app['id']}'")
-    status = lab.cli_ok(BOB, "writer-b", "app", "status", "e2e-writer")
-    _, raw_status, _ = lab.api(DANA, "GET", "/api/v1/apps/e2e-writer")
-    holder = status.get("editor_session") or {}
-    c.note(f"second chat app_open take_over: ok; status editor_session {holder}")
-    expect(session and session not in json.dumps([opened, status, raw_status]) and holder.get("holder_upn") == BOB
-           and "id" not in holder, f"the writer session ID is shown: {holder}")
-    # The relay cuts the first chat's connection at the take-over; the shim has no relay.
-    os.kill(first_connection, signal.SIGKILL)
-    target = lab.project(ws) / "PROJECT.md"
-    target.write_text(target.read_text() + "\nWriter check.\n")
-    # A read is sent again on a new connection, which the API refuses. A save sent before the
-    # adapter sees the cut could only answer that its outcome is unknown.
-    reason, text = first.call("workspace_status", app="e2e-writer")
-    c.note(f"first chat workspace_status after the take-over: reason {reason}")
-    expect(reason == "writer_session_replaced", f"stale status: {text}")
-    reason, text = first.call("save", app="e2e-writer", message="stale writer")
-    c.note(f"first chat save after the take-over: reason {reason}")
-    expect(reason == "writer_session_replaced", f"stale save: {text}")
-    expect(lab.git(repo, "rev-parse", "draft").stdout.strip() == head, "the refused writer moved draft")
-    reason, text = first.call("app_stop", app="e2e-writer")
-    running = lab.psql(f"select desired_state from workspaces where id = '{ws}'")
-    c.note(f"first chat app_stop after the take-over: reason {reason}; workspace {running}")
-    expect(reason == "writer_session_replaced" and running == "running", f"stale stop: {text}")
-    saved = second.ok("save", app="e2e-writer", message="new writer")
-    c.note(f"new writer save: {saved['status']} {saved['commit'][:12]}")
-    expect(saved["status"] == "saved", f"new writer save: {saved}")
+    c.note(f"save from a copy that is behind: HTTP {status}, reason {reason_of(body)}; draft still {head[:12]}")
+    expect(status == 409 and reason_of(body) == "save_parent_mismatch", f"a stale save answered {status}: {body}")
+    expect(head == saved["commit"], "the refused save moved draft")
 
 
-def save_change(lab, term, slug, ws, text, message):
-    target = lab.project(ws) / "PROJECT.md"
-    target.write_text(target.read_text() + text)
-    return chat(lab, term).ok("save", app=slug, message=message)
+def save_change(lab, slug, text, message):
+    append(lab.project(slug) / "PROJECT.md", text)
+    return save(lab, slug, message)
 
 
-def release_view(lab, slug, number, term="rel"):
-    return lab.cli_ok(BOB, term, "deploy", "status", slug, "--release", str(number))
+def release_view(lab, slug, number):
+    return lab.cli_ok(BOB, "deploy", "status", slug, "--release", str(number))
 
 
-def forged_builds(lab, c, slug, number, term):
+def forged_builds(lab, c, slug, number):
     """Refused `built` reports for a build the API lists but the deployer has not imported."""
     dev = lab.deployers["dev"]
     entry = {}
@@ -1356,24 +1116,24 @@ def forged_builds(lab, c, slug, number, term):
     for label, forged in cases:
         status, body = dev.call("POST", "built", dict(real, evidence=forged))
         mismatched = (((body or {}).get("error") or {}).get("details") or {}).get("mismatched")
-        view = release_view(lab, slug, number, term)
+        view = release_view(lab, slug, number)
         c.note(f"built report with {label}: HTTP {status} mismatched {mismatched}; release build {view['build']}")
         expect(status == 400 and view["build"] != "built", f"{label} was accepted: {status} {body}")
     return entry
 
 
-def build_and_review(lab, c, slug, ws, text, number, term="rel", forge=False):
-    saved = save_change(lab, term, slug, ws, text, f"release {number}")
+def build_and_review(lab, c, slug, text, number, forge=False):
+    saved = save_change(lab, slug, text, f"release {number}")
     started = time.monotonic()
-    dev = lab.cli_ok(BOB, term, "deploy", "dev", slug)
+    dev = lab.cli_ok(BOB, "deploy", "dev", slug)
     expect(dev.get("number") == number, f"deploy dev returned {dev}")
     requested_rev = dev["dev"]["revision"]
     if forge:
-        forged_builds(lab, c, slug, number, term)
+        forged_builds(lab, c, slug, number)
     view = {}
 
     def serving():
-        view.update(release_view(lab, slug, number, term))
+        view.update(release_view(lab, slug, number))
         return view["build"] == "built" and view["dev"]["observed"] == "serving"
 
     lab.deploy_until("dev", serving, f"release {number} built and serving for review")
@@ -1395,7 +1155,7 @@ def check_build_env(lab, c, release_id):
     c.note(f"variables the build received: {names}")
     expect(not extra, f"the build received variables outside the allowed list: {extra}")
     expect("ADB_BUILD_E2E_MARK" in names and "ADB_E2E_NOT_FOR_BUILDS" not in names
-           and not {"ADB_JWT_SECRET", "ADB_TICKET_SECRET", "ADB_INTERNAL_SECRET"} & set(names), "the build environment is not the allowed list")
+           and "ADB_JWT_SECRET" not in names, "the build environment is not the allowed list")
 
 
 def prod_entries(lab, app_id):
@@ -1414,7 +1174,7 @@ def portal_refusals(lab, c, url):
     ]
     for label, user, headers, want in cases:
         status, _, raw = lab.portal_post(user, local, cookie, token, headers=headers)
-        state = lab.cli_ok(BOB, "rel", "confirm", "status", cid)["state"]
+        state = lab.cli_ok(BOB, "confirm", "status", cid)["state"]
         c.note(f"portal POST with {label}: HTTP {status}; confirmation {state}")
         expect(status == want and state == "pending", f"portal POST with {label}: {status} {raw[:200]!r}")
     status, _, _ = http("GET", local, headers=bearer)
@@ -1454,27 +1214,27 @@ def observed_refusals(lab, c, app_id, live, other, serve_rev):
 
 
 def s5_release(lab, c):
-    app = create_app(lab, "rel", "Release check", "e2e-release")["app"]
-    ws = open_app(lab, "rel", "e2e-release")
+    app = create_app(lab, "Release check", "e2e-release")["app"]
+    open_app(lab, "e2e-release")
     repo = lab.repo_id("e2e-release")
-    STATE.update(s5_app=app, s5_ws=ws, s5_repo=repo)
-    r1 = build_and_review(lab, c, "e2e-release", ws, "\nRelease one.\n", 1, forge=True)
+    STATE.update(s5_app=app, s5_repo=repo)
+    r1 = build_and_review(lab, c, "e2e-release", "\nRelease one.\n", 1, forge=True)
     check_build_env(lab, c, r1["release_id"])
 
-    asked = lab.cli_ok(BOB, "rel", "release", "request", "e2e-release", "1")
+    asked = lab.cli_ok(BOB, "release", "request", "e2e-release", "1")
     conf = asked["confirmation"]
-    pending = lab.cli_ok(BOB, "rel", "confirm", "status", conf["id"])
+    pending = lab.cli_ok(BOB, "confirm", "status", conf["id"])
     c.note(f"release request 1: confirmation {conf['id']} ({conf['kind']}, {conf['required_role']}) state {pending['state']}; "
            f"also required {[a['required_role'] for a in asked.get('also_required', [])]}")
     expect(pending["state"] == "pending", f"confirm status: {pending}")
     s_api, _, _ = lab.api(BOB, "POST", f"/api/v1/confirmations/{conf['id']}", body={"decision": "confirm"})
     s_json, _, _ = lab.api(BOB, "POST", f"/portal/confirm/{conf['id']}", body={"decision": "confirm"}, headers=BROWSER_POST)
-    still = lab.cli_ok(BOB, "rel", "confirm", "status", conf["id"])["state"]
+    still = lab.cli_ok(BOB, "confirm", "status", conf["id"])["state"]
     c.note(f"JSON POST to the confirmation API: {s_api}; JSON POST to the portal page: {s_json}; state {still}")
     expect(s_api >= 400 and s_json >= 400 and still == "pending", "a JSON route changed the confirmation")
     portal_refusals(lab, c, conf["url"])
     lab.decide_all(asked)
-    done = lab.cli_ok(BOB, "rel", "confirm", "status", conf["id"])
+    done = lab.cli_ok(BOB, "confirm", "status", conf["id"])
     expect(done["state"] == "confirmed" and done.get("decided_by_upn") == BOB, f"after the portal: {done}")
     entries = prod_entries(lab, app["id"])
     c.note(f"portal confirm by owner: {done['state']}; prod desired {[(d['release_number'], d['state'], d['revision']) for d in entries]}")
@@ -1488,8 +1248,8 @@ def s5_release(lab, c):
     expect(stamps.get("adb-app-id") == app["id"] and stamps.get("adb-env-id") == app["env_id"], f"repository stamps {stamps}")
     expect(main == r1["source_commit"], f"main {main} != release 1 commit {r1['source_commit']}")
 
-    r2 = build_and_review(lab, c, "e2e-release", ws, "\nRelease two.\n", 2)
-    code, out = lab.cli(BOB, "rel", "release", "rollback", "e2e-release", "--to", "2")
+    r2 = build_and_review(lab, c, "e2e-release", "\nRelease two.\n", 2)
+    code, out = lab.cli(BOB, "release", "rollback", "e2e-release", "--to", "2")
     main_now = lab.git(repo, "rev-parse", "main").stdout.strip()
     message = ((out or {}).get("error") or {}).get("message", "")
     c.note(f"rollback to release 2 (built, reviewed, never promoted): exit {code} {message[:100]!r}; main {main_now[:12]}")
@@ -1497,7 +1257,7 @@ def s5_release(lab, c):
            f"a rollback to a never-promoted release: exit {code} {out}")
     expect(not any(d["release_number"] == 2 for d in prod_entries(lab, app["id"])), "the refused rollback reached prod desired")
 
-    asked = lab.cli_ok(BOB, "rel", "release", "request", "e2e-release", "2")
+    asked = lab.cli_ok(BOB, "release", "request", "e2e-release", "2")
     lab.decide_all(asked)
     lab.deploy_until("prod", lambda: release_view(lab, "e2e-release", 2)["prod"]["observed"] == "serving", "release 2 serving in prod")
     p2 = release_view(lab, "e2e-release", 2)["prod"]["revision"]
@@ -1505,7 +1265,7 @@ def s5_release(lab, c):
     c.note(f"release 2 promoted: prod revision {p1} -> {p2}; main {main[:12]}")
     expect(main == r2["source_commit"] and p2 > p1, "main did not fast-forward to release 2 at a new revision")
 
-    asked = lab.cli_ok(BOB, "rel", "release", "rollback", "e2e-release", "--to", "1")
+    asked = lab.cli_ok(BOB, "release", "rollback", "e2e-release", "--to", "1")
     expect(asked["confirmation"]["kind"] == "rollback", f"rollback returned {asked}")
     lab.decide_all(asked)
     entries = prod_entries(lab, app["id"])
@@ -1525,16 +1285,13 @@ def s5_release(lab, c):
     c.note(f"draft after the rollback: {subject!r}, tree == release 1: {same_tree}, parent == release 2: {parent == r2['source_commit']}")
     expect(same_tree and parent == r2["source_commit"], "the rollback did not append release 1's tree to the draft")
 
-    # The open workspace has no edits of its own and is behind the checkpoint.
-    status = helper_status(lab, ws)
-    code, synced, err = lab.helper(ws, "app", "save", "--request-id", f"behind-{uuid.uuid4()}", "--json")
-    head = lab.git(repo, "rev-parse", "draft").stdout.strip()
-    same, diff = tree_matches(lab, repo, "draft", ws)
-    c.note(f"helper status after the rollback: behind {status.get('behind')} dirty {status.get('dirty')}; "
-           f"save with no edits: exit {code} kind {(synced or {}).get('kind')} commit {(synced or {}).get('commit', '')[:12]}; disk == draft {same}")
-    expect(status.get("behind") is True and status.get("dirty") is False, f"status: {status}")
-    expect(code == 0 and synced and synced.get("kind") == "synced" and synced.get("commit") == head and same,
-           f"save with no local edits behind the draft: {synced} {err[-300:]} {diff}")
+    # The folder is behind the rollback: it is refused until it takes the new draft.
+    status, body = post_save(lab, "e2e-release", save_request(lab, "e2e-release"))
+    open_app(lab, "e2e-release")
+    same, diff = tree_matches(lab, repo, "draft", "e2e-release")
+    c.note(f"save from the folder after the rollback: HTTP {status}, reason {reason_of(body)}; filled again, folder == draft {same}")
+    expect(status == 409 and reason_of(body) == "save_parent_mismatch", f"a save behind the rollback: {status} {body}")
+    expect(same, f"the folder differs from the draft it was filled from: {diff}")
 
     live, other = release_view(lab, "e2e-release", 1), release_view(lab, "e2e-release", 2)
     observed_refusals(lab, c, app["id"], live, other, serve[0]["revision"])
@@ -1553,11 +1310,11 @@ def s5_release(lab, c):
 def s6_viewing(lab, c):
     app = STATE["s5_app"]
     host = f"{app['slug']}.{PROD_DOMAIN}"
-    change = lab.cli_ok(BOB, "rel", "access", "grant", "e2e-release", CAROL)
+    change = lab.cli_ok(BOB, "access", "grant", "e2e-release", CAROL)
     pending = change["pending"]
     roles = [pending["confirmation"]["required_role"]] + [a["required_role"] for a in pending.get("also_required", [])]
     lab.decide_all(pending)
-    grants = lab.cli_ok(BOB, "rel", "access", "list", "e2e-release")["grants"]
+    grants = lab.cli_ok(BOB, "access", "list", "e2e-release")["grants"]
     c.note(f"access grant {CAROL}: confirmations by {roles}; grants now {[g['display_name'] for g in grants]}")
     expect(any(g["principal_id"].endswith("c0c1") for g in grants), "the grant is not listed after both confirmations")
 
@@ -1623,7 +1380,7 @@ def s6_viewing(lab, c):
     c.note(f"authz as a non-viewer (admin, approver): {status}")
     expect(status == 403, f"non-viewer got {status}")
 
-    lab.cli_ok(BOB, "rel", "access", "revoke", "e2e-release", CAROL)
+    lab.cli_ok(BOB, "access", "revoke", "e2e-release", CAROL)
     status = lab.gateway(host, cookie=carol)[0]
     c.note(f"authz after access revoke: {status}")
     expect(status == 403, f"revoked viewer got {status}")
@@ -1631,7 +1388,7 @@ def s6_viewing(lab, c):
     bob = lab.sign_in(BOB, host)["cookie"]
     before = lab.gateway(host, cookie=bob)[0]
     r0 = release_view(lab, "e2e-release", 1)["prod"]["revision"]
-    lab.cli_ok(DANA, "dana", "admin", "pause", "e2e-release", "--reason", "apps-e2e pause check")
+    lab.cli_ok(DANA, "admin", "pause", "e2e-release", "--reason", "apps-e2e pause check")
     status, _, bodies["paused"] = lab.gateway(host, cookie=bob)
     entries = prod_entries(lab, app["id"])
     r1 = next(d["revision"] for d in entries if d["release_number"] == 1)
@@ -1642,66 +1399,37 @@ def s6_viewing(lab, c):
     named = [k for k, v in bodies.items() if any(n.encode() in v for n in ("Bob", BOB, "bob", "Builder"))]
     c.note(f"403 bodies (sha256): {distinct}; bodies naming the owner: {named}")
     expect(len(set(distinct.values())) == 1 and not named, "the refusals differ or name the owner")
-    lab.cli_ok(DANA, "dana", "admin", "resume", "e2e-release")
+    lab.cli_ok(DANA, "admin", "resume", "e2e-release")
     r2 = next(d["revision"] for d in prod_entries(lab, app["id"]) if d["release_number"] == 1)
     lab.deploy_until("prod", lambda: release_view(lab, "e2e-release", 1)["prod"]["observed"] == "serving", "serving after resume")
     c.note(f"prod revisions: before pause {r0}, paused {r1}, resumed {r2}; authz calls so far {lab.authz_calls}, none set a cookie")
     expect(r2 > r1 and lab.gateway(host, cookie=bob)[0] == 200, "resume did not take a new revision or did not allow the owner")
 
 
-def s7_held_disk(lab, c):
-    create_app(lab, "held", "Held check", "e2e-held")
-    ws = open_app(lab, "held", "e2e-held")
-    target = lab.project(ws) / "PROJECT.md"
-    target.write_text(target.read_text() + "\nNot saved.\n")
-    quota = lab.cli_ok(BOB, "held", "ws", "list")["quota"]
-    code, out, err = lab.helper(ws, "stop", "--json")
-    c.note(f"workspace-ctl stop with unsaved edits: exit {code}")
-    expect(code == 0, f"stop: {out} {err[-300:]}")
-    disk = lab.psql(f"select disk_state from workspaces where id = '{ws}'")
-    expect(disk == "dirty", f"disk_state after the stop is {disk!r}")
-    gone = lab.cli_ok(BOB, "held", "ws", "rm", ws, "--yes")
-    after = lab.cli_ok(BOB, "held", "ws", "list")["quota"]
-    c.note(f"ws rm: deleted {gone['deleted']} held_until {gone.get('held_until')}; total {quota['total_workspaces']} -> {after['total_workspaces']}")
-    expect(not gone["deleted"] and gone.get("held_until"), f"ws rm returned {gone}")
-    expect(after["total_workspaces"] == quota["total_workspaces"] - 1, "the held disk still counts against quota")
-    held = lab.cli_ok(DANA, "dana", "admin", "held")["held"]
-    row = next((h for h in held if h["workspace_id"] == ws), None)
-    c.note(f"admin held: {row and (row['disk_state'], row['reason'], row['held_until'])}")
-    expect(row and row["disk_state"] == "dirty", f"admin held lists {held}")
-    status = lab.cli_ok(BOB, "held", "app", "status", "e2e-held")
-    expect(any(h["workspace_id"] == ws for h in status.get("held", [])), "app status does not show the held disk")
-    lab.cli_ok(DANA, "dana", "admin", "held-release", ws, "--action", "discard", "--reason", "apps-e2e discard")
-    held = lab.cli_ok(DANA, "dana", "admin", "held")["held"]
-    left = lab.psql(f"select desired_state || ' ' || coalesce(held_until::text, '-') from workspaces where id = '{ws}'")
-    c.note(f"after held-release discard: listed {any(h['workspace_id'] == ws for h in held)}; workspace row {left!r}")
-    expect(not any(h["workspace_id"] == ws for h in held), "the discarded disk is still held")
-
-
-def promote(lab, slug, number, term):
-    lab.decide_all(lab.cli_ok(BOB, term, "release", "request", slug, str(number)))
-    lab.deploy_until("prod", lambda: release_view(lab, slug, number, term)["prod"]["observed"] == "serving",
+def promote(lab, slug, number):
+    lab.decide_all(lab.cli_ok(BOB, "release", "request", slug, str(number)))
+    lab.deploy_until("prod", lambda: release_view(lab, slug, number)["prod"]["observed"] == "serving",
                      f"{slug} release {number} serving")
 
 
 def admin_row(lab, slug):
-    return next(r for r in lab.cli_ok(DANA, "dana", "admin", "apps")["apps"] if r["app"]["slug"] == slug)
+    return next(r for r in lab.cli_ok(DANA, "admin", "apps")["apps"] if r["app"]["slug"] == slug)
 
 
 def s8_restore_reconcile(lab, c):
-    app, ws, repo = STATE["s5_app"], STATE["s5_ws"], STATE["s5_repo"]
+    app, repo = STATE["s5_app"], STATE["s5_repo"]
     host = f"{app['slug']}.{PROD_DOMAIN}"
     # A second app, live in prod, to be paused after the dump.
-    pause_app = create_app(lab, "pause", "Pause check", "e2e-pause")["app"]
-    pause_ws = open_app(lab, "pause", "e2e-pause")
-    build_and_review(lab, c, "e2e-pause", pause_ws, "\nPause check.\n", 1, term="pause")
-    promote(lab, "e2e-pause", 1, "pause")
+    pause_app = create_app(lab, "Pause check", "e2e-pause")["app"]
+    open_app(lab, "e2e-pause")
+    build_and_review(lab, c, "e2e-pause", "\nPause check.\n", 1)
+    promote(lab, "e2e-pause", 1)
     pause_host = f"e2e-pause.{PROD_DOMAIN}"
 
-    lab.decide_all(lab.cli_ok(BOB, "rel", "access", "grant", "e2e-release", CAROL)["pending"])
+    lab.decide_all(lab.cli_ok(BOB, "access", "grant", "e2e-release", CAROL)["pending"])
     carol = lab.sign_in(CAROL, host)["cookie"]
     expect(lab.gateway(host, cookie=carol)[0] == 200, "the viewer is not allowed before the dump")
-    pending = lab.cli_ok(BOB, "rel", "release", "request", "e2e-release", "2")["confirmation"]
+    pending = lab.cli_ok(BOB, "release", "request", "e2e-release", "2")["confirmation"]
     c.note(f"before the dump: e2e-pause live; grant for {CAROL} active; release 2 request {pending['id']} pending")
 
     uid = f"{os.getuid()}:{os.getgid()}"
@@ -1713,14 +1441,14 @@ def s8_restore_reconcile(lab, c):
     dump = sorted(lab.backups.glob("adb-*.dump"))[-1]
     c.note(f"backup.sh in {BACKUP}: {dump.name} ({dump.stat().st_size} bytes)")
 
-    r3 = build_and_review(lab, c, "e2e-release", ws, "\nRelease three, after the dump.\n", 3)
-    promote(lab, "e2e-release", 3, "rel")
-    review = lab.cli_ok(BOB, "rel", "access", "grant", "e2e-release", CAROL, "--review", "3")
+    r3 = build_and_review(lab, c, "e2e-release", "\nRelease three, after the dump.\n", 3)
+    promote(lab, "e2e-release", 3)
+    review = lab.cli_ok(BOB, "access", "grant", "e2e-release", CAROL, "--review", "3")
     lab.decide_all(review["pending"])
-    lab.cli_ok(DANA, "dana", "admin", "pause", "e2e-pause", "--reason", "apps-e2e pause after the dump")
-    lab.deploy_until("prod", lambda: release_view(lab, "e2e-pause", 1, "pause")["prod"]["observed"] == "stopped",
+    lab.cli_ok(DANA, "admin", "pause", "e2e-pause", "--reason", "apps-e2e pause after the dump")
+    lab.deploy_until("prod", lambda: release_view(lab, "e2e-pause", 1)["prod"]["observed"] == "stopped",
                      "e2e-pause stopped")
-    paused_rev = release_view(lab, "e2e-pause", 1, "pause")["prod"]["revision"]
+    paused_rev = release_view(lab, "e2e-pause", 1)["prod"]["revision"]
     head = lab.git(repo, "rev-parse", "draft").stdout.strip()
     c.note(f"after the dump: e2e-release release 3 live (main {lab.git(repo, 'rev-parse', 'main').stdout.strip()[:12]}), "
            f"review grant on 3, draft {head[:12]}; e2e-pause paused, stopped at prod revision {paused_rev}")
@@ -1740,7 +1468,7 @@ def s8_restore_reconcile(lab, c):
 
     owner = lab.sign_in(BOB, host)["cookie"]
     as_owner, as_viewer = lab.gateway(host, cookie=owner)[0], lab.gateway(host, cookie=carol)[0]
-    code, out = lab.cli(BOB, "rel", "release", "request", "e2e-release", "2")
+    code, out = lab.cli(BOB, "release", "request", "e2e-release", "2")
     local = lab.url + pending["url"][len(PORTAL):]
     page_status, page_hdrs, page = http("GET", local, headers={"X-Dev-User": BOB})
     form = re.search(rb'name="csrf" value="([^"]+)"', page)
@@ -1749,19 +1477,19 @@ def s8_restore_reconcile(lab, c):
         portal_status = lab.portal_post(BOB, local, cookie, form.group(1).decode())[0]
     else:
         portal_status = f"page {page_status} without a decision form"
-    state = lab.cli_ok(BOB, "rel", "confirm", "status", pending["id"])["state"]
+    state = lab.cli_ok(BOB, "confirm", "status", pending["id"])["state"]
     c.note(f"restore pending: owner authz {as_owner}, granted viewer authz {as_viewer}; release request: exit {code} "
            f"reason {reason_of(out)}; portal confirm of the dumped request: {portal_status}, state {state}")
     expect(as_owner == 200 and as_viewer == 403, "restore pending does not limit viewing to owners")
     expect(code != 0 and reason_of(out) == "restore_pending", f"a release request during restore pending: {out}")
     expect(portal_status != 200 and state == "pending", "a confirmation was decided while the restore is pending")
 
-    code, out = lab.cli(DANA, "dana", "admin", "reconcile")
+    code, out = lab.cli(DANA, "admin", "reconcile")
     expect(code != 0 and reason_of(out) == "deployer_not_reported", f"reconcile before the deployers reported: {out}")
     for target in ("dev", "prod"):
         result = lab.deployers[target].run_pass()
         c.note(f"{target} deployer on the restored database: refused {result['refused']}; ack {result['ack']}")
-    report = lab.cli_ok(DANA, "dana", "admin", "reconcile")
+    report = lab.cli_ok(DANA, "admin", "reconcile")
     flag = lab.psql("select count(*) from adb_control_flags where name = 'restore_pending'")
     c.note(f"admin reconcile once both reported: {json.dumps(report)[:700]}; restore_pending rows {flag}")
     expect(flag == "0", "admin reconcile left the restore_pending mark")
@@ -1774,7 +1502,7 @@ def s8_restore_reconcile(lab, c):
     c.note(f"e2e-pause after reconcile: state {row['app'].get('state')}")
     expect(row["app"].get("state") == "paused", f"the pause made after the dump did not survive: {row['app']}")
     expect(lab.gateway(pause_host, cookie=lab.sign_in(BOB, pause_host)["cookie"])[0] == 403, "the paused app still serves its owner")
-    state = lab.cli_ok(BOB, "rel", "confirm", "status", pending["id"])["state"]
+    state = lab.cli_ok(BOB, "confirm", "status", pending["id"])["state"]
     after = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
     carol = lab.sign_in(CAROL, host)["cookie"]
     denied = lab.gateway(host, cookie=carol)[0]
@@ -1804,14 +1532,14 @@ def s10_real_build_script_offline(lab, c):
     lab.build_mode = "offline"
     try:
         lab.restart_server()
-        create_app(lab, "build", "Build check", "e2e-build")
-        ws = open_app(lab, "build", "e2e-build")
-        saved = save_change(lab, "build", "e2e-build", ws, "\nBuild check.\n", "build check")
-        dev = lab.cli_ok(BOB, "build", "deploy", "dev", "e2e-build")
+        create_app(lab, "Build check", "e2e-build")
+        open_app(lab, "e2e-build")
+        saved = save_change(lab, "e2e-build", "\nBuild check.\n", "build check")
+        dev = lab.cli_ok(BOB, "deploy", "dev", "e2e-build")
         view = {}
 
         def finished():
-            view.update(lab.cli_ok(BOB, "build", "deploy", "status", "e2e-build", "--release", "1"))
+            view.update(lab.cli_ok(BOB, "deploy", "status", "e2e-build", "--release", "1"))
             lab.deployers["dev"].run_pass()
             return view["build"] in ("failed", "built")
 
@@ -1841,13 +1569,12 @@ def s10_real_build_script_offline(lab, c):
 
 
 SCENARIOS = [
-    ("s1", "create, open, edit, save (MCP)", s1_create_open_edit_save, []),
+    ("s1", "create, edit, save", s1_create_edit_save, []),
     ("s2", "frozen dependencies, rejected and oversize files", s2_frozen_and_rejected, ["s1"]),
     ("s3", "crash between ref and database", s3_crash_between_ref_and_db, []),
-    ("s4", "one writer", s4_one_writer, []),
+    ("s4", "a copy that is behind", s4_stale_copy, []),
     ("s5", "release path and deployer contract", s5_release, []),
     ("s6", "viewing and sign-in", s6_viewing, ["s5"]),
-    ("s7", "held disk", s7_held_disk, []),
     ("s8", "restore and reconcile", s8_restore_reconcile, ["s5"]),
     ("s10", "real local-build.sh to its first docker step", s10_real_build_script_offline, []),
 ]
@@ -1857,7 +1584,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--keep", action="store_true", help="leave target-scratch/apps-e2e for inspection")
     parser.add_argument("--skip-build", action="store_true", help="use the stand-in build instead of docker")
-    parser.add_argument("--only", help="comma-separated scenario IDs (s1..s8, s10)")
+    parser.add_argument("--only", help="comma-separated scenario IDs (s1..s6, s8, s10)")
     opts = parser.parse_args()
     only = set(opts.only.split(",")) if opts.only else None
     started = time.monotonic()

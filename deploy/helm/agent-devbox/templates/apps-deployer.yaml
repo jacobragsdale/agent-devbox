@@ -1,6 +1,6 @@
 {{- /*
 One deployer per enabled target. It holds that target's namespace RBAC and registry
-credentials and nothing else: no database, SSH CA or source-write credentials, and no
+credentials and nothing else: no database or source-write credentials, and no
 inbound port. It polls the API with a bearer token. See docs/apps.md, "Pieces".
 */ -}}
 {{- if .Values.apps.enabled }}

@@ -5,7 +5,7 @@
 #
 #   adb-app-install [PROJECT_ROOT]     (default: the current directory)
 #
-# The project's scripts/dev.sh runs it on a fresh workspace, and devbox.toml runs it as the first check. It is
+# The project's scripts/dev.sh runs it in a fresh folder, and devbox.toml runs it as the first check. It is
 # quick when everything is already installed, and repairs node_modules or .venv when they no longer match the locks.
 # It never reaches the network: a package missing from the image fails here, as it would in the release build.
 set -euo pipefail

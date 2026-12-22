@@ -1,7 +1,6 @@
 //! Managed applications (`docs/apps.md`): the app record, saves and restores on the
-//! source host, the writer session, the rules that protect the only copy of unsaved work
-//! on a workspace disk, and the release, access and confirmation rules that decide what
-//! runs where and who may see it.
+//! source host, and the release, access and confirmation rules that decide what runs where
+//! and who may see it.
 //!
 //! PostgreSQL is the enforcement point. The source host stores source; nothing here
 //! trusts it for a decision beyond "which commit does `draft` point at". The deployers
@@ -12,7 +11,6 @@ pub mod access;
 pub mod admin;
 pub mod confirm;
 pub mod deployer_api;
-pub mod disks;
 pub mod gateway;
 pub mod io_lock;
 pub mod maintenance;
@@ -25,7 +23,6 @@ pub mod releases;
 pub mod routes;
 pub mod save;
 pub mod secrets;
-pub mod session;
 pub mod store;
 pub mod templates;
 pub mod web;
@@ -40,10 +37,7 @@ use crate::auth::{CallerIdentity, DirectoryError};
 use crate::error::ApiError;
 use crate::store::StoreError;
 
-pub use store::{
-    AppRecord, AppStore, DraftPointer, EditorSessionRecord, NewOperation, OperationRecord,
-    OperationState,
-};
+pub use store::{AppRecord, AppStore, DraftPointer, NewOperation, OperationRecord, OperationState};
 
 /// App settings that are not part of the store or the source host.
 #[derive(Debug, Clone)]
@@ -51,7 +45,7 @@ pub struct AppSettings {
     /// Public base URL of the management site (API and portal), used for confirmation
     /// links. PORT: the work management origin.
     pub portal_url: String,
-    /// Directory group whose members administer apps (held disks, pause, reconcile).
+    /// Directory group whose members administer apps (pause, reconcile).
     pub admin_group: Option<String>,
     /// Directory group whose members approve new production audiences.
     pub approver_group: Option<String>,
@@ -103,9 +97,7 @@ pub const REASON_REQUEST_ID_REUSED: &str = "request_id_reused";
 pub(crate) fn app_store_err(err: StoreError) -> ApiError {
     match err {
         StoreError::Missing(what) => ApiError::not_found(format!("{what} not found")),
-        StoreError::NotFound => ApiError::not_found("workspace not found"),
         StoreError::Conflict(msg) => ApiError::conflict(msg),
-        StoreError::QuotaExceeded(msg) => ApiError::new(ErrorCode::QuotaExceeded, msg),
         other => ApiError::internal(other.to_string()),
     }
 }

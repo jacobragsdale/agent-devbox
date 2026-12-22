@@ -2,7 +2,7 @@
 
 `templates/dashboard` is the starting point for a managed app (see [apps.md](apps.md)): a read-only, stateless
 dashboard with a React and TypeScript frontend on Basis UI and a FastAPI backend, shipped as one container. This page
-covers what the template gives an app, how its dependencies stay fixed, the development image its workspaces run, the
+covers what the template gives an app, how its dependencies stay fixed, the development image that previews it, the
 release recipe and workflow that build it, the checks that hold all of it together, and what was measured.
 
 ## What an app gets
@@ -28,7 +28,7 @@ table, a detail page per milestone and one chart. The owner's agent changes it f
 | --- | --- |
 | `PROJECT.md` | The brief: purpose, decisions, limitations, unfinished work. The agent keeps it current. |
 | `AGENTS.md` | How to work on the app: where things are, the preview-check-save loop, common changes, the rules. |
-| `devbox.toml` | Preview, screenshot and check commands for the workspace helper. |
+| `devbox.toml` | Preview, screenshot and check commands. |
 | `scripts/dev.sh` | The preview: installs on first open, runs FastAPI and Vite, stops both on SIGTERM. |
 | `.gitignore` | `SAVE_IGNORED_DIRS`, screenshots and `.env` files. |
 | `frontend/package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | Frozen. |
@@ -53,9 +53,8 @@ Five files are frozen: `frontend/package.json`, `frontend/pnpm-lock.yaml`, `fron
 byte for byte.
 
 - **Save** refuses a change to one (the server hashes them from `template.toml` of the app's template version).
-- **Check**: the helper's built-in `dependencies` check compares them too, before the project's own checks.
-- **Workspace**: the development image holds every package the lockfiles name; `adb-app-install` installs offline,
-  with install scripts off. A workspace has no network, so `pnpm add` or `uv add` cannot fetch anything.
+- **Preview**: the development image holds every package the lockfiles name; `adb-app-install` installs offline,
+  with install scripts off. It runs with no network, so `pnpm add` or `uv add` cannot fetch anything.
 - **Release**: the recipe recomputes the hashes from `templates/dashboard/template.toml` in the pipeline's own copy
   and refuses the tree before installing anything. The install steps see only the five frozen files (and the Basis UI
   tarball); app code is copied in afterwards and runs with no network.
@@ -79,7 +78,6 @@ not export. The template uses only exported names, and `AGENTS.md` tells the age
    manifests did not change; `--fresh` resolves everything again.
 4. `scripts/template-check.sh` rebuilds the development image and a release from the new version and runs every check.
 5. Publish the development image and scan it, and the release image the check built, once (PORT: the image scanner).
-6. Update `catalog/` to the new development image digest.
 
 The pipeline builds one template version: `build.sh` refuses an app whose `template_version` differs from
 `template.toml`. Moving the template moves every app's next release with it, so an app on the old version needs its
@@ -87,7 +85,8 @@ frozen files upgraded (the server's job) or a pipeline commit that still has the
 
 ## devbox.toml
 
-The workspace helper reads it; every command runs with `bash -lc` in `/work/repo`. The schema the helper accepts:
+The commands that preview, screenshot and check the app, each run with `bash -lc` in `/work/repo`. Today only
+`scripts/workspace-resource-test.sh` reads it. The remote preview will too. The schema:
 
 ```toml
 [preview]                 # optional; command is required when the section exists
@@ -98,7 +97,7 @@ health_path = "/"         # default "/"; healthy is a 2xx or 3xx from 127.0.0.1
 command = 'adb-screenshot "$ADB_SCREENSHOT_URL" "$ADB_SCREENSHOT_OUT" --width "$ADB_SCREENSHOT_WIDTH" --height "$ADB_SCREENSHOT_HEIGHT"'
 
 [[check]]                 # up to 20, run in order
-name = "typecheck"        # 1-64 characters, unique; `dependencies` is reserved for the helper's own check
+name = "typecheck"        # 1-64 characters, unique
 command = "cd frontend && node_modules/.bin/tsc --noEmit"
 timeout_secs = 300        # default 120, 1-900
 ```
@@ -108,13 +107,13 @@ is at most 64 KiB. The template's checks are `install`, `typecheck`,
 `frontend tests`, `frontend build` and `backend tests`, the same steps the recipe runs.
 
 The template sets `[screenshot]` because the page renders after `load` and the chart draws in a worker. Chromium's
-own `--screenshot` with the helper's flags captured a blank page at 1 CPU and loading placeholders at 2 CPUs;
+own `--screenshot` captured a blank page at 1 CPU and loading placeholders at 2 CPUs;
 `adb-screenshot` waits until no request has been in flight for 750 ms and captured the finished page every time.
 
 ## The development image
 
-`examples/apps-dashboard/Dockerfile`, built on `base-image/` (Debian 12, user `dev`, UID 1000, `HOME=/work/.home`).
-`docker-bake.hcl` builds it locally with the base image in the same session.
+`examples/apps-dashboard/Dockerfile` (Debian 12, user `dev`, UID 1000, `HOME=/work/.home`). `docker-bake.hcl` builds it
+locally.
 
 | Path | What |
 | --- | --- |
@@ -212,17 +211,19 @@ No job can push an image. The dev deployer imports `image-<release_id>` (`crates
 | Script | What |
 | --- | --- |
 | `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`adb-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `workspace-resource-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`ADB_BASIS_UI_TGZ`). |
-| `scripts/workspace-resource-test.sh [--cpus N] [--memory-mib N]` | A workspace's loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
+| `scripts/workspace-resource-test.sh [--cpus N] [--memory-mib N]` | The preview loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
 | `scripts/pipeline-check.py` | The workflow's rules: top-level and job keys from an allowlist (no top-level `env` or `defaults`, no job-level `uses`, `secrets`, `environment` or `container`), the expected `runs-on` per job, exact permissions per job (`id-token` nowhere), `secrets` only in fetch, no `github.token`, no content App secret names, the input check first in fetch and `needs: fetch` on build, an allowlist of SHA-pinned actions per job (so no checkout in build), exactly the artifact names each job may download or upload, no expressions in `run:`, no YAML anchors and no flow collections. Then it runs 38 rule-breaking copies of the workflow and fails unless each is refused for its rule, then actionlint if it is installed. |
 
 ## Measured
 
-On the home server (Docker 29.9, cgroup v2, shared with about 20 other containers), 2026-12-20, template 1.0.0.
+On the home server (Docker 29.9, cgroup v2, shared with about 20 other containers), 2026-12-20, template 1.0.0. A rerun on
+2026-12-21, after the base image was folded in: image 1.78 GB in 103 s, cold start 5.7 s, screenshot 2.9 s, checks 11.0 s,
+peak process memory 825 MiB.
 
 | What | Result |
 | --- | --- |
 | Development image build, empty builder | 109 s; 1.81 GB; offline install inside the build 10-11 s |
-| Workspace at 1 CPU, 1536 MiB, no network: cold start (first-open install, then Vite and FastAPI healthy) | 5.2-5.9 s (install 2 s) |
+| Preview at 1 CPU, 1536 MiB, no network: cold start (first-open install, then Vite and FastAPI healthy) | 5.2-5.9 s (install 2 s) |
 | Screenshot with `[screenshot]` (`adb-screenshot`) | 2.6-3.3 s |
 | Checks: install, typecheck, frontend tests, frontend build, backend tests | 0.2, 1.4, 2.8, 5.2, 0.9 s; 10.1-10.5 s in all |
 | Peak process memory (anon) | 841-866 MiB, while Vite, FastAPI and Chromium all ran; 519 MiB in `vp build` |
@@ -244,7 +245,7 @@ environment variable except the Python image's public `GPG_KEY` (its release-sig
 frontend steps and 10001 for backend tests. As a `postinstall` script it never ran: adding it changes `package.json`,
 so the recipe refused the tree at `frozen_files`.
 
-Not measured here: a workspace pod on the cluster (the numbers are from `docker run` with the same limits), GitHub
+Not measured here: a preview on a cluster (the numbers are from `docker run` with the same limits), GitHub
 Actions runs of the workflow (checked statically and with actionlint only), and loading `image.tar` into a containerd
 image store.
 
@@ -257,7 +258,7 @@ image store.
 - Lockfiles: `uv.lock` records the URL of every wheel it names (here `files.pythonhosted.org`), and `uv sync --frozen`
   downloads from those URLs. At work, run `relock.sh --fresh` with `UV_INDEX_URL` set to the internal mirror, so the
   lock names the mirror, then cut a template version. `pnpm-lock.yaml` names no registry and follows `NPM_REGISTRY`.
-- Base image: `BASE_IMAGE` in `examples/apps-dashboard/Dockerfile` (`contoso.azurecr.io/agent-devbox/base`).
+- Base images: `BASE_IMAGE` (Debian) and `UV_IMAGE` in `examples/apps-dashboard/Dockerfile`, and the corporate root CA.
 - Basis UI tarball source: the internal feed or artifact store that publishes it; `vars.ADB_BASIS_UI_URL` for the
   workflow (reachable without credentials from the build job), the `vendor` build context for the development image.
 - Registry retention: keep untagged manifests from purges, since releases run by digest.

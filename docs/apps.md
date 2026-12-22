@@ -1,6 +1,6 @@
 # Managed applications
 
-A builder describes a tool in their desktop agent, tries it, shares it with a few colleagues and publishes it. **The application outlives the workspace.** The workspace is where its owner edits it.
+A builder describes a tool to their own AI agent, tries it, shares it with a few colleagues and publishes it. The agent edits ordinary files in a folder on the builder's computer. The service keeps the source, builds it and runs it.
 
 This is the design the code follows. One rule shapes it: **PostgreSQL and the per-target deployer are the only enforcement points. The source host stores source and runs builds.** No control depends on a branch rule, a pull request, a required reviewer, an environment approval or an attestation.
 
@@ -9,14 +9,16 @@ Wire types are in [`crates/protocol/src/apps.rs`](../crates/protocol/src/apps.rs
 ## Pieces
 
 ```text
-OpenCode on Windows ── agent-devbox mcp (stdio, one SSH session) ── management API ── PostgreSQL
-        │                         │                                   │        │
-   local write, edit        ssh via tunnel                     SourceHost   portal pages
-   and shell denied               │                            (GitHub)     (confirm, admin)
-                          workspace-ctl tool-server                  │
-                          in the private workspace         one platform workflow
-                                                           fetch → build
-                                                                     │
+Builder's agent ── files in a local folder
+      │
+agent-devbox CLI ── management API ── PostgreSQL
+                      │        │
+                 SourceHost   portal pages
+                  (GitHub)     (confirm, admin)
+                      │
+            one platform workflow
+               fetch → build
+                      │
 Viewer ── forward-auth proxy ── GET /gateway/v1/authz        image by digest
                  │                                                   │
           app Deployment  ◄── agent-devbox-deployer (one per target, polls the API) 
@@ -24,31 +26,28 @@ Viewer ── forward-auth proxy ── GET /gateway/v1/authz        image by di
 
 | Piece | Where | Holds |
 | --- | --- | --- |
-| Management API | `crates/server`, `--role api` | PostgreSQL, SSH CA, source host credentials, workspace cluster RBAC. **No app-cluster or registry credentials.** |
-| Tunnel | `crates/server`, `--role tunnel` | Unchanged. Relays SSH bytes only. |
+| Management API | `crates/server` | PostgreSQL and source host credentials. **No cluster or registry credentials.** |
+| CLI | `crates/cli` | The user's sign-in. It can revoke access at once, and can only *request* a grant, a release or a rollback. Those wait for a person on the portal page. |
 | Deployer | `crates/deployer`, one per target | That target's namespace RBAC and registry push. Polls the API, applies fixed manifests, reports what it observes. |
 | Source host | `crates/source` | `GitHubHost` at work, `LocalHost` for the lab, `MemoryHost` for tests. |
-| Helper | `crates/pod-init`, `workspace-ctl` | Workspace token. Runs the tool server, saves and hydrates the project. Commands the agent runs in the workspace run as the same user and can read that token. It can save and read its own app's draft, and nothing else: it cannot share, release or reach another app. |
-| Desktop adapter | `crates/cli`, `agent-devbox mcp` | The user's sign-in. One persistent SSH session per open app. |
 | Gateway | Traefik 3.8 or later, with its stock `forwardAuth` | A shared secret that proves to the API a request came through the proxy. It asks the API for every request. |
 
-The two server roles are unchanged. The gateway is configuration for a stock proxy plus routes on the API. The portal is two server-rendered pages on the API.
+The gateway is configuration for a stock proxy plus routes on the API. The portal is two server-rendered pages on the API.
 
-Operator steps are in [apps-operations.md](apps-operations.md), the desktop profile in [opencode.md](opencode.md), and the starter and build pipeline in [app-template.md](app-template.md).
+Operator steps are in [apps-operations.md](apps-operations.md), and the starter and build pipeline in [app-template.md](app-template.md).
 
 ## Records
 
-Migrations `0002_apps.sql` to `0004`. One row per thing, no separate draft, candidate or deployment tables.
+One row per thing, no separate draft, candidate or deployment tables.
 
 | Table | Purpose |
 | --- | --- |
-| `apps` | ID (12 lowercase alphanumerics), unique slug, name, purpose, SBU, env, owner, state (`active`, `paused`), repository ID and name, template and version, **draft pointer** (commit, tree digest, saved-at), writer session (ID, holder, expiry), `access_revision`, per-target `revision` counters |
+| `apps` | ID (12 lowercase alphanumerics), unique slug, name, purpose, SBU, env, owner, state (`active`, `paused`), repository ID and name, template and version, **draft pointer** (commit, tree digest, saved-at), `access_revision`, per-target `revision` counters |
 | `releases` | App, number, opaque `release_id`, source commit, build status, run ID and attempt, image digest, evidence, and **requested and observed state for dev and for prod** with the revision, expiry and message of each |
 | `grants` | App, scope (`prod` or one review release), principal kind and stable directory ID, display name, expiry, who granted it. A row exists only after confirmation. |
 | `confirmations` | Single-use, expiring request bound to the actor role and the exact change (kind, payload, access revision, image digest) |
-| `adb_control_flags` | Named marks: `restore_pending`, and one per app whose open workspace must sync |
+| `adb_control_flags` | Named marks, such as `restore_pending` |
 | `operations` | Idempotency and crash recovery: `(actor, kind, request_id)` unique, state, the inputs persisted **before** any source-host call, and the result |
-| `workspaces` (altered) | `app_id`, `disk_state` (`clean`, `dirty`, `unknown`), `held_until`, `held_reason`, `held_at` |
 
 Roles are **owner** (a column), **viewer** (a grant), **approver** and **admin** (two configured directory groups). Audiences are resolved in one directory, set by `--audience-directory`.
 
@@ -62,34 +61,18 @@ Roles are **owner** (a column), **viewer** (a grant), **approver** and **admin**
 
 ### Save
 
-Saves happen when the agent asks and before a stop. Nothing saves in the background.
+Saves happen when the agent asks. Nothing saves in the background. The app's owner sends them, and must still have access to its environment.
 
-1. The helper sends the complete project tree (`SaveRequest`) with the commit it was based on.
-2. The server validates it ([`validate_save`](../crates/source/src/validate.rs)). A change to a **frozen dependency file** refuses the whole save with `dependencies_frozen`. Any other refused file (suspected credential, workflow file, generated output, oversize, binary) is **named and left out**, the previous saved version of that path is kept, and the rest is saved as `saved_partial`. The helper does not send an oversize file. It lists the path as skipped and the server treats it the same way. A disk with a refused file differs from the draft, so it counts as unsaved. One read or save runs per app at a time (`app_busy` otherwise). An app whose template version is not installed refuses saves (`template_unknown`) until an administrator fixes it.
+1. The client sends the complete project tree (`SaveRequest`) with the commit it was based on.
+2. The server validates it ([`validate_save`](../crates/source/src/validate.rs)). A change to a **frozen dependency file** refuses the whole save with `dependencies_frozen`. Any other refused file (suspected credential, workflow file, generated output, oversize, binary) is **named and left out**, the previous saved version of that path is kept, and the rest is saved as `saved_partial`. A client may leave an oversize file out and list its path as skipped, and the server treats it the same way. One read or save runs per app at a time (`app_busy` otherwise). An app whose template version is not installed refuses saves (`template_unknown`) until an administrator fixes it.
 3. The server writes the operation row with parent, tree digest, author, message and a **commit timestamp** truncated to the second.
 4. It creates the commit on the host from that row, records the commit ID on the operation, advances `draft` without force, then updates the draft pointer and marks the operation done.
 
-A retry with the same `request_id` rebuilds the same commit from the persisted row. If the service died after the ref moved, the retry finds `draft` already at that commit and finishes the bookkeeping. One commit, no conflict. A different head is reported as `save_parent_mismatch` and nothing moves. When the disk already equals the new head, or has no edits of its own, the helper adopts the head and carries on. Only two diverged sides need the person to choose.
+A retry with the same `request_id` rebuilds the same commit from the persisted row. If the service died after the ref moved, the retry finds `draft` already at that commit and finishes the bookkeeping. One commit, no conflict. A save based on any other commit than the draft's is refused with `save_parent_mismatch` and nothing moves, so a folder that is behind cannot overwrite newer work.
 
 ### Dependencies
 
-Each template version lists its frozen files (both lockfiles and both manifests) with their SHA-256. The helper refuses `check` and the server refuses `save` when one differs. Workspaces have no egress and the build installs offline from the same locks, so an added package could never build. The agent is told to offer a supported alternative or a template upgrade request. The template is scanned once per version, not per app.
-
-### Disks
-
-A stop keeps the disk. Deleting an app workspace disk is allowed only when `disk_state` is `clean` (the helper reported a tree digest equal to the draft's at stop). A `dirty` or `unknown` disk is **held**: it leaves the builder's quota, shows in `app status` with the date it will be disposed of (`held_until`, 14 days), and an administrator can discard it, extend it or return it. The reconciler disposes of it after `held_until`. Revoking a builder's access stops the workspace and holds a dirty disk. The live app is a separate Deployment and keeps serving.
-
-## Editing from the desktop
-
-`agent-devbox mcp` is a stdio MCP server. For each open app it holds **one** SSH connection (the managed config, short-lived certificate and WebSocket tunnel already used for editors) running `workspace-ctl tool-server`, and speaks one JSON object per line (`ToolRequest`, `ToolReply`). The same connection carries the local preview forward on `127.0.0.1`. It closes after ten idle minutes so an idle chat does not renew the lease.
-
-- Every tool takes `app` explicitly. There is no current app, so a second chat cannot write without naming one.
-- OpenCode shares one adapter process between the chats of a folder. The adapter keys every open app, writer session and SSH connection by the chat ID sent with each call, so a second chat starts with nothing open.
-- `app_open` takes the writer session. A second chat gets `writer_session_active` and must ask to take over, which cuts the first chat's SSH connection before the new session is issued. The first chat's next call gets `writer_session_replaced`, `app_stop` included, so it cannot stop the workspace under the second. A tunnel ticket for an app workspace carries the session ID, and the relay checks it is still the live one when the connection opens. Status shows who holds the session and until when, never the ID.
-- Writes and edits carry the file revision last read. A mismatch is `revision_mismatch` and changes nothing.
-- A screenshot is a size-limited MCP image, never a CLI JSON field.
-- The managed OpenCode profile denies local `edit`, `write` and every local shell command, `agent-devbox` included: the adapter's tools cover the whole app journey, and an allowed command prefix can be escaped through PowerShell's argument syntax. That is desktop policy. The server-side rules above hold when it is absent.
-- The agent's tools can revoke access at once, and can only *request* a grant, a release or a rollback. Those wait for a person on the portal page.
+Each template version lists its frozen files (both lockfiles and both manifests) with their SHA-256. The server refuses a save when one differs. The build installs offline from the same locks, so an added package could never build. The agent is told to offer a supported alternative or a template upgrade request. The template is scanned once per version, not per app.
 
 ## Release
 
@@ -98,7 +81,7 @@ A stop keeps the disk. Deleting an app workspace disk is allowed only when `disk
 3. **Import.** The dev deployer downloads the artifact of exactly that run and attempt, checks `evidence.json` against the desired record, pushes the archive under a name taken from the app ID and reports the digest the registry stored.
 4. **Review.** The dev deployer serves the image on a fresh origin for this release. The owner sees it first. Named reviewers are added by a confirmed grant and expire with the review after 72 hours.
 5. **Promote** (`release request`). The owner confirms in the browser. The confirmation is bound to the release, image digest and access revision. Only a release whose review was observed serving can be promoted. The API then requests `serve` on prod at a new revision. The prod deployer copies the image by digest, applies it, and reports. The API fast-forwards `main` and stamps the repository once prod is observed serving.
-6. **Rollback** is the same confirmation for a release that has already served production. It never restores earlier grants and never moves `main`. The next edit starts from the healthy release: the server appends its tree to the draft as a new checkpoint when the draft has no later work, and otherwise asks. An open workspace picks that checkpoint up at its next sync.
+6. **Rollback** is the same confirmation for a release that has already served production. It never restores earlier grants and never moves `main`. The next edit starts from the healthy release: the server appends its tree to the draft as a new checkpoint when the draft has no later work, and otherwise asks.
 
 Every request carries a per-app, per-target **revision**, and every change of what is requested takes a new one: serve, pause, stop, an expired review, and a review whose build has just been recorded. The deployer stamps it on the Deployment and refuses a lower one. Pause sets desired state to `paused` at a new revision and denies at the gateway at once.
 
@@ -110,7 +93,7 @@ A deployer removes only what the API explicitly marks absent. A Deployment the A
 
 Review of a first release does not make release 2 safe. Every app Deployment runs with no egress, no service account token, no secrets, non-root, a read-only root filesystem, bounded scratch and resource limits. Only the gateway reaches its port. **Engineering approves the production audience and the data mode, nothing else**: a new production viewer needs the owner's confirmation and an approver's, and the approver cannot be the owner.
 
-A confirmation is accepted only as a browser form post from the portal page itself. That stops an agent's tools and casual scripts. It does not prove a person was present: a program running as the owner with their Windows sign-in could imitate the browser. The desktop profile's shell deny is what keeps the agent from doing that, and the approver's confirmation is what stands between such a program and a new production audience. Proof of presence (Windows Hello) is a later step. The pilot's only data mode is `synthetic`. To release, roll back, grant or confirm, the owner must still have access to the app's environment. Removing a viewer, status and stop never need it.
+A confirmation is accepted only as a browser form post from the portal page itself. That stops an agent's tools and casual scripts. It does not prove a person was present: a program running as the owner with their Windows sign-in could imitate the browser, and the owner's own agent is such a program. **The second person's confirmation is the real control**: it stands between such a program and a new production audience. Proof of presence (Windows Hello) is a later step. The pilot's only data mode is `synthetic`. To release, roll back, grant or confirm, the owner must still have access to the app's environment. Removing a viewer and status never need it.
 
 ## Viewing
 

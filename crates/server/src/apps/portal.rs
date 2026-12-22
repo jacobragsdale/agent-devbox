@@ -21,10 +21,9 @@ use axum::{Form, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
-use crate::api_routes::{authenticate, map_store_err, ApiState};
+use crate::api_routes::{authenticate, ApiState};
 use crate::apps::admin;
 use crate::apps::confirm::{self, effective_state, Decision, GrantPayload};
-use crate::apps::disks::held_view;
 use crate::apps::overview::release_overview;
 use crate::apps::release_store::ConfirmationRecord;
 use crate::apps::routes::require_admin;
@@ -396,7 +395,6 @@ async fn confirm_post(
             .record_audit(
                 &caller.principal_id,
                 &caller.upn,
-                None,
                 "app.confirmation.decide",
                 false,
                 serde_json::json!({ "app_id": app.id, "confirmation_id": rec.id, "reason": "csrf" }),
@@ -483,7 +481,7 @@ async fn render_admin(state: &ApiState, caller: &CallerIdentity) -> Result<Respo
         ));
     }
     body.push_str(
-        "<h2>Apps</h2><table><tr><th>App</th><th>Owner</th><th>SBU</th><th>State</th><th>Addresses</th><th>Live release</th><th>Template</th><th>Reviews</th><th>Prod grants</th><th>Held disks</th><th>Needs reconcile</th><th>Action</th></tr>",
+        "<h2>Apps</h2><table><tr><th>App</th><th>Owner</th><th>SBU</th><th>State</th><th>Addresses</th><th>Live release</th><th>Template</th><th>Reviews</th><th>Prod grants</th><th>Needs reconcile</th><th>Action</th></tr>",
     );
     for row in &list.base.apps {
         let summary = &row.app;
@@ -535,7 +533,7 @@ async fn render_admin(state: &ApiState, caller: &CallerIdentity) -> Result<Respo
             ),
         };
         body.push_str(&format!(
-            "<tr><td>{} <span class=\"muted\">({slug})</span></td><td>{}</td><td>{}</td><td>{state_html}</td><td>{}</td><td>{live}</td><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",
+            "<tr><td>{} <span class=\"muted\">({slug})</span></td><td>{}</td><td>{}</td><td>{state_html}</td><td>{}</td><td>{live}</td><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td><td>{action}</td></tr>",
             html_escape(&summary.name),
             html_escape(&summary.owner_upn),
             html_escape(&summary.sbu),
@@ -544,38 +542,11 @@ async fn render_admin(state: &ApiState, caller: &CallerIdentity) -> Result<Respo
             html_escape(&summary.template_version),
             row.reviews,
             row.prod_grants,
-            row.held_volumes,
             if unknown > 0 { format!("<span class=\"warn\">needs reconcile ({unknown})</span>") } else { String::new() },
         ));
     }
     body.push_str("</table>");
 
-    let held: Vec<_> = state
-        .store
-        .list_held_workspaces(None)
-        .await
-        .map_err(map_store_err)?
-        .iter()
-        .filter_map(held_view)
-        .collect();
-    body.push_str("<h2>Held disks</h2>");
-    if held.is_empty() {
-        body.push_str("<p class=\"muted\">None.</p>");
-    } else {
-        body.push_str("<table><tr><th>Workspace</th><th>App</th><th>Owner</th><th>Held since</th><th>Disposed after</th><th>Reason</th></tr>");
-        for h in &held {
-            body.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                html_escape(&h.workspace_id),
-                html_escape(&h.app_id),
-                html_escape(&h.owner_upn),
-                html_escape(&when(h.held_at)),
-                html_escape(&when(h.held_until)),
-                html_escape(&h.reason),
-            ));
-        }
-        body.push_str("</table>");
-    }
     if !list.needs_reconcile.is_empty() {
         body.push_str("<h2>Deployments the database does not know</h2><p>Run <code>agent-devbox admin reconcile</code>.</p><table><tr><th>Target</th><th>App</th><th>Release</th><th>Revision</th><th>State</th></tr>");
         for u in &list.needs_reconcile {

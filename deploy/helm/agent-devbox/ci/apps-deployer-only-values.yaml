@@ -1,8 +1,6 @@
 # Work shape, prod app cluster: only the prod deployer, its namespace and gateway objects.
 api:
   enabled: false
-tunnel:
-  enabled: false
 apps:
   enabled: true
   managementHost: devbox.contoso.internal

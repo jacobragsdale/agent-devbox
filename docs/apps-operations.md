@@ -3,8 +3,7 @@
 How to install, run and recover the managed-applications side of agent-devbox: the API
 settings, the app namespaces, the gateway, the two deployers and the database backup.
 [`apps.md`](apps.md) explains the design. Everything here is off by default. With
-`apps.enabled: false` and `apps.backup.enabled: false`, the chart renders exactly what it
-rendered before apps existed.
+`apps.enabled: false` and `apps.backup.enabled: false`, the chart renders only the API.
 
 Files:
 
@@ -15,7 +14,7 @@ Files:
 
 The app side of the chart ran on a disposable K3s v1.37 cluster with Traefik 3.8.1
 (`scripts/apps-cluster-e2e.py`), with the API and both deployers on the host. See the
-[test report](apps-report.md) for what that covered. The API and tunnel Deployments and
+[test report](apps-report.md) for what that covered. The API Deployment and
 the backup CronJob have only been rendered. The backup scripts were run against
 PostgreSQL 16 in Docker. With `api.enabled=false` the chart renders no Namespace for the
 release namespace, so create it first or install with `--create-namespace`.
@@ -74,7 +73,6 @@ At work, prod apps may run in a cluster without the API. Install the chart there
 
 ```yaml
 api: {enabled: false}
-tunnel: {enabled: false}
 apps:
   enabled: true
   managementHost: devbox.contoso.internal          # PORT:
@@ -99,8 +97,15 @@ two annotations are for. The API reads the app host from `X-Forwarded-Host`, so 
 management site's own proxy must pass on the value this Traefik sends. PORT: verify; this
 shape has only been rendered.
 
-The chart renders only the API, tunnel and SBU objects when `api.enabled` and
-`tunnel.enabled` are true, and both default to true.
+## Upgrading from the version with workspaces
+
+Migration `0005` drops the workspace tables when the API starts. The chart no longer
+renders the tunnel or the `adb-sbu-*` namespaces, and Helm deletes a Namespace it no
+longer renders **with every disk in it**. Before the upgrade, copy out anything a developer
+still needs, or keep a namespace with
+`kubectl annotate namespace <name> helm.sh/resource-policy=keep` and delete it by hand
+later. Then delete the Secret `agent-devbox-tunnel-secrets`, and remove `SSH_USER_CA_KEY`,
+`ADB_TICKET_SECRET` and `ADB_INTERNAL_SECRET` from `agent-devbox-api-secrets`.
 
 ## Values
 
@@ -153,9 +158,6 @@ compare-and-swap still keeps concurrent saves correct across replicas; what is l
 the bound of one in flight per app. The chart's `api.replicas` defaults to 2. In the
 pilot, run the API with `api.replicas: 1`. With more replicas, the bound is one per app
 per replica.
-
-The server flag `--memory-runtime-dir` is for the home lab only: it needs `--dev-auth`
-and `--runtime memory`. The chart does not set it.
 
 ### Gateway (`apps.gateway`)
 
@@ -378,13 +380,11 @@ allows more than it uses.
 ## Secrets
 
 The chart names Secrets and never holds their content. Each Secret is mounted into
-exactly one kind of pod. `ADB_TICKET_SECRET` (signs tunnel tickets) and
-`ADB_INTERNAL_SECRET` have the same value in the API's and the tunnel's Secret.
+exactly one kind of pod.
 
 | Secret (default name) | Keys | Mounted into | Who else can read it |
 | --- | --- | --- | --- |
-| `agent-devbox-api-secrets` | `ADB_DATABASE_URL`, `SSH_USER_CA_KEY`, `ADB_JWT_SECRET` (signs sessions), `ADB_TICKET_SECRET`, `ADB_INTERNAL_SECRET` | API pods | Anyone who can `get secrets`, or create pods, in the release namespace. |
-| `agent-devbox-tunnel-secrets` | `ADB_TICKET_SECRET`, `ADB_INTERNAL_SECRET`. The tunnel refuses to start with `ADB_JWT_SECRET`. | Tunnel pods | As above. |
+| `agent-devbox-api-secrets` | `ADB_DATABASE_URL`, `ADB_JWT_SECRET` (signs sessions) | API pods | Anyone who can `get secrets`, or create pods, in the release namespace. |
 | `agent-devbox-apps-api` | `github-provisioning-key.pem`, `github-content-key.pem` (source `github`), `deployer-token-dev`, `deployer-token-prod`, `gateway-secret` | API pods, at `/run/secrets/apps`, mode 0440 | Anyone who can `get secrets`, or create pods, in the release namespace. |
 | `agent-devbox-deployer-dev` | `token` (equal to the API's `deployer-token-dev`), `registry-auth.json` (push to the dev registry), `github-token` (artifact read, source `github`) | Dev deployer only | As above, in the dev deployer's namespace. |
 | `agent-devbox-deployer-prod` | `token` (equal to `deployer-token-prod`), `registry-auth.json` (push to the prod registry), `source-registry-auth.json` (pull from the dev registry) | Prod deployer only | As above, in the prod deployer's namespace. |
@@ -618,8 +618,7 @@ is set:
   without `--after-restore`. It is refused (409, reason `deployer_not_reported`) until
   every deployer whose token the API holds has reported since the restore. The marker is
   cleared only when a pass has reached every app; a pass that could not says so in its
-  notes, and the next one runs as after-restore again;
-- no held disk is deleted, because its owner may have got it back after the dump.
+  notes, and the next one runs as after-restore again.
 
 The deployers keep running through all of this. A deployer does not delete a stamped
 Deployment because the API's answer leaves it out. It removes only what the API explicitly

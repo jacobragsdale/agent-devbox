@@ -1,15 +1,10 @@
 use std::time::Duration;
 
-use agent_devbox_protocol::{app_routes, routes};
 use agent_devbox_protocol::{
-    AccessCheckResponse, AccessListResponse, AccessScope, AdminAppListResponse, AppHistoryResponse,
-    AppListResponse, AppOpenRequest, AppOpenResponse, AppStatus, ConfirmationView,
-    EnvCheckResponse, EnvListResponse, EnvShowResponse, Envelope, ErrorCode, HeldListResponse,
-    ReleaseListResponse, ReleaseView, SshCertRequest, SshCertResponse, TunnelTicketResponse,
-    WhoamiResponse, WorkspaceListResponse, WorkspaceView, EDITOR_SESSION_ENV,
-    EDITOR_SESSION_HEADER,
+    app_routes, routes, AccessCheckResponse, AccessListResponse, AccessScope, AdminAppListResponse,
+    AppHistoryResponse, AppListResponse, AppStatus, ConfirmationView, EnvCheckResponse,
+    EnvListResponse, Envelope, ErrorCode, ReleaseListResponse, ReleaseView, WhoamiResponse,
 };
-use reqwest::header::HeaderValue;
 use reqwest::{header, Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -17,24 +12,9 @@ use url::{form_urlencoded, Url};
 
 use crate::config::{parse_base_url, parse_env_id, AuthMode};
 use crate::error::{CliError, CliResult};
-use crate::ids::{
-    is_valid_editor_session_id, validate_app_ref, validate_confirmation_id, validate_workspace_ref,
-};
+use crate::ids::{validate_app_ref, validate_confirmation_id};
 
 const NO_BODY: Option<&()> = None;
-
-/// Reads the writer session that `ssh-proxy` and `ssh-cert` inherit from the session's SSH child.
-pub fn editor_session_from_env() -> CliResult<Option<String>> {
-    match std::env::var(EDITOR_SESSION_ENV) {
-        Ok(v) if v.trim().is_empty() => Ok(None),
-        Ok(v) if is_valid_editor_session_id(v.trim()) => Ok(Some(v.trim().to_string())),
-        Ok(_) => Err(CliError::new(
-            ErrorCode::InvalidInput,
-            format!("{EDITOR_SESSION_ENV} is not a valid writer session ID"),
-        )),
-        Err(_) => Ok(None),
-    }
-}
 
 /// Fills `{name}` placeholders of a route template. Callers validate every value first, so
 /// none contains `/`, `?` or a dot segment.
@@ -49,11 +29,6 @@ pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
 pub(crate) fn app_path(template: &str, app: &str) -> CliResult<String> {
     validate_app_ref(app)?;
     Ok(fill(template, &[("app", app)]))
-}
-
-pub(crate) fn ws_path(name_or_id: &str, suffix: &str) -> CliResult<String> {
-    validate_workspace_ref(name_or_id)?;
-    Ok(format!("{}/{name_or_id}{suffix}", routes::WORKSPACES))
 }
 
 fn with_query(path: &str, pairs: &[(&str, &str)]) -> String {
@@ -96,10 +71,6 @@ impl ApiClient {
 
     pub fn base_url(&self) -> &Url {
         &self.base_url
-    }
-
-    pub fn timeout(&self) -> Duration {
-        self.timeout
     }
 
     pub fn auth(&self) -> &AuthMode {
@@ -150,27 +121,16 @@ impl ApiClient {
         })
     }
 
-    /// Sends one request and unwraps its envelope. `session` is the app writer session.
+    /// Sends one request and unwraps its envelope.
     pub(crate) async fn call<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
-        session: Option<&str>,
     ) -> CliResult<T> {
         let mut req = self
             .authenticated(method, path)?
             .header(header::ACCEPT, "application/json");
-        if let Some(id) = session {
-            let mut value = HeaderValue::from_str(id)
-                .ok()
-                .filter(|_| is_valid_editor_session_id(id))
-                .ok_or_else(|| {
-                    CliError::new(ErrorCode::InvalidInput, "invalid writer session ID")
-                })?;
-            value.set_sensitive(true);
-            req = req.header(EDITOR_SESSION_HEADER, value);
-        }
         if let Some(payload) = body {
             req = req.json(payload);
         }
@@ -211,7 +171,7 @@ impl ApiClient {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> CliResult<T> {
-        self.call(Method::GET, path, NO_BODY, None).await
+        self.call(Method::GET, path, NO_BODY).await
     }
 
     fn map_reqwest_err(&self, err: reqwest::Error) -> CliError {
@@ -260,47 +220,9 @@ impl ApiClient {
         self.get(routes::ENVS).await
     }
 
-    pub async fn env_show(&self, id: &str) -> CliResult<EnvShowResponse> {
-        parse_env_id(id)?;
-        self.get(&format!("{}/{id}", routes::ENVS)).await
-    }
-
     pub async fn env_check(&self, id: &str) -> CliResult<EnvCheckResponse> {
         parse_env_id(id)?;
         self.get(&format!("{}/{id}/check", routes::ENVS)).await
-    }
-
-    pub async fn ws_list(&self) -> CliResult<WorkspaceListResponse> {
-        self.get(routes::WORKSPACES).await
-    }
-
-    pub async fn ws_show(&self, name_or_id: &str) -> CliResult<WorkspaceView> {
-        self.get(&ws_path(name_or_id, "")?).await
-    }
-
-    /// `editor_session` is the app writer session, required by the server for app workspaces.
-    pub async fn request_ssh_cert(
-        &self,
-        workspace_id: &str,
-        public_key: &str,
-        editor_session: Option<&str>,
-    ) -> CliResult<SshCertResponse> {
-        let req = SshCertRequest {
-            public_key: public_key.trim().to_string(),
-        };
-        let path = ws_path(workspace_id, "/ssh-cert")?;
-        self.call(Method::POST, &path, Some(&req), editor_session)
-            .await
-    }
-
-    pub async fn request_tunnel_ticket(
-        &self,
-        workspace_id: &str,
-        editor_session: Option<&str>,
-    ) -> CliResult<TunnelTicketResponse> {
-        let path = ws_path(workspace_id, "/tunnel-ticket")?;
-        self.call(Method::POST, &path, NO_BODY, editor_session)
-            .await
     }
 
     // -- Managed applications. What changes something is in `ops`. --------------------------
@@ -317,11 +239,6 @@ impl ApiClient {
 
     pub async fn app_status(&self, app: &str) -> CliResult<AppStatus> {
         self.get(&app_path(app_routes::APP, app)?).await
-    }
-
-    pub async fn app_open(&self, app: &str, req: &AppOpenRequest) -> CliResult<AppOpenResponse> {
-        let path = app_path(app_routes::APP_OPEN, app)?;
-        self.call(Method::POST, &path, Some(req), None).await
     }
 
     pub async fn app_history(
@@ -358,7 +275,7 @@ impl ApiClient {
                 CliError::with_hint(
                     ErrorCode::NotFound,
                     format!("`{app}` has no releases yet"),
-                    "Save the work, then build it for review (deploy_dev, or `agent-devbox deploy dev`).",
+                    format!("Build the saved version for review: agent-devbox deploy dev {app}"),
                 )
             })
     }
@@ -398,10 +315,6 @@ impl ApiClient {
     pub async fn admin_apps(&self) -> CliResult<AdminAppListResponse> {
         self.get(app_routes::ADMIN_APPS).await
     }
-
-    pub async fn admin_held(&self) -> CliResult<HeldListResponse> {
-        self.get(app_routes::ADMIN_HELD).await
-    }
 }
 
 fn status_to_error_code(status: StatusCode) -> ErrorCode {
@@ -412,7 +325,6 @@ fn status_to_error_code(status: StatusCode) -> ErrorCode {
         StatusCode::NOT_FOUND => ErrorCode::NotFound,
         StatusCode::CONFLICT => ErrorCode::Conflict,
         StatusCode::PRECONDITION_FAILED => ErrorCode::SetupRequired,
-        StatusCode::TOO_MANY_REQUESTS => ErrorCode::QuotaExceeded,
         StatusCode::SERVICE_UNAVAILABLE => ErrorCode::DirectoryUnavailable,
         StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => ErrorCode::Timeout,
         _ => ErrorCode::RuntimeError,
@@ -433,6 +345,6 @@ fn endpoints_stay_below_the_base_url_and_keep_their_query() {
         assert_eq!(api.endpoint(path).as_str(), url);
     }
     for bad in ["../whoami", "a?b", "a/b", ""] {
-        assert!(ws_path(bad, "/stop").is_err(), "{bad}");
+        assert!(app_path(app_routes::APP, bad).is_err(), "{bad}");
     }
 }

@@ -5,20 +5,17 @@ use std::collections::HashMap;
 
 use agent_devbox_protocol::{
     AccessScope, AppState, AppStatus, AppSummary, ConfirmationState, ConfirmationView, DraftView,
-    EditorSessionHolder, HeldVolumeView, ReleaseView, RequestedState, WorkspaceDesiredState,
-    PROJECT_BRIEF_PATH,
+    ReleaseView, RequestedState, PROJECT_BRIEF_PATH,
 };
 use chrono::{DateTime, Utc};
 
-use crate::api_routes::{map_store_err, ApiState};
+use crate::api_routes::ApiState;
 use crate::apps::app_store_err;
 use crate::apps::confirm::{confirmation_view, effective_state};
-use crate::apps::disks::held_view;
 use crate::apps::releases::release_view;
 use crate::apps::save::recover_app_operations;
 use crate::apps::store::AppRecord;
 use crate::error::ApiError;
-use crate::store::WorkspaceRecord;
 
 /// `PROJECT.md` is cut to this many bytes in a status.
 pub const BRIEF_MAX_BYTES: usize = 4 * 1024;
@@ -162,14 +159,7 @@ fn when(t: DateTime<Utc>) -> String {
 }
 
 /// One plain summary and the single most useful next step.
-pub fn describe(
-    app: &AppRecord,
-    workspace: Option<&WorkspaceRecord>,
-    held: &[HeldVolumeView],
-    overview: &ReleaseOverview,
-    draft_moved: bool,
-    now: DateTime<Utc>,
-) -> (String, String) {
+pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String) {
     let mut summary = vec![format!(
         "\u{201c}{}\u{201d} was last saved {}.",
         app.name,
@@ -180,35 +170,6 @@ pub fn describe(
             Some(reason) => format!("An administrator paused it: {reason}."),
             None => "An administrator paused it.".to_string(),
         });
-    }
-    match workspace {
-        None => summary.push(
-            "It has no workspace yet; opening it makes one from the saved draft.".to_string(),
-        ),
-        Some(ws) if ws.desired_state == WorkspaceDesiredState::Running => {
-            summary.push("Its workspace is running.".to_string());
-            if draft_moved {
-                summary.push(
-                    "The saved draft changed outside the workspace (a restore, a rollback or recovery), so the workspace is behind it."
-                        .to_string(),
-                );
-            }
-        }
-        Some(_) => summary.push("Its workspace is stopped and its disk is kept.".to_string()),
-    }
-    if let Some(session) = app.live_session(now) {
-        summary.push(format!(
-            "A chat of {} holds the writer session until {}.",
-            session.holder_upn,
-            when(session.expires_at)
-        ));
-    }
-    if let Some(first) = held.first() {
-        summary.push(format!(
-            "{} disk(s) that may hold unsaved work are held; the first is disposed of after {} unless an administrator returns it.",
-            held.len(),
-            when(first.held_until)
-        ));
     }
     summary.push(match (&overview.live, &overview.prod_url) {
         (Some(live), Some(url)) => format!("Release {} is live at {url}.", live.number),
@@ -246,7 +207,6 @@ pub fn describe(
         .as_ref()
         .filter(|p| p.draft_commit == app.draft.commit);
 
-    let running = workspace.is_some_and(|ws| ws.desired_state == WorkspaceDesiredState::Running);
     let next = if app.state == AppState::Paused {
         "Ask an administrator why the app was paused before changing it.".to_string()
     } else if let Some(prompt) = rollback {
@@ -261,17 +221,18 @@ pub fn describe(
             r = prompt.release,
             slug = app.slug,
         )
-    } else if draft_moved && running {
-        "Load the saved draft into the open workspace with `sync` before editing. If the workspace has unsaved edits, ask which to keep first.".to_string()
     } else if let Some(pending) = overview.pending_confirmations.first() {
         format!(
             "Ask the person who must confirm to open {} and decide: {}",
             pending.url, pending.summary
         )
-    } else if !running || app.live_session(now).is_none() {
-        "Open it for editing with `app_open`.".to_string()
+    } else if overview.draft_ahead_of_latest_release {
+        format!(
+            "Put the saved version up for review with `agent-devbox deploy dev {}`.",
+            app.slug
+        )
     } else {
-        "Keep editing in the open workspace and save when a change works.".to_string()
+        "Ask what to change next.".to_string()
     };
     (summary.join(" "), next)
 }
@@ -280,47 +241,12 @@ pub fn describe(
 /// with its commit already on `draft`.
 pub async fn build_app_status(state: &ApiState, app: AppRecord) -> Result<AppStatus, ApiError> {
     let app = recover_app_operations(state, app).await?;
-    let now = Utc::now();
-    let workspace = state
-        .store
-        .get_app_workspace(&app.id)
-        .await
-        .map_err(map_store_err)?;
-    let held: Vec<HeldVolumeView> = state
-        .store
-        .list_held_workspaces(Some(&app.id))
-        .await
-        .map_err(map_store_err)?
-        .iter()
-        .filter_map(held_view)
-        .collect();
     let overview = release_overview(state, &app).await?;
     let brief = read_brief(state, &app).await;
-    let draft_moved = state
-        .apps
-        .get_control_flag(&crate::apps::save::sync_flag(&app.id))
-        .await
-        .map_err(app_store_err)?
-        .is_some();
-    let (summary, next_action) =
-        describe(&app, workspace.as_ref(), &held, &overview, draft_moved, now);
-    let workspace_view = match &workspace {
-        Some(ws) => Some(state.build_workspace_view(ws).await?),
-        None => None,
-    };
+    let (summary, next_action) = describe(&app, &overview);
     Ok(AppStatus {
         app: app_summary(&app, &overview),
         draft: draft_view(&app, &overview),
-        disk_state: workspace.as_ref().and_then(|ws| ws.disk_state),
-        workspace: workspace_view,
-        editor_session: app.live_session(now).map(|s| {
-            let view = s.view();
-            EditorSessionHolder {
-                holder_upn: view.holder_upn,
-                expires_at: view.expires_at,
-            }
-        }),
-        held,
         live: overview.live.clone(),
         reviews: overview.reviews.clone(),
         prod_viewers: overview.prod_viewers,

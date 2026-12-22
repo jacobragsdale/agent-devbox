@@ -1,6 +1,5 @@
 //! Releases, access, confirmations, the deployer API, the gateway, the portal, pause and
-//! reconcile, end to end in process: a PostgreSQL database per test, memory runtime,
-//! memory source host, the dev directory, and a fake deployer that keeps its own stamped
+//! reconcile, end to end in process: a PostgreSQL database per test, the memory source host, the dev directory, and a fake deployer that keeps its own stamped
 //! revisions.
 
 mod common;
@@ -11,11 +10,11 @@ use std::sync::Arc;
 
 use agent_devbox_protocol::{
     reasons, AccessChangeResponse, AccessCheckResponse, AdminAppRow, AppCreateResponse,
-    AppHistoryResponse, AppListResponse, AppOpenResponse, AppStatus, BuildStatus, Catalog,
-    ConfirmationRequired, ConfirmationState, ConfirmationView, DesiredResponse, DesiredState,
-    DirectoryKind, DiskState, Envelope, ObservedAck, ObservedDeployment, ObservedState,
-    ReconcileReport, ReleaseListResponse, ReleaseView, RequestedState, SaveRequest, SaveResponse,
-    SourceFile, SourceSnapshot, Target, DRAFT_BRANCH, RELEASED_BRANCH,
+    AppHistoryResponse, AppListResponse, AppStatus, BuildStatus, Catalog, ConfirmationRequired,
+    ConfirmationState, ConfirmationView, DesiredResponse, DesiredState, DirectoryKind, Envelope,
+    ObservedAck, ObservedDeployment, ObservedState, ReconcileReport, ReleaseListResponse,
+    ReleaseView, RequestedState, SaveRequest, SaveResponse, SourceFile, SourceSnapshot, Target,
+    DRAFT_BRANCH, RELEASED_BRANCH,
 };
 use agent_devbox_server::api_routes::{api_router, ApiState};
 use agent_devbox_server::apps::maintenance::apps_tick;
@@ -27,9 +26,6 @@ use agent_devbox_server::auth::{
     CachedDirectoryClient, CallerIdentity, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
     DEV_CAROL_PRINCIPAL_ID, DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID,
 };
-use agent_devbox_server::runtime::MemoryRuntime;
-use agent_devbox_server::skills::SkillCache;
-use agent_devbox_server::ssh_ca::SshCa;
 use agent_devbox_server::store::Store;
 use agent_devbox_source::{BuildRunState, MemoryHost, SourceHost};
 use axum::body::{to_bytes, Body};
@@ -42,8 +38,6 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const JWT: &str = "test-jwt-secret-0123456789abcdef";
-const TICKET: &str = "test-ticket-secret-0123456789abcdef";
-const INTERNAL: &str = "test-internal-secret-abcdef0123456789";
 const ENV: &str = "fi/python-data";
 const PORTAL: &str = "https://devbox.example.com";
 const PROD_DOMAIN: &str = "apps.example.net";
@@ -71,10 +65,8 @@ fn catalog() -> Catalog {
 [[env]]
 id = "fi/python-data"
 sbu = "fi"
-namespace = "adb-sbu-fi"
-name = "Fixed Income Python Data"
-description = "Python 3.12 with uv."
-image = "contoso.azurecr.io/devbox-envs/fi-python@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+name = "Fixed Income"
+description = "Small apps for Fixed Income."
 owners = ["fi-platform@contoso.com"]
 
 [env.access]
@@ -82,20 +74,6 @@ directory = "ad"
 required_groups = [{ id = "11111111-1111-1111-1111-111111111111", name = "sg-fi-dev-data" }]
 request_url = "https://access.contoso.internal/request/sg-fi-dev-data"
 request_instructions = "Request sg-fi-dev-data."
-
-[env.data]
-tier = "api"
-classification = "internal_dev"
-read_only = true
-owner = "fi-data@contoso.com"
-attestation = "Read-only FI dev dataset catalog."
-
-[env.runtime]
-cpu = "2"
-memory = "4Gi"
-disk_gb = 20
-default_lease_minutes = 120
-max_lease_minutes = 480
 "#,
     )
     .expect("valid catalog")
@@ -145,7 +123,6 @@ struct Parts {
     store: Store,
     apps: AppStore,
     host: MemoryHost,
-    runtime: Arc<MemoryRuntime>,
     dev_dir: Arc<StaticDevDirectory>,
     templates: Arc<TemplateSet>,
 }
@@ -205,7 +182,6 @@ impl Lab {
             apps: db.apps.clone(),
             db,
             host: MemoryHost::new(),
-            runtime: Arc::new(MemoryRuntime::new()),
             dev_dir: directory().await,
             templates: Arc::new(TemplateSet::load(&dir).expect("fixture templates")),
         };
@@ -232,19 +208,8 @@ impl Lab {
             catalog: Arc::new(catalog()),
             store: parts.store.clone(),
             directory: cache.clone(),
-            runtime: parts.runtime.clone(),
-            ssh_ca: Arc::new(SshCa::generate().unwrap()),
-            skills: Arc::new(SkillCache::new(None)),
             jwt_secret: JWT.into(),
-            ticket_secret: TICKET.into(),
-            internal_secret: INTERNAL.into(),
             dev_auth: true,
-            tunnel_public_ws_url: "ws://127.0.0.1:9/api/v1/tunnel/ws".into(),
-            tunnel_internal_url: "http://127.0.0.1:9".into(),
-            max_running_per_user: 2,
-            max_total_per_user: 5,
-            heartbeat_extension_minutes: 30,
-            http_client: reqwest::Client::new(),
             apps: parts.apps.clone(),
             source: Arc::new(parts.host.clone()),
             templates: parts.templates.clone(),
@@ -331,41 +296,14 @@ impl Lab {
         .await
     }
 
-    /// Opens the app and returns the pod's token.
-    async fn open(&self, slug: &str) -> String {
-        let open: AppOpenResponse = self
-            .ok(
-                "POST",
-                &format!("/api/v1/apps/{slug}/open"),
-                DEV_BOB_UPN,
-                Some(json!({})),
-            )
-            .await;
-        self.parts
-            .runtime
-            .get_state(&open.workspace.id)
-            .await
-            .expect("runtime state")
-            .workspace_token
-    }
-
-    async fn snapshot(&self, token: &str) -> SourceSnapshot {
-        let auth = format!("Bearer {token}");
-        let reply = self
-            .raw(
-                "GET",
-                "/api/v1/pod/app/source",
-                &[("authorization", &auth)],
-                Body::empty(),
-            )
-            .await;
-        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-        data(reply.json())
+    async fn snapshot(&self, slug: &str) -> SourceSnapshot {
+        let uri = format!("/api/v1/apps/{slug}/source");
+        self.ok("GET", &uri, DEV_BOB_UPN, None).await
     }
 
     /// Saves `app/main.py` with `text` and returns the new commit.
-    async fn save(&self, token: &str, request_id: &str, text: &str) -> String {
-        let base = self.snapshot(token).await;
+    async fn save(&self, slug: &str, request_id: &str, text: &str) -> String {
+        let base = self.snapshot(slug).await;
         let mut files: Vec<SourceFile> = base
             .files
             .iter()
@@ -384,20 +322,15 @@ impl Lab {
             files,
             skipped: Vec::new(),
         };
-        let auth = format!("Bearer {token}");
-        let reply = self
-            .raw(
+        let saved: SaveResponse = self
+            .ok(
                 "POST",
-                "/api/v1/pod/app/save",
-                &[
-                    ("authorization", &auth),
-                    ("content-type", "application/json"),
-                ],
-                Body::from(serde_json::to_vec(&req).unwrap()),
+                &format!("/api/v1/apps/{slug}/save"),
+                DEV_BOB_UPN,
+                Some(serde_json::to_value(&req).unwrap()),
             )
             .await;
-        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-        data::<SaveResponse>(reply.json()).commit
+        saved.commit
     }
 
     async fn deploy(&self, slug: &str, request_id: &str, commit: Option<&str>) -> Reply {
@@ -905,16 +838,15 @@ async fn add_prod_viewers(lab: &Lab, slug: &str, request_id: &str, who: &[&str])
 }
 
 /// An app with release 1 built, reviewed and live in production.
-async fn live_app(lab: &Lab, cluster: &mut Cluster, name: &str) -> (String, String, String) {
+async fn live_app(lab: &Lab, cluster: &mut Cluster, name: &str) -> (String, String) {
     let created = lab.create(name).await;
     let slug = created.app.slug.clone();
-    let token = lab.open(&slug).await;
-    lab.save(&token, &format!("{slug}-s1"), "TITLE = 'one'\n")
+    lab.save(&slug, &format!("{slug}-s1"), "TITLE = 'one'\n")
         .await;
     lab.deploy_ok(&slug, &format!("{slug}-d1")).await;
     lab.build_and_serve(cluster, &slug, 1).await;
     go_live(lab, cluster, &slug, 1).await;
-    (created.app.id, slug, token)
+    (created.app.id, slug)
 }
 
 #[tokio::test]
@@ -923,10 +855,9 @@ async fn a_review_built_late_gets_a_revision_above_the_ones_applied() {
     let mut cluster = Cluster::default();
     let created = lab.create("Late Build").await;
     let slug = created.app.slug.clone();
-    let token = lab.open(&slug).await;
-    lab.save(&token, "s1", "TITLE = 'one'\n").await;
+    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
     let r1 = lab.deploy_ok(&slug, "d1").await;
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     // Release 2 builds first and the deployer stamps it.
     let r2 = lab.build_and_serve(&mut cluster, &slug, 2).await;
@@ -972,8 +903,7 @@ async fn a_release_goes_from_a_save_to_review_to_production() {
     let created = lab.create("Ops Board").await;
     let slug = created.app.slug.clone();
     let repo_id = lab.repo_id(&created.app.id).await;
-    let token = lab.open(&slug).await;
-    let s1 = lab.save(&token, "s1", "TITLE = 'one'\n").await;
+    let s1 = lab.save(&slug, "s1", "TITLE = 'one'\n").await;
 
     // deploy dev: release 1 of the saved head, review host on the dev domain.
     let r1 = lab.deploy_ok(&slug, "d1").await;
@@ -1156,7 +1086,7 @@ async fn a_release_goes_from_a_save_to_review_to_production() {
     assert_eq!(lab.view(DEV_CAROL_UPN, &prod).await, StatusCode::FORBIDDEN);
 
     // A later save becomes release 2 while release 1 stays live.
-    let s2 = lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    let s2 = lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     assert!(lab.status(&slug).await.draft.ahead_of_latest_release);
     let r2 = lab.deploy_ok(&slug, "d2").await;
     assert_eq!(r2.number, 2);
@@ -1212,8 +1142,7 @@ async fn one_build_per_commit_evidence_must_match_and_failed_builds_cannot_ship(
     let mut cluster = Cluster::default();
     let created = lab.create("Builder").await;
     let slug = created.app.slug.clone();
-    let token = lab.open(&slug).await;
-    let s1 = lab.save(&token, "s1", "TITLE = 'one'\n").await;
+    let s1 = lab.save(&slug, "s1", "TITLE = 'one'\n").await;
     let r1 = lab.deploy_ok(&slug, "d1").await;
     lab.parts
         .host
@@ -1302,7 +1231,7 @@ async fn one_build_per_commit_evidence_must_match_and_failed_builds_cannot_ship(
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
 
     // A failed run fails the release; promoting it says so.
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     let r3 = lab.deploy_ok(&slug, "d4").await;
     assert_eq!(r3.number, 3);
     assert_eq!(lab.parts.host.dispatches().len(), 2);
@@ -1325,7 +1254,7 @@ async fn one_build_per_commit_evidence_must_match_and_failed_builds_cannot_ship(
     assert!(entry.build.is_none() && entry.image_digest.is_none());
 
     // An import failure reported by the dev deployer also fails the release.
-    lab.save(&token, "s3", "TITLE = 'three'\n").await;
+    lab.save(&slug, "s3", "TITLE = 'three'\n").await;
     let r4 = lab.deploy_ok(&slug, "d5").await;
     lab.parts
         .host
@@ -1357,7 +1286,7 @@ async fn one_build_per_commit_evidence_must_match_and_failed_builds_cannot_ship(
 async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (_app_id, slug, _token) = live_app(&lab, &mut cluster, "Guarded").await;
+    let (_app_id, slug) = live_app(&lab, &mut cluster, "Guarded").await;
     let review = |n: u32| json!({ "target": "review", "release": n });
 
     // Gus is a reviewer.
@@ -1654,7 +1583,7 @@ async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
         Lab::with(|s| s.approver_group = Some(agent_devbox_server::auth::DEV_GROUP_FI_ID.into()))
             .await;
     let mut cluster2 = Cluster::default();
-    let (_, slug2, _) = live_app(&lab2, &mut cluster2, "Self Approved").await;
+    let (_, slug2) = live_app(&lab2, &mut cluster2, "Self Approved").await;
     let resp = lab2
         .access_ok(
             &slug2,
@@ -1671,7 +1600,7 @@ async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
 async fn revocation_takes_effect_at_the_next_request() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (_app_id, slug, _) = live_app(&lab, &mut cluster, "Revoker").await;
+    let (_app_id, slug) = live_app(&lab, &mut cluster, "Revoker").await;
     let prod = prod_host(&slug);
     // Carol is in the viewers group too.
     lab.parts
@@ -1767,7 +1696,7 @@ async fn revocation_takes_effect_at_the_next_request() {
 async fn rollback_switches_production_and_restores_no_access() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Roller").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Roller").await;
     let repo_id = lab
         .parts
         .apps
@@ -1781,7 +1710,7 @@ async fn rollback_switches_production_and_restores_no_access() {
     add_prod_viewers(&lab, &slug, "v1", &[GUS_UPN]).await;
     assert_eq!(lab.view(GUS_UPN, &prod).await, StatusCode::OK);
 
-    let s2 = lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    let s2 = lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     lab.build_and_serve(&mut cluster, &slug, 2).await;
     let live2 = go_live(&lab, &mut cluster, &slug, 2).await;
@@ -1876,18 +1805,11 @@ async fn rollback_switches_production_and_restores_no_access() {
         history.checkpoints[0].message.lines().next(),
         Some("Start from release 1 after rollback")
     );
-    // The open workspace is behind the checkpoint: status says to sync it.
-    let status = lab.status(&slug).await;
-    assert!(
-        status.next_action.contains("`sync`"),
-        "{}",
-        status.next_action
-    );
 
     // With later work on the draft, rollback leaves it and status asks what to do.
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Keeper").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Keeper").await;
     let repo_id = lab
         .parts
         .apps
@@ -1896,11 +1818,11 @@ async fn rollback_switches_production_and_restores_no_access() {
         .unwrap()
         .unwrap()
         .repo_id;
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     lab.build_and_serve(&mut cluster, &slug, 2).await;
     go_live(&lab, &mut cluster, &slug, 2).await;
-    let s3 = lab.save(&token, "s3", "TITLE = 'three'\n").await;
+    let s3 = lab.save(&slug, "s3", "TITLE = 'three'\n").await;
     let reply = lab
         .json(
             "POST",
@@ -1943,8 +1865,8 @@ async fn rollback_switches_production_and_restores_no_access() {
 async fn a_rollback_checkpoint_that_fails_leaves_the_question() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Unlucky").await;
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Unlucky").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     lab.build_and_serve(&mut cluster, &slug, 2).await;
     go_live(&lab, &mut cluster, &slug, 2).await;
@@ -1968,9 +1890,9 @@ async fn a_rollback_checkpoint_that_fails_leaves_the_question() {
 async fn pause_stops_everything_and_resume_restores_it() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Pausable").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Pausable").await;
     let prod = prod_host(&slug);
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     lab.build_and_serve(&mut cluster, &slug, 2).await;
     let reply = lab.promote(&slug, 2, "p2").await;
@@ -2055,7 +1977,7 @@ async fn pause_stops_everything_and_resume_restores_it() {
         assert_eq!(reply.reason().as_deref(), Some(reasons::APP_PAUSED));
     }
     // Saving still works.
-    lab.save(&token, "s3", "TITLE = 'three'\n").await;
+    lab.save(&slug, "s3", "TITLE = 'three'\n").await;
     let status = lab.status(&slug).await;
     assert!(
         status.next_action.contains("administrator"),
@@ -2151,7 +2073,7 @@ async fn pause_stops_everything_and_resume_restores_it() {
 async fn stale_and_unknown_reports_are_counted_and_never_adopted() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, _) = live_app(&lab, &mut cluster, "Reporter").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Reporter").await;
     let mut deployments = cluster.deployments(Target::Prod);
     let live = deployments[0].clone();
     deployments[0].revision = 0;
@@ -2254,8 +2176,7 @@ async fn an_import_needs_a_listed_build_with_every_check_passed() {
     let created = lab.create("Importer").await;
     let slug = created.app.slug.clone();
     let repo_id = lab.repo_id(&created.app.id).await;
-    let token = lab.open(&slug).await;
-    lab.save(&token, "s1", "TITLE = 'one'\n").await;
+    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
     lab.deploy_ok(&slug, "d1").await;
     let passed = json!([{ "name": "tests", "passed": true }]);
     let post =
@@ -2309,7 +2230,7 @@ async fn an_import_needs_a_listed_build_with_every_check_passed() {
     assert_eq!(lab.release(&slug, 1).await.build, BuildStatus::Built);
 
     // A failed build is never imported afterwards.
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     let r2 = lab.deploy_ok(&slug, "d2").await;
     lab.parts
         .host
@@ -2336,7 +2257,7 @@ async fn an_import_needs_a_listed_build_with_every_check_passed() {
 async fn deployer_reports_count_only_for_what_the_api_requested() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Bound").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Bound").await;
     let live = cluster.deployments(Target::Prod)[0].clone();
     let failed_variant = |f: &dyn Fn(&mut ObservedDeployment)| {
         let mut d = live.clone();
@@ -2389,7 +2310,7 @@ async fn deployer_reports_count_only_for_what_the_api_requested() {
 
     // Release 2 is reviewed but not published: a prod "serving" report for it is refused,
     // so it never becomes a rollback target.
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     let r2 = lab.build_and_serve(&mut cluster, &slug, 2).await;
     let fake = ObservedDeployment {
@@ -2420,7 +2341,7 @@ async fn deployer_reports_count_only_for_what_the_api_requested() {
 
     // A review that has ended does not open the promotion gate, even if it is reported
     // serving afterwards.
-    lab.save(&token, "s3", "TITLE = 'three'\n").await;
+    lab.save(&slug, "s3", "TITLE = 'three'\n").await;
     lab.deploy_ok(&slug, "d3").await;
     let r3 = lab.release(&slug, 3).await;
     lab.parts
@@ -2462,12 +2383,12 @@ async fn deployer_reports_count_only_for_what_the_api_requested() {
 async fn an_owner_without_the_environment_can_narrow_but_not_widen_the_app() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (_, slug, token) = live_app(&lab, &mut cluster, "Leaver").await;
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    let (_, slug) = live_app(&lab, &mut cluster, "Leaver").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     lab.build_and_serve(&mut cluster, &slug, 2).await;
     go_live(&lab, &mut cluster, &slug, 2).await;
-    lab.save(&token, "s3", "TITLE = 'three'\n").await;
+    lab.save(&slug, "s3", "TITLE = 'three'\n").await;
     lab.deploy_ok(&slug, "d3").await;
     lab.build_and_serve(&mut cluster, &slug, 3).await;
     add_prod_viewers(&lab, &slug, "v1", &[DEV_CAROL_UPN]).await;
@@ -2539,22 +2460,13 @@ async fn an_owner_without_the_environment_can_narrow_but_not_widen_the_app() {
     assert_eq!(lab.status(&slug).await.live.map(|l| l.number), Some(2));
     let reply = lab.decide(DEV_BOB_UPN, &pending, "reject").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-    let reply = lab
-        .json(
-            "POST",
-            &format!("/api/v1/apps/{slug}/stop"),
-            DEV_BOB_UPN,
-            None,
-        )
-        .await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
 }
 
 #[tokio::test]
 async fn revoking_by_a_shared_display_name_is_refused() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (_, slug, _) = live_app(&lab, &mut cluster, "Namesakes").await;
+    let (_, slug) = live_app(&lab, &mut cluster, "Namesakes").await;
     let other_gus_id = "00000000-0000-0000-0000-000000006052";
     let other_gus_upn = "gus.two@contoso.com";
     lab.parts
@@ -2614,8 +2526,8 @@ async fn lab_app_id(lab: &Lab, slug: &str) -> String {
 async fn the_gateway_checks_secret_host_session_and_cookies() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (_, slug, _) = live_app(&lab, &mut cluster, "Gate").await;
-    let (_, other, _) = live_app(&lab, &mut cluster, "Other Gate").await;
+    let (_, slug) = live_app(&lab, &mut cluster, "Gate").await;
+    let (_, other) = live_app(&lab, &mut cluster, "Other Gate").await;
     let prod = prod_host(&slug);
     let other_prod = prod_host(&other);
     let nowhere = "nope.apps.example.net";
@@ -2888,7 +2800,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
 async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Drill").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Drill").await;
     let prod = prod_host(&slug);
     let repo_id = lab
         .parts
@@ -2911,7 +2823,7 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
     let outstanding = conf_id(&outstanding.confirmation);
     let gus = lab.gateway_session(GUS_UPN, &prod).await;
     let carol = lab.gateway_session(DEV_CAROL_UPN, &prod).await;
-    let (quiet_id, quiet, _) = live_app(&lab, &mut cluster, "Quiet").await;
+    let (quiet_id, quiet) = live_app(&lab, &mut cluster, "Quiet").await;
     let quiet_prod = prod_host(&quiet);
     let quiet_owner = lab.gateway_session(DEV_BOB_UPN, &quiet_prod).await;
 
@@ -2919,7 +2831,7 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
     let backup = lab.parts.db.copy().await;
 
     // After the backup: release 2 goes live, Carol is removed, a new app is made.
-    let s2 = lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    let s2 = lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&slug, "d2").await;
     lab.build_and_serve(&mut cluster, &slug, 2).await;
     let live2 = go_live(&lab, &mut cluster, &slug, 2).await;
@@ -2933,7 +2845,7 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
         StatusCode::FORBIDDEN
     );
     let newer = lab.create("After Backup").await;
-    let s3 = lab.save(&token, "s3", "TITLE = 'three'\n").await;
+    let s3 = lab.save(&slug, "s3", "TITLE = 'three'\n").await;
     // An administrator pauses Quiet; production stops it.
     let _: AdminAppRow = lab
         .ok(
@@ -3206,13 +3118,13 @@ async fn a_restore_adopts_the_orders_given_after_the_backup() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
     // In the backup: one app live at release 1, and one repository that breaks later.
-    let (moved_id, moved, token) = live_app(&lab, &mut cluster, "Moved On").await;
+    let (moved_id, moved) = live_app(&lab, &mut cluster, "Moved On").await;
     let broken = lab.create("Broken Repo").await;
     let backup = lab.parts.db.copy().await;
 
     // After it: release 2 goes live and the app is paused, so production last reported a
     // stopped release the backup never saw; a review runs; a new app is live.
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&moved, "s2", "TITLE = 'two'\n").await;
     lab.deploy_ok(&moved, "d2").await;
     lab.build_and_serve(&mut cluster, &moved, 2).await;
     go_live(&lab, &mut cluster, &moved, 2).await;
@@ -3225,7 +3137,7 @@ async fn a_restore_adopts_the_orders_given_after_the_backup() {
         )
         .await;
     cluster.converge(&lab, Target::Prod).await;
-    let (fresh_id, fresh, _) = live_app(&lab, &mut cluster, "Fresh").await;
+    let (fresh_id, fresh) = live_app(&lab, &mut cluster, "Fresh").await;
     cluster.converge(&lab, Target::Dev).await;
     lab.parts
         .host
@@ -3302,11 +3214,11 @@ async fn a_restore_adopts_the_orders_given_after_the_backup() {
 async fn a_release_number_used_twice_is_not_adopted() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Twice").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Twice").await;
     let one = cluster.deployments(Target::Prod);
     let backup = lab.parts.db.copy().await;
     let release_two = async |lab: &Lab, title: &str| {
-        lab.save(&token, title, &format!("TITLE = '{title}'\n"))
+        lab.save(&slug, title, &format!("TITLE = '{title}'\n"))
             .await;
         lab.deploy_ok(&slug, title).await;
     };
@@ -3370,8 +3282,7 @@ async fn portal_pages_escape_names_and_send_security_headers() {
     let name = "<script>alert(1)</script> & 'Co'";
     let created = lab.create(name).await;
     let slug = created.app.slug.clone();
-    let token = lab.open(&slug).await;
-    lab.save(&token, "s1", "TITLE = 'one'\n").await;
+    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
     lab.deploy_ok(&slug, "d1").await;
     lab.build_and_serve(&mut cluster, &slug, 1).await;
     let pending: ConfirmationRequired = data(lab.promote(&slug, 1, "p1").await.json());
@@ -3428,40 +3339,9 @@ async fn portal_pages_escape_names_and_send_security_headers() {
 }
 
 #[tokio::test]
-async fn app_stop_reports_the_tree_and_list_accepts_query() {
+async fn the_app_list_accepts_a_query() {
     let lab = Lab::new().await;
-    let created = lab.create("Stopper").await;
-    let slug = created.app.slug.clone();
-    let token = lab.open(&slug).await;
-    let snap = lab.snapshot(&token).await;
-    let status: AppStatus = lab
-        .ok(
-            "POST",
-            &format!("/api/v1/apps/{slug}/stop"),
-            DEV_BOB_UPN,
-            Some(json!({ "tree_digest": snap.tree_digest })),
-        )
-        .await;
-    assert_eq!(status.disk_state, Some(DiskState::Clean));
-    lab.open(&slug).await;
-    let status: AppStatus = lab
-        .ok(
-            "POST",
-            &format!("/api/v1/apps/{slug}/stop"),
-            DEV_BOB_UPN,
-            Some(json!({ "tree_digest": "sha256:other" })),
-        )
-        .await;
-    assert_eq!(status.disk_state, Some(DiskState::Dirty));
-    // No body still works.
-    lab.ok::<AppStatus>(
-        "POST",
-        &format!("/api/v1/apps/{slug}/stop"),
-        DEV_BOB_UPN,
-        None,
-    )
-    .await;
-
+    let slug = lab.create("Stopper").await.app.slug;
     lab.create("Unrelated").await;
     for param in ["query", "q"] {
         let list: AppListResponse = lab
@@ -3488,8 +3368,7 @@ async fn the_portal_takes_only_browser_navigations_from_its_own_origin() {
     let mut cluster = Cluster::default();
     let created = lab.create("Navigator").await;
     let slug = created.app.slug.clone();
-    let token = lab.open(&slug).await;
-    lab.save(&token, "s1", "TITLE = 'one'\n").await;
+    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
     lab.deploy_ok(&slug, "d1").await;
     lab.build_and_serve(&mut cluster, &slug, 1).await;
     let promote: ConfirmationRequired = data(lab.promote(&slug, 1, "p1").await.json());
@@ -3621,12 +3500,12 @@ async fn the_portal_takes_only_browser_navigations_from_its_own_origin() {
 async fn rollback_goes_only_to_a_release_that_served_production() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
-    let (app_id, slug, token) = live_app(&lab, &mut cluster, "Backstop").await;
+    let (app_id, slug) = live_app(&lab, &mut cluster, "Backstop").await;
     let repo_id = lab.repo_id(&app_id).await;
     let s1 = lab.release(&slug, 1).await.source_commit;
 
     // Release 2 is built but nobody reviewed it and it never served production.
-    lab.save(&token, "s2", "TITLE = 'two'\n").await;
+    lab.save(&slug, "s2", "TITLE = 'two'\n").await;
     let r2 = lab.deploy_ok(&slug, "d2").await;
     lab.parts
         .host

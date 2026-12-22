@@ -22,7 +22,7 @@
 #   timeout, and the chart puts it on app routers only
 #   (traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout=60s,
 #   apps.gateway.traefik.routerWriteTimeout). An entry-point writeTimeout would also cut
-#   the management API and the tunnel relay if they share websecure.
+#   the management API if it shares websecure.
 #   Traefik before v3.8: add a dedicated entry point instead (commented block below), set
 #   apps.gateway.traefik.entryPoint=apps and apps.gateway.traefik.routerWriteTimeout="",
 #   and serve the app domains on that port. App URLs then carry the port unless the entry

@@ -1,10 +1,9 @@
 //! Records for managed applications and the operations that change them.
 //!
-//! The workspace side of an app (link, disk state, hold) stays on [`crate::store::Store`].
 //! The methods for releases, grants, confirmations and deployer reports are in
 //! `release_store_pg.rs`.
 
-use agent_devbox_protocol::{AppState, EditorSession};
+use agent_devbox_protocol::AppState;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -27,6 +26,11 @@ pub mod op_kinds {
     pub const APP_REDISCOVER: &str = "app.rediscover";
 }
 
+/// A new app ID: 12 lowercase hexadecimal characters.
+pub fn new_app_id() -> String {
+    Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
 /// `operations.unique_key` an app create holds for its slug, so two creates can never
 /// provision two repositories for one slug and a slug is never reused.
 pub fn slug_reservation_key(slug: &str) -> String {
@@ -40,28 +44,6 @@ pub struct DraftPointer {
     pub tree_digest: String,
     pub saved_at: DateTime<Utc>,
     pub message: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditorSessionRecord {
-    pub id: String,
-    pub holder_id: String,
-    pub holder_upn: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-impl EditorSessionRecord {
-    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
-        self.expires_at > now
-    }
-
-    pub fn view(&self) -> EditorSession {
-        EditorSession {
-            id: self.id.clone(),
-            holder_upn: self.holder_upn.clone(),
-            expires_at: self.expires_at,
-        }
-    }
 }
 
 /// Set by every rollback: the owner is asked whether to keep the draft or start from the
@@ -101,20 +83,12 @@ pub struct AppRecord {
     /// The first commit, which holds the template's original frozen files.
     pub initial_commit: String,
     pub draft: DraftPointer,
-    /// The stored session, live or expired. Use [`AppRecord::live_session`].
-    pub editor_session: Option<EditorSessionRecord>,
     pub access_revision: u64,
     pub dev_revision: u64,
     pub prod_revision: u64,
     pub rollback_prompt: Option<RollbackPrompt>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-}
-
-impl AppRecord {
-    pub fn live_session(&self, now: DateTime<Utc>) -> Option<&EditorSessionRecord> {
-        self.editor_session.as_ref().filter(|s| s.is_live(now))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,8 +165,7 @@ impl AppStore {
 pub(crate) const APP_COLS: &str = "id, slug, name, purpose, sbu, env_id, owner_id, owner_upn, owner_name, \
     state, pause_reason, paused_by_upn, paused_at, data_mode, repo_id, repo_full_name, template, \
     template_version, frozen_paths, initial_commit, draft_commit, draft_tree_digest, draft_saved_at, \
-    draft_message, editor_session_id, editor_session_holder_id, editor_session_holder_upn, \
-    editor_session_expires_at, access_revision, dev_revision, prod_revision, rollback_release, \
+    draft_message, access_revision, dev_revision, prod_revision, rollback_release, \
     rollback_draft_commit, created_at, updated_at";
 
 const OP_COLS: &str = "id, actor_id, kind, request_id, app_id, unique_key, state, input, \
@@ -223,22 +196,6 @@ pub(crate) fn row_to_app(row: &sqlx::postgres::PgRow) -> Result<AppRecord, Store
     let frozen: Value = row.try_get("frozen_paths")?;
     let frozen_paths: Vec<String> = serde_json::from_value(frozen)
         .map_err(|e| StoreError::InvalidState(format!("frozen_paths: {e}")))?;
-    let session_id: Option<String> = row.try_get("editor_session_id")?;
-    let editor_session = match session_id {
-        Some(id) => Some(EditorSessionRecord {
-            id,
-            holder_id: row
-                .try_get::<Option<String>, _>("editor_session_holder_id")?
-                .unwrap_or_default(),
-            holder_upn: row
-                .try_get::<Option<String>, _>("editor_session_holder_upn")?
-                .unwrap_or_default(),
-            expires_at: row
-                .try_get::<Option<DateTime<Utc>>, _>("editor_session_expires_at")?
-                .ok_or_else(|| StoreError::InvalidState("session without expiry".into()))?,
-        }),
-        None => None,
-    };
     let state: String = row.try_get("state")?;
     let rollback_release: Option<i32> = row.try_get("rollback_release")?;
     let rollback_draft: Option<String> = row.try_get("rollback_draft_commit")?;
@@ -276,7 +233,6 @@ pub(crate) fn row_to_app(row: &sqlx::postgres::PgRow) -> Result<AppRecord, Store
             saved_at: row.try_get("draft_saved_at")?,
             message: row.try_get("draft_message")?,
         },
-        editor_session,
         access_revision: to_u64(row.try_get("access_revision")?),
         dev_revision: to_u64(row.try_get("dev_revision")?),
         prod_revision: to_u64(row.try_get("prod_revision")?),
@@ -652,68 +608,6 @@ impl AppStore {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    /// Replaces the writer session when the stored session ID is still `expected`
-    /// (`None`: no session stored). Otherwise `Conflict`.
-    pub async fn set_editor_session(
-        &self,
-        app_id: &str,
-        expected: Option<&str>,
-        session: Option<EditorSessionRecord>,
-    ) -> Result<AppRecord, StoreError> {
-        let sql = format!(
-            "UPDATE apps SET editor_session_id = $3, editor_session_holder_id = $4, \
-                editor_session_holder_upn = $5, editor_session_expires_at = $6, updated_at = NOW() \
-             WHERE id = $1 AND editor_session_id IS NOT DISTINCT FROM $2 RETURNING {APP_COLS}"
-        );
-        let row = sqlx::query(&sql)
-            .bind(app_id)
-            .bind(expected)
-            .bind(session.as_ref().map(|s| s.id.clone()))
-            .bind(session.as_ref().map(|s| s.holder_id.clone()))
-            .bind(session.as_ref().map(|s| s.holder_upn.clone()))
-            .bind(session.as_ref().map(|s| s.expires_at))
-            .fetch_optional(&self.pool)
-            .await?;
-        match row {
-            Some(row) => row_to_app(&row),
-            None => {
-                let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM apps WHERE id = $1")
-                    .bind(app_id)
-                    .fetch_optional(&self.pool)
-                    .await?;
-                Err(match exists {
-                    Some(_) => StoreError::Conflict("writer session changed".into()),
-                    None => StoreError::Missing("app"),
-                })
-            }
-        }
-    }
-
-    /// Pushes a live session's expiry out to at least `until`. Returns the session when
-    /// one was live at `now`.
-    pub async fn extend_editor_session(
-        &self,
-        app_id: &str,
-        now: DateTime<Utc>,
-        until: DateTime<Utc>,
-    ) -> Result<Option<EditorSessionRecord>, StoreError> {
-        let sql = format!(
-            "UPDATE apps SET editor_session_expires_at = GREATEST(editor_session_expires_at, $3) \
-             WHERE id = $1 AND editor_session_id IS NOT NULL AND editor_session_expires_at > $2 \
-             RETURNING {APP_COLS}"
-        );
-        let row = sqlx::query(&sql)
-            .bind(app_id)
-            .bind(now)
-            .bind(until)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(match row {
-            Some(row) => row_to_app(&row)?.editor_session,
-            None => None,
-        })
     }
 }
 
