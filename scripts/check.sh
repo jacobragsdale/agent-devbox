@@ -26,7 +26,8 @@ python3 scripts/pipeline-check.py
 
 echo "==> shellcheck"
 if command -v shellcheck >/dev/null; then
-  git grep --untracked -lz '' -- '*.sh' | xargs -0 shellcheck -x
+  # Versions before 0.10 report trap handlers as unreachable (SC2317) and `a && b || fail` (SC2015).
+  git grep --untracked -lz '' -- '*.sh' | xargs -0 shellcheck -x -e SC2015,SC2317
 else
   missing shellcheck
 fi

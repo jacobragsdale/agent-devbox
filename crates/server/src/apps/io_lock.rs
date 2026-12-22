@@ -1,5 +1,5 @@
 //! One source read or save in flight per app, in this process. Each one holds a whole
-//! project in memory and makes several source-host calls; a pod looping on them must not
+//! project in memory and makes several source-host calls; a client looping on them must not
 //! multiply that. With several API replicas the bound is one per app per replica, and the
 //! draft's compare-and-swap still keeps concurrent saves correct.
 
