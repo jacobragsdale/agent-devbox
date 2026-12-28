@@ -16,6 +16,7 @@ pub mod io_lock;
 pub mod maintenance;
 pub mod overview;
 pub mod portal;
+pub mod preview;
 pub mod recover;
 pub mod release_store;
 mod release_store_pg;
@@ -87,6 +88,14 @@ impl AppSettings {
         self.apps_prod_domain
             .as_deref()
             .map(|domain| format!("{slug}.{domain}"))
+    }
+
+    /// The private preview host of an app, when the review domain is configured.
+    pub fn preview_host(&self, slug: &str) -> Option<String> {
+        let label = agent_devbox_protocol::preview_label(slug);
+        self.apps_dev_domain
+            .as_deref()
+            .map(|domain| format!("{label}.{domain}"))
     }
 }
 

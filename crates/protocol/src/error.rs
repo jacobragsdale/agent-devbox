@@ -11,6 +11,8 @@ pub enum ExitCode {
     SetupOrAccess = 3,
     NotFound = 4,
     Conflict = 5,
+    /// The work was saved, but the app has a problem that must be fixed.
+    CheckFailed = 6,
     Auth = 7,
     Timeout = 124,
 }

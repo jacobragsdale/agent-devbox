@@ -113,11 +113,19 @@ fn check_state(state: &ApiState, host: &str, raw: &str) -> Option<String> {
 /// What a host serves.
 pub struct HostTarget {
     pub app: AppRecord,
-    pub scope: AccessScope,
+    pub view: HostView,
 }
 
-/// Maps an app origin to its app and scope: a review host exactly, or
-/// `<slug>.<prod-domain>`. Anything else is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostView {
+    /// A release, shown to whoever the grants allow.
+    Release(AccessScope),
+    /// The owner's working copy. Nobody else, whatever they were granted.
+    Preview,
+}
+
+/// Maps an app origin to its app and what it shows: a review host exactly,
+/// `<slug>-preview.<review domain>` or `<slug>.<prod-domain>`. Anything else is unknown.
 pub async fn resolve_host(state: &ApiState, host: &str) -> Result<Option<HostTarget>, ApiError> {
     if let Some(release) = state
         .apps
@@ -132,9 +140,22 @@ pub async fn resolve_host(state: &ApiState, host: &str) -> Result<Option<HostTar
             .map_err(app_store_err)?;
         return Ok(app.map(|app| HostTarget {
             app,
-            scope: AccessScope::Review {
+            view: HostView::Release(AccessScope::Review {
                 release: release.number,
-            },
+            }),
+        }));
+    }
+    let preview = state
+        .app_settings
+        .apps_dev_domain
+        .as_deref()
+        .and_then(|domain| single_label(host, domain))
+        .and_then(|label| label.strip_suffix("-preview"));
+    if let Some(slug) = preview {
+        let app = state.apps.get_app(slug).await.map_err(app_store_err)?;
+        return Ok(app.filter(|a| a.slug == slug).map(|app| HostTarget {
+            app,
+            view: HostView::Preview,
         }));
     }
     let Some(label) = state
@@ -153,7 +174,7 @@ pub async fn resolve_host(state: &ApiState, host: &str) -> Result<Option<HostTar
         .filter(|a| a.slug == label);
     Ok(app.map(|app| HostTarget {
         app,
-        scope: AccessScope::Prod,
+        view: HostView::Release(AccessScope::Prod),
     }))
 }
 
@@ -337,8 +358,15 @@ async fn authz(state: &ApiState, headers: &HeaderMap) -> Result<Response, ApiErr
         Err(DirectoryError::NotFound(_)) => return Ok(denied()),
         Err(err) => return Err(err.into()),
     };
-    let decision = decide_view(state, &target.app, target.scope, &person, Utc::now()).await?;
-    if !decision.allowed {
+    let allowed = match target.view {
+        HostView::Release(scope) => {
+            decide_view(state, &target.app, scope, &person, Utc::now())
+                .await?
+                .allowed
+        }
+        HostView::Preview => person.enabled && person.principal_id == target.app.owner_id,
+    };
+    if !allowed {
         return Ok(denied());
     }
     let mut response = plain(StatusCode::OK, "ok");

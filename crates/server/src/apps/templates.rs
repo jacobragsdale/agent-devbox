@@ -1,7 +1,8 @@
 //! Project templates an app starts from.
 //!
-//! Layout: `<dir>/<name>/template.toml` (`id`, `version`, `description`, `frozen`) and the
-//! project files under `<dir>/<name>/project/`. Templates are keyed by `(id, version)`, so
+//! Layout: `<dir>/<name>/template.toml` (`id`, `version`, `description`, `frozen`,
+//! `managed`), the project files under `<dir>/<name>/project/`, and documentation for the
+//! builder's agent under `<dir>/<name>/reference/`. Templates are keyed by `(id, version)`, so
 //! several versions of one template can sit side by side and an older app keeps validating
 //! against its own version while that version is on disk.
 
@@ -17,6 +18,7 @@ use serde::Deserialize;
 
 pub const TEMPLATE_MANIFEST: &str = "template.toml";
 pub const TEMPLATE_PROJECT_DIR: &str = "project";
+pub const TEMPLATE_REFERENCE_DIR: &str = "reference";
 /// Template used when a create request names none.
 pub const DEFAULT_TEMPLATE: &str = "dashboard";
 
@@ -29,6 +31,8 @@ struct Manifest {
     description: String,
     #[serde(default)]
     frozen: Vec<String>,
+    #[serde(default)]
+    managed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +50,12 @@ pub struct Template {
     /// Frozen dependency files with the SHA-256 of their bytes on disk. Computed once per
     /// template version, never per app.
     pub frozen: Vec<FrozenFile>,
+    /// Every path the platform keeps, the frozen files included, sorted. A builder's folder
+    /// does not hold them.
+    pub managed: Vec<String>,
     pub files: Vec<TemplateFile>,
+    /// Documentation shown beside the app's files. Paths are relative to `reference/`.
+    pub reference: Vec<TemplateFile>,
 }
 
 /// Values substituted for `{{app_name}}`, `{{app_slug}}` and `{{app_purpose}}`.
@@ -225,8 +234,50 @@ fn load_one(root: &Path) -> anyhow::Result<Template> {
     if !project.is_dir() {
         bail!("missing `{TEMPLATE_PROJECT_DIR}/` directory");
     }
+    let files = read_tree(&project)?;
+    let reference = root.join(TEMPLATE_REFERENCE_DIR);
+    let reference = if reference.is_dir() {
+        read_tree(&reference)?
+    } else {
+        Vec::new()
+    };
+    let mut frozen = Vec::new();
+    for path in &manifest.frozen {
+        let file = files
+            .iter()
+            .find(|f| &f.path == path)
+            .ok_or_else(|| anyhow::anyhow!("frozen file `{path}` is not in the project"))?;
+        frozen.push(FrozenFile {
+            path: path.clone(),
+            sha256: sha256_hex(&file.content),
+        });
+    }
+    if let Some(path) = manifest
+        .managed
+        .iter()
+        .find(|path| !files.iter().any(|f| &f.path == *path))
+    {
+        bail!("managed file `{path}` is not in the project");
+    }
+    let mut managed = manifest.managed;
+    managed.extend(manifest.frozen);
+    managed.sort();
+    managed.dedup();
+    Ok(Template {
+        id: manifest.id,
+        version: manifest.version,
+        description: manifest.description,
+        frozen,
+        managed,
+        files,
+        reference,
+    })
+}
+
+/// Every plain file under `root`, sorted by path.
+fn read_tree(root: &Path) -> anyhow::Result<Vec<TemplateFile>> {
     let mut files = Vec::new();
-    let walker = walkdir::WalkDir::new(&project)
+    let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
@@ -245,7 +296,7 @@ fn load_one(root: &Path) -> anyhow::Result<Template> {
         }
         let rel = entry
             .path()
-            .strip_prefix(&project)?
+            .strip_prefix(root)?
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
@@ -263,24 +314,7 @@ fn load_one(root: &Path) -> anyhow::Result<Template> {
             content,
         });
     }
-    let mut frozen = Vec::new();
-    for path in &manifest.frozen {
-        let file = files
-            .iter()
-            .find(|f| &f.path == path)
-            .ok_or_else(|| anyhow::anyhow!("frozen file `{path}` is not in the project"))?;
-        frozen.push(FrozenFile {
-            path: path.clone(),
-            sha256: sha256_hex(&file.content),
-        });
-    }
-    Ok(Template {
-        id: manifest.id,
-        version: manifest.version,
-        description: manifest.description,
-        frozen,
-        files,
-    })
+    Ok(files)
 }
 
 #[cfg(unix)]
@@ -305,7 +339,9 @@ mod tests {
             version: v.into(),
             description: String::new(),
             frozen: vec![],
+            managed: vec![],
             files: vec![],
+            reference: vec![],
         }));
         assert_eq!(set.latest("dashboard").unwrap().version, "1.10.0");
         assert!(set.latest("other").is_none());
@@ -321,6 +357,8 @@ mod tests {
                 path: "lock.json".into(),
                 sha256: sha256_hex(b"{{app_name}}"),
             }],
+            managed: vec!["lock.json".into()],
+            reference: vec![],
             files: vec![
                 TemplateFile {
                     path: "package.json".into(),

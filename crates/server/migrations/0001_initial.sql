@@ -115,6 +115,18 @@ CREATE UNIQUE INDEX idx_releases_dev_host
 CREATE INDEX idx_releases_build_open
     ON releases (build_status) WHERE build_status IN ('pending', 'dispatched', 'running');
 
+-- The owner's working copy on its private address: which saved commit it must show, and
+-- what the runner last said about that commit. A row that has not been asked for in a
+-- while is stopped, and the next push wakes it.
+CREATE TABLE previews (
+    app_id        TEXT PRIMARY KEY REFERENCES apps (id),
+    source_commit TEXT NOT NULL,
+    requested_at  TIMESTAMPTZ NOT NULL,
+    report        JSONB,
+    screenshot    BYTEA,
+    reported_at   TIMESTAMPTZ
+);
+
 -- A row exists only after confirmation.
 CREATE TABLE grants (
     id                  TEXT PRIMARY KEY,

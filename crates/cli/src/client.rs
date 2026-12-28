@@ -3,8 +3,10 @@ use std::time::Duration;
 use agent_devbox_protocol::{
     app_routes, routes, AccessCheckResponse, AccessListResponse, AccessScope, AdminAppListResponse,
     AppHistoryResponse, AppListResponse, AppStatus, ConfirmationView, EnvCheckResponse,
-    EnvListResponse, Envelope, ErrorCode, ReleaseListResponse, ReleaseView, WhoamiResponse,
+    EnvListResponse, Envelope, ErrorCode, PreviewRequest, PreviewScreenshot, PreviewView,
+    ReleaseListResponse, ReleaseView, SaveRequest, SaveResponse, SourceSnapshot, WhoamiResponse,
 };
+use base64::Engine as _;
 use reqwest::{header, Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -71,6 +73,10 @@ impl ApiClient {
 
     pub fn base_url(&self) -> &Url {
         &self.base_url
+    }
+
+    pub fn timeout_secs(&self) -> u64 {
+        self.timeout.as_secs()
     }
 
     pub fn auth(&self) -> &AuthMode {
@@ -254,6 +260,54 @@ impl ApiClient {
             }
             None => self.get(&path).await,
         }
+    }
+
+    /// What a builder's folder holds of a saved version (default: the newest).
+    pub async fn folder_source(
+        &self,
+        app: &str,
+        commit: Option<&str>,
+    ) -> CliResult<SourceSnapshot> {
+        let path = app_path(app_routes::APP_SOURCE, app)?;
+        let mut query = vec![("view", "folder")];
+        query.extend(commit.map(|c| ("commit", c)));
+        self.get(&with_query(&path, &query)).await
+    }
+
+    pub async fn save(&self, app: &str, req: &SaveRequest) -> CliResult<SaveResponse> {
+        let path = app_path(app_routes::APP_SAVE, app)?;
+        self.call(Method::POST, &path, Some(req)).await
+    }
+
+    /// Asks for `commit` to run as the owner's preview.
+    pub async fn preview_start(&self, app: &str, commit: &str) -> CliResult<PreviewView> {
+        let body = PreviewRequest {
+            commit: Some(commit.into()),
+        };
+        let path = app_path(app_routes::APP_PREVIEW, app)?;
+        self.call(Method::POST, &path, Some(&body)).await
+    }
+
+    /// The preview now, or once `commit` is finished if that is within `wait` seconds.
+    pub async fn preview(
+        &self,
+        app: &str,
+        commit: Option<&str>,
+        wait: u64,
+    ) -> CliResult<PreviewView> {
+        let path = app_path(app_routes::APP_PREVIEW, app)?;
+        let wait = wait.to_string();
+        let mut query = vec![("wait", wait.as_str())];
+        query.extend(commit.map(|c| ("commit", c)));
+        self.get(&with_query(&path, &query)).await
+    }
+
+    pub async fn preview_screenshot(&self, app: &str) -> CliResult<Vec<u8>> {
+        let path = app_path(app_routes::APP_PREVIEW_SCREENSHOT, app)?;
+        let shot: PreviewScreenshot = self.get(&path).await?;
+        base64::engine::general_purpose::STANDARD
+            .decode(shot.png_b64)
+            .map_err(|e| CliError::new(ErrorCode::Internal, format!("bad screenshot: {e}")))
     }
 
     pub async fn release_list(&self, app: &str) -> CliResult<ReleaseListResponse> {

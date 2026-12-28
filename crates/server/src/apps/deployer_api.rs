@@ -30,7 +30,7 @@ use crate::error::{ok_json, ApiError, ApiResult};
 /// Deployer routes. Registered outside the user authentication layer: each checks its
 /// own bearer token.
 pub fn routes(router: Router<ApiState>) -> Router<ApiState> {
-    router
+    crate::apps::preview::deployer_routes(router)
         .route(app_routes::DEPLOYER_DESIRED, get(desired_handler))
         .route(app_routes::DEPLOYER_BUILT, post(built_handler))
         .route(app_routes::DEPLOYER_OBSERVED, post(observed_handler))
@@ -42,7 +42,11 @@ fn parse_target(raw: &str) -> Result<Target, ApiError> {
 
 /// Constant-time check of the target's token. A target without a configured token refuses
 /// every call.
-fn authorize(state: &ApiState, headers: &HeaderMap, target: Target) -> Result<(), ApiError> {
+pub(crate) fn authorize(
+    state: &ApiState,
+    headers: &HeaderMap,
+    target: Target,
+) -> Result<(), ApiError> {
     let source = match target {
         Target::Dev => state.app_settings.deployer_token_dev.as_ref(),
         Target::Prod => state.app_settings.deployer_token_prod.as_ref(),

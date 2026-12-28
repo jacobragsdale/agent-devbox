@@ -16,6 +16,8 @@ pub mod app_routes {
     pub const APP: &str = "/api/v1/apps/{app}";
     pub const APP_SOURCE: &str = "/api/v1/apps/{app}/source";
     pub const APP_SAVE: &str = "/api/v1/apps/{app}/save";
+    pub const APP_PREVIEW: &str = "/api/v1/apps/{app}/preview";
+    pub const APP_PREVIEW_SCREENSHOT: &str = "/api/v1/apps/{app}/preview/screenshot";
     pub const APP_HISTORY: &str = "/api/v1/apps/{app}/history";
     pub const APP_RESTORE: &str = "/api/v1/apps/{app}/restore";
     pub const APP_RELEASES: &str = "/api/v1/apps/{app}/releases";
@@ -36,6 +38,10 @@ pub mod app_routes {
     pub const DEPLOYER_DESIRED: &str = "/deployer/v1/{target}/desired";
     pub const DEPLOYER_BUILT: &str = "/deployer/v1/{target}/built";
     pub const DEPLOYER_OBSERVED: &str = "/deployer/v1/{target}/observed";
+    // Previews run on the dev target only, so these take the dev deployer's token.
+    pub const DEPLOYER_PREVIEWS: &str = "/deployer/v1/dev/previews";
+    pub const DEPLOYER_PREVIEW: &str = "/deployer/v1/dev/previews/{app_id}";
+    pub const DEPLOYER_PREVIEW_SOURCE: &str = "/deployer/v1/dev/previews/{app_id}/source";
 
     // Forward-auth proxy. The proxy calls AUTHZ for every request to an app origin and
     // routes `/_adb/*` on every app origin to the API.
@@ -79,6 +85,10 @@ pub mod reasons {
     pub const FILE_WORKFLOW: &str = "workflow_file";
     pub const FILE_BINARY: &str = "binary_not_allowed";
     pub const FILE_FROZEN: &str = "frozen_file_changed";
+    /// A file the platform keeps at the template's version, such as the build settings.
+    pub const FILE_MANAGED: &str = "platform_file";
+    /// A package manifest or lockfile that is not the template's own.
+    pub const FILE_DEPENDENCY: &str = "dependency_file";
 }
 
 /// Limits the server enforces on a save, and how long things last.
@@ -88,6 +98,11 @@ pub mod limits {
     pub const MAX_SAVE_TOTAL_BYTES: usize = 12 * 1024 * 1024;
     pub const REVIEW_TTL_HOURS: i64 = 72;
     pub const CONFIRMATION_TTL_MINUTES: i64 = 15;
+    /// A preview nobody pushed to for this long stops. The next push starts it again.
+    pub const PREVIEW_IDLE_HOURS: i64 = 4;
+    /// Longest a preview request may wait for news before it answers with what is known.
+    pub const PREVIEW_MAX_WAIT_SECS: u64 = 25;
+    pub const MAX_SCREENSHOT_BYTES: usize = 4 * 1024 * 1024;
 }
 
 /// Directory names that are never part of a saved project, at any depth. The server refuses
@@ -107,6 +122,27 @@ pub const SAVE_IGNORED_DIRS: &[&str] = &[
     "test-results",
     "playwright-report",
     "coverage",
+];
+
+/// Folder beside an app's files with documentation the platform provides. Never saved.
+pub const REFERENCE_DIR: &str = "reference";
+
+/// File names that declare or lock packages. Only the template's own are ever used, so a
+/// new one is named and left out of a save, wherever it is.
+pub const DEPENDENCY_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "requirements.txt",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
 ];
 
 /// Project brief kept in every app repository and shown in `app status`.
@@ -234,6 +270,9 @@ pub struct AppStatus {
     pub prod_viewers: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_confirmations: Vec<ConfirmationView>,
+    /// The owner's preview, if there ever was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewView>,
     /// The project brief (`PROJECT.md`) from the saved draft, truncated to 4 KiB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
@@ -340,8 +379,130 @@ pub struct SaveResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSnapshot {
     pub commit: String,
+    /// Digest of the whole tree, managed files included.
     pub tree_digest: String,
+    /// The whole tree, or with `view=folder` only what a builder edits.
     pub files: Vec<SourceFile>,
+    /// Paths the platform keeps at the template's version: lockfiles, manifests and build
+    /// settings. A save that leaves one out keeps it as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed: Vec<String>,
+    /// With `view=folder`: read-only documentation for `reference/`, paths relative to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference: Vec<SourceFile>,
+}
+
+// ---------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------
+
+/// Asks for a saved commit to be shown on the app's private preview address. Repeating it
+/// is harmless, and it wakes a preview that stopped because nobody used it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewRequest {
+    /// Defaults to the draft head.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewState {
+    /// Requested. No runner has reported on this commit yet.
+    Waiting,
+    Building,
+    /// The address shows this commit.
+    Ready,
+    /// This commit does not build or start. The address still shows the last one that did.
+    Failed,
+    /// Nobody used the preview for a while, so it was stopped.
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewCheckState {
+    Running,
+    Passed,
+    Failed,
+    /// Not run, because something it needs failed.
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewCheck {
+    /// Plain words, such as `page tests`.
+    pub name: String,
+    pub state: PreviewCheckState,
+    /// What failed, with paths as they are in the app's folder.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// What a runner says about one commit. It may send several as work goes on. The last one
+/// has `finished` set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewReport {
+    pub commit: String,
+    pub state: PreviewState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<PreviewCheck>,
+    pub finished: bool,
+    /// PNG of the first page. Left out while there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewView {
+    pub commit: String,
+    pub state: PreviewState,
+    /// Only the app's owner can open it.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<PreviewCheck>,
+    /// True when nothing about this commit will change by itself any more.
+    pub finished: bool,
+    pub has_screenshot: bool,
+    pub requested_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewScreenshot {
+    pub commit: String,
+    pub png_b64: String,
+}
+
+/// A preview the dev deployer must keep running. One that is not listed is stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredPreview {
+    pub app_id: String,
+    pub slug: String,
+    pub commit: String,
+    pub template: String,
+    pub template_version: String,
+    /// Hostname the gateway routes to this preview.
+    pub host: String,
+    /// True when the last report on this commit was not a finished one.
+    pub needs_report: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredPreviews {
+    /// Changes whenever the list does. Send it back as `since` with `wait` to be answered
+    /// when there is something new.
+    pub cursor: String,
+    pub previews: Vec<DesiredPreview>,
+}
+
+/// The preview's name under the review domain. A review host ends in `-r<number>-<6 random>`,
+/// so the two never meet.
+pub fn preview_label(slug: &str) -> String {
+    format!("{slug}-preview")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

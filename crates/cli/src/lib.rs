@@ -2,12 +2,14 @@
 
 pub mod apps;
 pub mod args;
+pub mod builder;
 pub mod client;
 pub mod commands;
 pub mod config;
 pub mod doctor;
 pub mod error;
 pub mod explain;
+pub mod folder;
 pub mod ids;
 pub mod ops;
 pub mod output;

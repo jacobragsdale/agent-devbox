@@ -3,3 +3,4 @@ id = "mini"
 version = "1.0.0"
 description = "Fixture template for server tests"
 frozen = ["deps.lock"]
+managed = ["devbox.toml"]

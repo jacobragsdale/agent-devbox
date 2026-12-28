@@ -11,10 +11,10 @@ use std::sync::Arc;
 use agent_devbox_protocol::{
     reasons, AccessChangeResponse, AccessCheckResponse, AdminAppRow, AppCreateResponse,
     AppHistoryResponse, AppStatus, BuildStatus, Catalog, ConfirmationRequired, ConfirmationState,
-    ConfirmationView, DesiredResponse, DesiredState, DirectoryKind, Envelope, ObservedAck,
-    ObservedDeployment, ObservedState, ReconcileReport, ReleaseListResponse, ReleaseView,
-    RequestedState, SaveRequest, SaveResponse, SourceFile, SourceSnapshot, Target, DRAFT_BRANCH,
-    RELEASED_BRANCH,
+    ConfirmationView, DesiredPreviews, DesiredResponse, DesiredState, DirectoryKind, Envelope,
+    ObservedAck, ObservedDeployment, ObservedState, PreviewState, PreviewView, ReconcileReport,
+    ReleaseListResponse, ReleaseView, RequestedState, SaveRequest, SaveResponse, SourceFile,
+    SourceSnapshot, Target, DRAFT_BRANCH, RELEASED_BRANCH,
 };
 use agent_devbox_server::api_routes::{api_router, ApiState};
 use agent_devbox_server::apps::maintenance::apps_tick;
@@ -3546,4 +3546,136 @@ async fn rollback_goes_only_to_a_release_that_served_production() {
         .unwrap()
         .unwrap();
     assert!(r1.prod_rollback);
+}
+
+#[tokio::test]
+async fn a_preview_runs_the_pushed_commit_and_opens_only_for_its_owner() {
+    let lab = Lab::new().await;
+    let app = lab.create("Peek").await;
+    let uri = "/api/v1/apps/peek/preview";
+    let start = |commit: String| {
+        let lab = &lab;
+        async move {
+            let body = Some(json!({ "commit": commit }));
+            let reply = lab.json("POST", uri, DEV_BOB_UPN, body).await;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+            data::<PreviewView>(reply.json())
+        }
+    };
+    let none = lab.json("GET", uri, DEV_BOB_UPN, None).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+    assert!(lab.status("peek").await.preview.is_none());
+
+    let first = start(app.draft_commit.clone()).await;
+    let host = format!("peek-preview.{DEV_DOMAIN}");
+    assert_eq!(first.url, format!("https://{host}/"));
+    assert_eq!(first.state, PreviewState::Waiting);
+    // Only the owner asks for it or sees it, and only a commit of this app is run.
+    let carol = lab.json("POST", uri, DEV_CAROL_UPN, Some(json!({}))).await;
+    assert_eq!(carol.status, StatusCode::NOT_FOUND);
+    let other = Some(json!({ "commit": "a".repeat(40) }));
+    let other = lab.json("POST", uri, DEV_BOB_UPN, other).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.text);
+
+    // The dev deployer learns what to run and gets the files; the prod one gets neither.
+    let list = "/deployer/v1/dev/previews";
+    let wrong = lab.deployer("GET", list, PROD_DEPLOYER, None).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    let desired: DesiredPreviews = data(lab.deployer("GET", list, DEV_DEPLOYER, None).await.json());
+    let [want] = desired.previews.as_slice() else {
+        panic!("{desired:?}")
+    };
+    assert_eq!(
+        (want.host.as_str(), &want.commit),
+        (host.as_str(), &app.draft_commit)
+    );
+    assert!(want.needs_report);
+    let files_uri = format!("/deployer/v1/dev/previews/{}/source", app.app.id);
+    let files: SourceSnapshot = data(
+        lab.deployer("GET", &files_uri, DEV_DEPLOYER, None)
+            .await
+            .json(),
+    );
+    assert_eq!(files.commit, app.draft_commit);
+    assert!(files.files.iter().any(|f| f.path == "deps.lock"));
+
+    // A waiting owner hears of the report at once.
+    let png = b"\x89PNG\r\n\x1a\nrest";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    let report_uri = format!("/deployer/v1/dev/previews/{}", app.app.id);
+    let report = |commit: &str| {
+        json!({
+            "commit": commit,
+            "state": "ready",
+            "checks": [{ "name": "types", "state": "failed", "detail": "x".repeat(5000) }],
+            "finished": true,
+            "screenshot_b64": encoded,
+        })
+    };
+    let waiting = format!("{uri}?commit={}&wait=20", app.draft_commit);
+    let (seen, reported) = tokio::join!(
+        lab.json("GET", &waiting, DEV_BOB_UPN, None),
+        lab.deployer(
+            "POST",
+            &report_uri,
+            DEV_DEPLOYER,
+            Some(report(&app.draft_commit))
+        ),
+    );
+    assert_eq!(
+        reported.json()["data"]["recorded"],
+        true,
+        "{}",
+        reported.text
+    );
+    let seen: PreviewView = data(seen.json());
+    assert!(seen.finished && seen.has_screenshot);
+    assert!(seen.checks[0].detail.len() < 2100);
+    let shot = lab
+        .json("GET", &format!("{uri}/screenshot"), DEV_BOB_UPN, None)
+        .await;
+    assert_eq!(shot.json()["data"]["png_b64"], encoded);
+    assert_eq!(lab.status("peek").await.preview.unwrap().checks.len(), 1);
+
+    // A new push starts over. A late report on the old commit changes nothing.
+    let next = lab.save("peek", "s1", "TITLE = 'two'\n").await;
+    let again = start(next.clone()).await;
+    assert!(!again.finished && !again.has_screenshot);
+    let late = lab
+        .deployer(
+            "POST",
+            &report_uri,
+            DEV_DEPLOYER,
+            Some(report(&app.draft_commit)),
+        )
+        .await;
+    assert_eq!(late.json()["data"]["recorded"], false);
+    let changed: DesiredPreviews = data(
+        lab.deployer(
+            "GET",
+            &format!("{list}?since={}&wait=20", desired.cursor),
+            DEV_DEPLOYER,
+            None,
+        )
+        .await
+        .json(),
+    );
+    assert_eq!(changed.previews[0].commit, next);
+
+    // The address opens for the owner, and for nobody else however much they were granted.
+    assert_eq!(lab.view(DEV_BOB_UPN, &host).await, StatusCode::OK);
+    assert_eq!(lab.view(DEV_CAROL_UPN, &host).await, StatusCode::FORBIDDEN);
+
+    // Idle for long enough, it stops; the next push wakes it.
+    lab.parts
+        .db
+        .execute("UPDATE previews SET requested_at = now() - interval '5 hours'")
+        .await;
+    let desired: DesiredPreviews = data(lab.deployer("GET", list, DEV_DEPLOYER, None).await.json());
+    assert!(desired.previews.is_empty());
+    let gone = lab.deployer("GET", &files_uri, DEV_DEPLOYER, None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let idle: PreviewView = data(lab.json("GET", uri, DEV_BOB_UPN, None).await.json());
+    assert_eq!(idle.state, PreviewState::Stopped);
+    assert_eq!(start(next).await.state, PreviewState::Waiting);
 }

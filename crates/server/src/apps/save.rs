@@ -9,7 +9,8 @@
 
 use agent_devbox_protocol::{
     is_at_or_below, reasons, tree_digest, AppRestoreRequest, AppRestoreResponse, FrozenFile,
-    RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, DRAFT_BRANCH,
+    RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, DEPENDENCY_FILES,
+    DRAFT_BRANCH,
 };
 use agent_devbox_source::validate::sha256_hex;
 use agent_devbox_source::{
@@ -217,6 +218,87 @@ pub async fn frozen_files_for_app(
     Ok(frozen)
 }
 
+/// Paths the platform keeps: the template version's list, or the frozen paths recorded for
+/// the app when that version is not installed.
+pub fn managed_paths(state: &ApiState, app: &AppRecord) -> Vec<String> {
+    match state.templates.get(&app.template, &app.template_version) {
+        Some(template) => template.managed.clone(),
+        None => app.frozen_paths.clone(),
+    }
+}
+
+/// A package manifest or lockfile by name, in any folder.
+pub fn is_dependency_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    DEPENDENCY_FILES.contains(&name.as_str())
+}
+
+/// Holds managed files at their saved version. One that was left out is put back, so a
+/// folder without them saves cleanly. A changed one is refused by name, except a frozen
+/// file, which `validate_save` answers by refusing the whole save.
+async fn keep_managed_files(
+    state: &ApiState,
+    app: &AppRecord,
+    parent: &str,
+    frozen_paths: &[String],
+    files: &mut Vec<CommitFile>,
+    skipped: &[RejectedFile],
+) -> Result<Vec<RejectedFile>, ApiError> {
+    let managed = managed_paths(state, app);
+    let mut refused = Vec::new();
+    let saved = state
+        .source
+        .read_tree(app.repo_id, parent)
+        .await
+        .map_err(source_err)?;
+    for entry in saved.iter().filter(|e| managed.contains(&e.path)) {
+        if skipped.iter().any(|s| is_at_or_below(&entry.path, &s.path)) {
+            continue;
+        }
+        let content = state
+            .source
+            .read_file(app.repo_id, parent, &entry.path)
+            .await
+            .map_err(source_err)?
+            .ok_or_else(|| {
+                ApiError::internal(format!("`{}` vanished from {parent}", entry.path))
+            })?;
+        match files.iter().position(|f| f.path == entry.path) {
+            None => files.push(CommitFile {
+                path: entry.path.clone(),
+                executable: entry.executable,
+                content,
+            }),
+            // Windows has no executable bit, so only the bytes count.
+            Some(i) if files[i].content == content => files[i].executable = entry.executable,
+            Some(_) if frozen_paths.contains(&entry.path) => {}
+            Some(i) => {
+                files.remove(i);
+                refused.push(RejectedFile {
+                    path: entry.path.clone(),
+                    reason: reasons::FILE_MANAGED.into(),
+                    detail: "the platform keeps this file; the change to it was not saved".into(),
+                    line: None,
+                });
+            }
+        }
+    }
+    files.retain(|f| {
+        let own = managed.contains(&f.path) || saved.iter().any(|e| e.path == f.path);
+        if own || !is_dependency_file(&f.path) {
+            return true;
+        }
+        refused.push(RejectedFile {
+            path: f.path.clone(),
+            reason: reasons::FILE_DEPENDENCY.into(),
+            detail: "packages are fixed by the template, so this file would do nothing".into(),
+            line: None,
+        });
+        false
+    });
+    Ok(refused)
+}
+
 fn decode_files(files: &[SourceFile]) -> Result<Vec<CommitFile>, ApiError> {
     files
         .iter()
@@ -321,7 +403,7 @@ async fn build_save_tree(
     state: &ApiState,
     app: &AppRecord,
     parent: &str,
-    files: Vec<CommitFile>,
+    mut files: Vec<CommitFile>,
     skipped: Vec<RejectedFile>,
 ) -> Result<(Vec<CommitFile>, Vec<RejectedFile>), ApiError> {
     let frozen = frozen_files_for_app(state, app).await?;
@@ -345,6 +427,7 @@ async fn build_save_tree(
         ));
     }
     let frozen_paths: Vec<String> = frozen.iter().map(|f| f.path.clone()).collect();
+    let kept = keep_managed_files(state, app, parent, &frozen_paths, &mut files, &skipped).await?;
     let (mut accepted, mut rejected) = match validate_save(&files, &SavePolicy::pilot(frozen)) {
         SaveVerdict::Refused {
             reason,
@@ -354,6 +437,7 @@ async fn build_save_tree(
         SaveVerdict::Accepted { accepted, rejected } => (accepted, rejected),
     };
     accept_oversize_frozen(&files, &frozen_paths, &mut accepted, &mut rejected);
+    rejected.extend(kept);
     rejected.extend(skipped);
     let mut files: Vec<Option<CommitFile>> = files.into_iter().map(Some).collect();
     let mut tree: Vec<CommitFile> = accepted.iter().filter_map(|&i| files[i].take()).collect();

@@ -4,6 +4,10 @@
 # `frozen` lists the files that decide what gets installed. They stay byte-identical for the life of this version:
 # the server refuses a save and the release recipe refuses to build when one differs
 # from `project/<path>` here. They hold no placeholders. To change one, cut a new version (docs/app-template.md).
+#
+# `managed` lists further files the platform keeps: how the app is built, started and checked. A builder's folder holds
+# neither list, and a save without them leaves them as they are. `reference/` is documentation for the builder's agent.
+# It is put beside the app's files and is never saved.
 id = "dashboard"
 version = "1.0.0"
 description = "Read-only internal dashboard: React, TypeScript and Basis UI served by FastAPI, with synthetic data."
@@ -13,4 +17,15 @@ frozen = [
   "frontend/pnpm-workspace.yaml",
   "backend/pyproject.toml",
   "backend/uv.lock",
+]
+managed = [
+  ".gitignore",
+  "devbox.toml",
+  "scripts/dev.sh",
+  "backend/app/__init__.py",
+  "frontend/index.html",
+  "frontend/tsconfig.json",
+  "frontend/vite.config.ts",
+  "frontend/src/main.tsx",
+  "frontend/src/router.ts",
 ]

@@ -217,7 +217,7 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
             .map(|(commit, _)| commit.clone())
             .unwrap_or_default();
         format!(
-            "Production went back to release {r}, but the draft did not. Ask whether to keep working on the draft as it is, or to start from release {r} with `agent-devbox app restore {slug} {commit}`.",
+            "Production went back to release {r}, but the draft did not. Ask whether to keep working on the draft as it is, or to start from release {r} with `agent-devbox restore {commit} --app {slug}`.",
             r = prompt.release,
             slug = app.slug,
         )
@@ -228,8 +228,8 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
         )
     } else if overview.draft_ahead_of_latest_release {
         format!(
-            "Put the saved version up for review with `agent-devbox deploy dev {}`.",
-            app.slug
+            "Ask what to change next. When the person is happy with it: `agent-devbox share <email> --app {slug}` shows it to someone, `agent-devbox publish {slug}` makes it live.",
+            slug = app.slug
         )
     } else {
         "Ask what to change next.".to_string()
@@ -251,6 +251,7 @@ pub async fn build_app_status(state: &ApiState, app: AppRecord) -> Result<AppSta
         reviews: overview.reviews.clone(),
         prod_viewers: overview.prod_viewers,
         pending_confirmations: overview.pending_confirmations.clone(),
+        preview: crate::apps::preview::current_view(state, &app).await?,
         brief,
         summary,
         next_action,

@@ -25,11 +25,11 @@ fn wire<T: Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
-fn short(commit: &str) -> &str {
+pub(crate) fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-fn confirmation_lines(c: &ConfirmationRequired) -> Vec<String> {
+pub(crate) fn confirmation_lines(c: &ConfirmationRequired) -> Vec<String> {
     let mut lines = vec![
         format!(
             "Confirm in a browser ({}): {}",
@@ -309,10 +309,10 @@ pub async fn cmd_release(ctx: &Ctx<'_>, command: ReleaseCommand) -> CliResult<Ex
     }
 }
 
-fn scope_words(scope: &AccessScope) -> String {
+pub(crate) fn scope_words(scope: &AccessScope) -> String {
     match scope {
-        AccessScope::Prod => "production".into(),
-        AccessScope::Review { release } => format!("review of release {release}"),
+        AccessScope::Prod => "the published app".into(),
+        AccessScope::Review { release } => format!("the review copy of release {release}"),
     }
 }
 

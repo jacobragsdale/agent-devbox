@@ -400,7 +400,9 @@ async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others
     assert_eq!(status.draft.commit, first.draft_commit);
     assert!(status.brief.unwrap().contains("Track \"milestones\""));
     assert!(status.summary.contains("Ops Milestones"));
-    assert!(status.next_action.contains("deploy dev ops-milestones"));
+    assert!(status
+        .next_action
+        .contains("agent-devbox publish ops-milestones"));
     assert!(lab
         .parts
         .store
@@ -690,7 +692,11 @@ async fn frozen_files_refuse_the_save_and_suspect_files_keep_their_saved_version
         ..lab.parts.clone()
     });
     let head = without.snapshot(slug).await;
-    let frozen = save_req("f2", &head.commit, edited(&head, &[("deps.lock", None)]));
+    let frozen = save_req(
+        "f2",
+        &head.commit,
+        edited(&head, &[("deps.lock", Some("example-dep==3.0.0\n"))]),
+    );
     let (st, v) = without.save(slug, &frozen).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(
@@ -1062,4 +1068,77 @@ async fn only_the_owner_with_environment_access_reads_and_saves_the_source() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
     let repo_id = lab.repo_id(&app.app.id).await;
     assert_eq!(lab.parts.host.commit_count(repo_id), 1);
+}
+
+#[tokio::test]
+async fn a_builders_folder_holds_no_platform_files_and_saves_without_them() {
+    let lab = Lab::new().await;
+    let app = lab.create("c", "Folder").await;
+    let repo_id = lab.repo_id(&app.app.id).await;
+    let whole = lab.snapshot("folder").await;
+    let uri = "/api/v1/apps/folder/source?view=folder";
+    let (st, v) = lab.user("GET", uri, DEV_BOB_UPN, None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let folder: SourceSnapshot = ok(v);
+    assert_eq!(folder.managed, ["deps.lock", "devbox.toml"]);
+    let paths: Vec<&str> = folder.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["PROJECT.md", "app/main.py"]);
+    assert_eq!(folder.reference[0].path, "components.md");
+    assert_eq!(folder.tree_digest, whole.tree_digest);
+
+    // What the folder does not hold is unchanged by a save.
+    let req = save_req(
+        "s1",
+        &folder.commit,
+        edited(&folder, &[("app/main.py", Some("TITLE = 'two'\n"))]),
+    );
+    let (st, v) = lab.save("folder", &req).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let saved: SaveResponse = ok(v);
+    assert_eq!(saved.status, SaveStatus::Saved);
+    let after = lab.snapshot("folder").await;
+    for path in ["deps.lock", "devbox.toml"] {
+        assert_eq!(text_of(&after, path), text_of(&whole, path), "{path}");
+    }
+
+    // A changed platform file and a new package list are named and left out; the rest is saved.
+    let req = save_req(
+        "s2",
+        &saved.commit,
+        edited(
+            &folder,
+            &[
+                ("app/main.py", Some("TITLE = 'three'\n")),
+                ("devbox.toml", Some("preview = 'curl example.com'\n")),
+                ("app/requirements.txt", Some("pandas\n")),
+            ],
+        ),
+    );
+    let (st, v) = lab.save("folder", &req).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let partial: SaveResponse = ok(v);
+    let mut rejected: Vec<(&str, &str)> = partial
+        .rejected
+        .iter()
+        .map(|r| (r.path.as_str(), r.reason.as_str()))
+        .collect();
+    rejected.sort_unstable();
+    assert_eq!(
+        rejected,
+        [
+            ("app/requirements.txt", reasons::FILE_DEPENDENCY),
+            ("devbox.toml", reasons::FILE_MANAGED),
+        ]
+    );
+    let after = lab.snapshot("folder").await;
+    assert_eq!(
+        text_of(&after, "app/main.py").as_deref(),
+        Some("TITLE = 'three'\n")
+    );
+    assert_eq!(
+        text_of(&after, "devbox.toml"),
+        text_of(&whole, "devbox.toml")
+    );
+    assert_eq!(text_of(&after, "app/requirements.txt"), None);
+    assert_eq!(lab.parts.host.commit_count(repo_id), 3);
 }

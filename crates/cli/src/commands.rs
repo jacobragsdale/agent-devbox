@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::args::{Cli, Command, EnvCommand};
+use crate::builder;
 use crate::client::ApiClient;
 use crate::config::{resolve_state_dir, AuthMode};
 use crate::doctor::{run_doctor, CheckStatus, DoctorReport};
@@ -118,6 +119,42 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         dry_run: cli.dry_run,
     };
     let result = match cli.command {
+        Command::List { words } => builder::list(&ctx, &words).await,
+        Command::Create {
+            name,
+            purpose,
+            env,
+            folder,
+        } => {
+            let req = builder::Create {
+                name,
+                purpose,
+                env,
+                folder,
+            };
+            builder::create(&ctx, req).await
+        }
+        Command::Pull { app, folder } => builder::pull(&ctx, &app, folder).await,
+        Command::Push { message } => builder::push(&ctx, message).await,
+        Command::Status { app } => builder::status(&ctx, &app).await,
+        Command::Share {
+            people,
+            app,
+            review,
+        } => {
+            let req = builder::Share {
+                people,
+                app: app.into(),
+                review,
+            };
+            builder::share(&ctx, req).await
+        }
+        Command::Unshare { people, app } => builder::unshare(&ctx, people, &app.into()).await,
+        Command::Viewers { app } => builder::viewers(&ctx, &app).await,
+        Command::Publish { app } => builder::publish(&ctx, &app).await,
+        Command::Rollback { app, to } => builder::rollback(&ctx, &app, to).await,
+        Command::History { app } => builder::history(&ctx, &app).await,
+        Command::Restore { version, app } => builder::restore(&ctx, version, &app.into()).await,
         Command::Doctor => cmd_doctor(&ctx).await,
         Command::Whoami => cmd_whoami(&ctx).await,
         Command::Env { command } => cmd_env(&ctx, command).await,

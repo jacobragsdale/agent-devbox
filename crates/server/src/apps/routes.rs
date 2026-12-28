@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::api_routes::{check_env_access_or_err, ApiState};
 use crate::apps::overview::{app_summary, build_app_status, release_overview};
 use crate::apps::save::{
-    digest_of_files, in_draft_history, process_failpoint, read_commit_files,
+    digest_of_files, in_draft_history, managed_paths, process_failpoint, read_commit_files,
     recover_app_operations, restore_app, save_app,
 };
 use crate::apps::store::{
@@ -50,6 +50,7 @@ pub fn user_routes(router: Router<ApiState>) -> Router<ApiState> {
     let router = crate::apps::confirm::user_routes(router);
     let router = crate::apps::admin::user_routes(router);
     let router = crate::apps::gateway::user_routes(router);
+    let router = crate::apps::preview::user_routes(router);
     router
         .route(
             app_routes::APPS,
@@ -568,6 +569,34 @@ async fn app_restore_handler(
 struct SourceQuery {
     #[serde(default)]
     commit: Option<String>,
+    /// `folder` leaves out the managed files and adds the reference documentation.
+    #[serde(default)]
+    view: Option<String>,
+}
+
+fn source_file(path: String, executable: bool, content: &[u8]) -> SourceFile {
+    SourceFile {
+        path,
+        executable,
+        content_b64: base64::engine::general_purpose::STANDARD.encode(content),
+    }
+}
+
+/// A saved tree as the wire carries it, whole.
+pub(crate) fn snapshot(
+    commit: String,
+    files: Vec<agent_devbox_source::CommitFile>,
+) -> SourceSnapshot {
+    SourceSnapshot {
+        commit,
+        tree_digest: digest_of_files(&files),
+        files: files
+            .into_iter()
+            .map(|f| source_file(f.path, f.executable, &f.content))
+            .collect(),
+        managed: Vec::new(),
+        reference: Vec::new(),
+    }
 }
 
 /// `GET /api/v1/apps/{app}/source`: the saved draft, or an earlier commit of it.
@@ -599,19 +628,27 @@ async fn app_source_handler(
         None => app.draft.commit.clone(),
     };
     let files = read_commit_files(&state, app.repo_id, &commit).await?;
-    let tree_digest = digest_of_files(&files);
-    ok_json(SourceSnapshot {
-        commit,
-        tree_digest,
-        files: files
-            .into_iter()
-            .map(|f| SourceFile {
-                content_b64: base64::engine::general_purpose::STANDARD.encode(&f.content),
-                path: f.path,
-                executable: f.executable,
-            })
-            .collect(),
-    })
+    let mut out = snapshot(commit, files);
+    out.managed = managed_paths(&state, &app);
+    match query.view.as_deref() {
+        None => {}
+        Some("folder") => {
+            out.files.retain(|f| !out.managed.contains(&f.path));
+            if let Some(t) = state.templates.get(&app.template, &app.template_version) {
+                out.reference = t
+                    .reference
+                    .iter()
+                    .map(|f| source_file(f.path.clone(), f.executable, &f.content))
+                    .collect();
+            }
+        }
+        Some(other) => {
+            return Err(ApiError::invalid_input(format!(
+                "unknown view `{other}` (expected `folder`)"
+            )))
+        }
+    }
+    ok_json(out)
 }
 
 /// `POST /api/v1/apps/{app}/save`.

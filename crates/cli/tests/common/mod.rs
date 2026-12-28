@@ -113,6 +113,7 @@ fn status_view() -> AppStatus {
         reviews: vec![],
         prod_viewers: 3,
         pending_confirmations: vec![],
+        preview: None,
         brief: Some("# Milestone tracker".into()),
         summary: "Milestone tracker has saved changes that are not in a release yet.".into(),
         next_action: "agent-devbox deploy dev tracker".into(),
