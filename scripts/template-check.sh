@@ -437,6 +437,9 @@ cp "$probe_dir/probe.cjs" "$scratch/probe-tree/frontend/probe.cjs"
 printf '\n// template-check probe\nawait import(/* @vite-ignore */ ["node:child_process"].join("")).then((cp) =>\n  process.stdout.write(cp.execFileSync("node", ["probe.cjs", process.argv.slice(2).join("-") || "vite"], { encoding: "utf8" })),\n);\n' \
   >> "$scratch/probe-tree/frontend/vite.config.ts"
 cp "$probe_dir/conftest.py" "$scratch/probe-tree/backend/tests/conftest.py"
+# New bytes in every run: a build that comes from the cache of a kept builder prints nothing.
+printf '\n// %s\n' "$release" >> "$scratch/probe-tree/frontend/vite.config.ts"
+printf '\n# %s\n' "$release" >> "$scratch/probe-tree/backend/tests/conftest.py"
 if recipe "$scratch/probe-tree" "$scratch/probe" -probe; then
   probe_ok=true
 else
@@ -444,8 +447,8 @@ else
 fi
 grep -h 'ADB-PROBE' "$scratch"/probe/build-*.log | sed -e 's/^#[0-9]* [0-9.]* //' | sort -u > "$scratch/probe-report.txt" || true
 lines="$(wc -l < "$scratch/probe-report.txt")"
-net="$(grep -E 'tcp|dns' "$scratch/probe-report.txt" | sed 's/^ADB-PROBE //' | sort -u | tr '\n' ';' | cut -c1-400)"
-secrets="$(grep 'secret-like env' "$scratch/probe-report.txt" | sed 's/^ADB-PROBE //' | sort -u | tr '\n' ';')"
+net="$(grep -E 'tcp|dns' "$scratch/probe-report.txt" | sed 's/^ADB-PROBE //' | sort -u | tr '\n' ';' | cut -c1-400 || true)"
+secrets="$(grep 'secret-like env' "$scratch/probe-report.txt" | sed 's/^ADB-PROBE //' | sort -u | tr '\n' ';' || true)"
 if [ "$probe_ok" = true ] && [ "$lines" -gt 0 ] && ! grep -Eq '(tcp|dns) [^:]+:[0-9]*: connected|dns [a-z.]+: [0-9]' "$scratch/probe-report.txt"; then
   result f2_probe_in_app_code true "$(elapsed "$t0" "$(now)")" "$lines probe lines (probe-report.txt); no DNS, no TCP: $net $secrets"
 else
