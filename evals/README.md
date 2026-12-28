@@ -23,3 +23,9 @@ It needs Docker, `bwrap`, a signed-in `claude`, and the development image as `ad
 ## Adding a scenario
 
 Write a function with `@scenario` in `scenarios.py`. Its docstring's first line is its description. Use `s.work(agent, "...")` for a request that must end in a pushed, checked version, `s.look(...)` for what the page then shows, and `s.must("fact", condition)` for anything else. Test what the person would notice, not how the agent did it.
+
+## Does the agent reach for the skill at all?
+
+`evals/triggers.py` answers that in about a minute, without a service: each prompt opens a new chat, and the first step that decides ends it. Run it after any change to the skill's description. Several of its prompts are worded unlike anything in the description. Keep it that way, or it only shows that the description repeats the prompts.
+
+With Haiku 5.5 on 27 December 2026, the skill loaded for 75 of 80 requests that need it and for none of 40 that do not. Before the description said that no data is needed and to load it first, a request such as "make me a list of our contracts" made the agent search the computer for contracts and then ask for them.

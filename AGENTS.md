@@ -18,7 +18,7 @@ CARGO_BUILD_JOBS=2 cargo check --locked -p agent-devbox-cli --target x86_64-pc-w
 
 The server's stores are PostgreSQL only, so its tests need `TEST_DATABASE_URL`, a server on which they may create databases. `check.sh` starts a disposable one in Docker when it is unset. Nothing is deployed yet, so the schema is one file, `crates/server/migrations/0001_initial.sql`: edit it in place. From the first deployment on, never edit a migration: add the next one.
 
-After a change to saving, releasing or viewing, also run `scripts/apps-e2e.py --skip-build`. After a change to the deployer, the gateway or the chart, run `scripts/apps-cluster-e2e.py`. After a change to a template or the recipe, run `scripts/template-check.sh`.
+After a change to saving, releasing or viewing, also run `scripts/apps-e2e.py --skip-build`. After a change to the deployer, the gateway or the chart, run `scripts/apps-cluster-e2e.py`. After a change to a template or the recipe, run `scripts/template-check.sh`. After a change to the preview runner, run `scripts/preview-runner-test.py`.
 
 ## Rules
 

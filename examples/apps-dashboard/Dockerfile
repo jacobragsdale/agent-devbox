@@ -1,14 +1,17 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
-# Development image for apps made from templates/dashboard: it previews, checks and screenshots a project folder
-# mounted at /work/repo.
+# Development image for apps made from templates/dashboard: it previews, checks and screenshots a project.
 #
-# It runs with no outbound network, so it carries everything the template's lockfiles name: the pnpm store, the uv
-# cache, the Basis UI tarball at its fixed path, Node, pnpm, Python and a headless Chromium. `adb-app-install`
-# installs the project's dependencies offline from them.
+# It runs with no outbound network, so it carries everything the template's lockfiles name, twice over: installed at
+# /opt/adb-deps, where `adb-preview` uses it as it is, and as the pnpm store and the uv cache, from which
+# `adb-app-install` installs it into a project folder mounted at /work/repo. Also the Basis UI tarball at its fixed path,
+# Node, pnpm, Python and a headless Chromium.
+#
+# To run previews, start it with the command `adb-preview` as the container's first process, a read-only root, and /work
+# and /tmp writable; `adb-preview --help` has the rest.
 #
 # Build contexts (docker-bake.hcl wires them for a local build):
-#   .          this directory: adb-app-install, adb-screenshot
-#   template   templates/dashboard: the frozen dependency files and vendor.sha256
+#   .          this directory: adb-app-install, adb-preview, adb-screenshot, preview/
+#   template   templates/dashboard: template.toml, vendor.sha256 and the project
 #   vendor     a directory holding basis-ui-<BASIS_UI_VERSION>.tgz, checked against template/vendor.sha256.
 #              PORT: at work it comes from the internal package feed or artifact store that publishes Basis UI.
 #
@@ -77,6 +80,7 @@ RUN UV_PYTHON_DOWNLOADS=automatic UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_
       uv python install "${PYTHON_VERSION}" \
  && chmod -R a+rX /opt/python \
  && ln -sf "$(uv python find --managed-python "${PYTHON_VERSION}")" /usr/local/bin/python3 \
+ && python3 -m compileall -q -j 2 -x '/(test|idlelib|tkinter|turtledemo|ensurepip|site-packages)/' "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
  && python3 --version
 
 # The Basis UI tarball at the fixed path the template's lockfile names. It is a build input, never committed.
@@ -85,22 +89,25 @@ COPY --from=vendor basis-ui-${BASIS_UI_VERSION}.tgz /opt/adb/vendor/
 RUN cd /opt/adb/vendor && sha256sum --check --strict vendor.sha256 \
  && chmod 0444 "basis-ui-${BASIS_UI_VERSION}.tgz" vendor.sha256
 
-# Fill the pnpm store, pnpm's metadata cache (its supply-chain check reads it, offline too) and the uv cache from the
-# template's own lockfiles. The install runs where the
-# project is mounted, /work/repo, because the lockfile names the tarball by a path relative to frontend/.
-RUN mkdir -p /opt/adb/pnpm-store /opt/adb/pnpm-cache /opt/adb/uv-cache /opt/adb/ms-playwright /opt/adb/tools \
- && chown -R 1000:1000 /opt/adb/pnpm-store /opt/adb/pnpm-cache /opt/adb/uv-cache /work/repo
-COPY --from=template --chown=1000:1000 project/frontend/package.json project/frontend/pnpm-lock.yaml project/frontend/pnpm-workspace.yaml /work/repo/frontend/
-COPY --from=template --chown=1000:1000 project/backend/pyproject.toml project/backend/uv.lock /work/repo/backend/
+# Install the template's own lockfiles at /opt/adb-deps, which fills the pnpm store, pnpm's metadata cache (its
+# supply-chain check reads it, offline too) and the uv cache on the way. The lockfile names the tarball by a path relative
+# to frontend/, so that folder is three levels deep, as /work/repo/frontend is. node_modules is hard links into the store,
+# made in the same layer, so it takes no room of its own.
+RUN mkdir -p /opt/adb/pnpm-store /opt/adb/pnpm-cache /opt/adb/uv-cache /opt/adb/node-cache /opt/adb/ms-playwright \
+      /opt/adb/tools /opt/adb-deps \
+ && chown -R 1000:1000 /opt/adb/pnpm-store /opt/adb/pnpm-cache /opt/adb/uv-cache /opt/adb/node-cache /opt/adb-deps
+COPY --from=template template.toml /opt/adb-deps/
+COPY --from=template --chown=1000:1000 project/frontend/package.json project/frontend/pnpm-lock.yaml project/frontend/pnpm-workspace.yaml /opt/adb-deps/frontend/
+COPY --from=template --chown=1000:1000 project/backend/pyproject.toml project/backend/uv.lock /opt/adb-deps/backend/
 USER 1000:1000
-RUN cd /work/repo/frontend \
+RUN cd /opt/adb-deps/frontend \
  && pnpm install --frozen-lockfile --ignore-scripts --store-dir "${ADB_PNPM_STORE}" --cache-dir "${ADB_PNPM_CACHE}" --registry "${NPM_REGISTRY}" \
- && cd /work/repo/backend \
- && UV_INDEX_URL="${UV_INDEX_URL}" uv sync --frozen --python "${PYTHON_VERSION}"
+ && cd /opt/adb-deps/backend \
+ && UV_INDEX_URL="${UV_INDEX_URL}" UV_COMPILE_BYTECODE=1 uv sync --frozen --python "${PYTHON_VERSION}"
 USER root
 
 # Chromium for screenshots and browser tests: the build Basis UI's Playwright pins, with its system libraries.
-RUN cd /work/repo/frontend \
+RUN cd /opt/adb-deps/frontend \
  && playwright_cli="$(ls -d node_modules/.pnpm/playwright@"${PLAYWRIGHT_VERSION}"/node_modules/playwright)/cli.js" \
  && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD= PLAYWRIGHT_DOWNLOAD_HOST="${PLAYWRIGHT_DOWNLOAD_HOST}" \
       node "$playwright_cli" install --with-deps --only-shell chromium \
@@ -114,21 +121,30 @@ RUN cd /opt/adb/tools \
  && npm install --no-fund --no-audit --no-save --registry "${NPM_REGISTRY}" "playwright-core@${PLAYWRIGHT_VERSION}" \
  && chmod -R a+rX /opt/adb/tools
 
-# Drop the installed copies; the project is mounted over /work at run time.
-RUN rm -rf /work/repo/frontend /work/repo/backend /work/.home/.cache /work/.home/.local/share/pnpm
+COPY adb-app-install adb-preview adb-screenshot /usr/local/bin/
+COPY preview/ /usr/local/lib/adb-preview/
+RUN rm -rf /work/.home/.cache /work/.home/.local \
+ && chmod 0755 /usr/local/bin/adb-app-install /usr/local/bin/adb-preview /usr/local/bin/adb-screenshot \
+ && chmod -R a+rX /usr/local/lib/adb-preview \
+ && adb-preview --help > /dev/null
 
-COPY adb-app-install adb-screenshot /usr/local/bin/
-RUN chmod 0755 /usr/local/bin/adb-app-install /usr/local/bin/adb-screenshot
-
-# Prove the caches are enough: install the template's lockfiles with no network, as a first preview does,
-# with an empty HOME so nothing outside the store and the cache can help.
+# Prove, with no network, that the caches are enough: install the template's lockfiles as a first `adb-app-install`
+# does, with an empty HOME so nothing outside the store and the cache can help. Then prove that a preview shows what a
+# release serves: the pages built from that install and by adb-preview's settings and packages are the same files, but for
+# the compressed copies the backend never serves. On the way Node's compile cache fills, which each preview starts from.
 USER 1000:1000
-COPY --from=template --chown=1000:1000 project/frontend/package.json project/frontend/pnpm-lock.yaml project/frontend/pnpm-workspace.yaml /work/repo/frontend/
-COPY --from=template --chown=1000:1000 project/backend/pyproject.toml project/backend/uv.lock /work/repo/backend/
+COPY --from=template --chown=1000:1000 project/ /work/repo/
 RUN --network=none HOME=/tmp/offline-home XDG_CACHE_HOME=/tmp/offline-home/.cache adb-app-install /work/repo \
  && test -x /work/repo/frontend/node_modules/.bin/vp \
  && /work/repo/backend/.venv/bin/python -c "import fastapi, uvicorn" \
- && rm -rf /work/repo/frontend /work/repo/backend /tmp/offline-home
+ && cd /work/repo/frontend && node_modules/.bin/vp build --outDir /tmp/release \
+ && rm -rf node_modules && mkdir node_modules \
+ && ln -s /opt/adb-deps/frontend/node_modules/{.bin,.pnpm,*} node_modules/ \
+ && export NODE_COMPILE_CACHE=/opt/adb/node-cache TMPDIR=/tmp/offline-home \
+ && node_modules/.bin/vp build --config /usr/local/lib/adb-preview/vite.config.mjs --configLoader native --outDir /tmp/preview \
+ && diff -r --exclude='*.br' --exclude='*.gz' /tmp/release /tmp/preview && test -f /tmp/preview/index.html \
+ && node_modules/.bin/vp test run \
+ && cd / && find /work/repo -mindepth 1 -delete && rm -rf /tmp/offline-home /tmp/release /tmp/preview
 
 # No setuid or setgid programs, and UID 1000 at run time.
 USER root

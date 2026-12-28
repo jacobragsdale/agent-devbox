@@ -18,7 +18,7 @@ use agent_devbox_protocol::{
     stamps, BuildEvidence, BuildRef, CheckResult, DesiredDeployment, PreviewCheckState,
     PreviewReport, PreviewState, SourceSnapshot,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::Utc;
@@ -126,7 +126,7 @@ impl PodBuilds {
         &self,
         d: &DesiredDeployment,
         source: &SourceSnapshot,
-    ) -> Result<(PreviewReport, BTreeMap<String, Vec<u8>>)> {
+    ) -> Result<(PreviewReport, BTreeMap<String, Vec<u8>>), ImportError> {
         let image = self
             .settings
             .images
@@ -161,7 +161,7 @@ impl PodBuilds {
         let (started, mut seen) = (Instant::now(), 0);
         while started.elapsed() < BUILD_LIMIT {
             let Answer::Report(news) = runner.report(&source.commit, seen, 25).await? else {
-                bail!("the build pod lost the release's files");
+                return Err(anyhow!("the build pod lost the release's files").into());
             };
             seen = news.seq;
             if news.report.finished {
@@ -174,10 +174,8 @@ impl PodBuilds {
                 return Ok((news.report, pages));
             }
         }
-        bail!(
-            "the checks did not end in {} seconds",
-            BUILD_LIMIT.as_secs()
-        )
+        let limit = BUILD_LIMIT.as_secs();
+        Err(anyhow!("the checks did not end in {limit} seconds").into())
     }
 }
 
@@ -351,7 +349,15 @@ mod tests {
             )
             .route(
                 "/runner/{name}/v1/pages",
-                get(|State(w): State<Shared>| async move { Json(w.lock().unwrap().pages.clone()) }),
+                get(|State(w): State<Shared>| async move {
+                    let pages = w.lock().unwrap().pages.clone();
+                    let status = match pages["error"].as_str() {
+                        Some("too_large") => StatusCode::PAYLOAD_TOO_LARGE,
+                        Some(_) => StatusCode::CONFLICT,
+                        None => StatusCode::OK,
+                    };
+                    (status, Json(pages))
+                }),
             )
             .route(
                 "/deployer/v1/dev/releases/{id}/source",
@@ -464,6 +470,33 @@ mod tests {
                 panic!("{outcome:?}");
             };
             assert_eq!(failed.message, expected);
+            assert!(registry.pushes().is_empty());
+            assert!(w.lock().unwrap().cluster.names(Kind::Deployment).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_cannot_change_ends_the_release() {
+        let ok = json!([{"name": "types", "state": "passed"}]);
+        for (error, is_final) in [
+            ("pages_changed", true),
+            ("too_large", true),
+            ("not_built", false),
+        ] {
+            let refusal = json!({"error": error, "message": "the reason"});
+            let (w, builds, registry, dir) = builds(report("ready", ok.clone()), refusal).await;
+            let d = importing("a1b2", 3);
+            let outcome = import_build(&d, &builds, registry.as_ref(), dir.path()).await;
+            match outcome {
+                Ok(BuiltOutcome::Failed(f)) => {
+                    assert!(is_final && f.message.starts_with("the reason"), "{error}");
+                }
+                Err(e) => assert!(
+                    !is_final && format!("{e:#}").contains("the reason"),
+                    "{e:#}"
+                ),
+                other => panic!("{error}: {other:?}"),
+            }
             assert!(registry.pushes().is_empty());
             assert!(w.lock().unwrap().cluster.names(Kind::Deployment).is_empty());
         }

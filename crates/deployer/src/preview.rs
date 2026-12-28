@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
 use crate::api::{read_bounded, read_token, ApiClient};
+use crate::artifacts::ImportError;
 use crate::cluster::{Cluster, Kind, Object};
 use crate::converge::failure_reason;
 use crate::manifests::{
@@ -61,8 +62,9 @@ const START_POLL: Duration = Duration::from_millis(100);
 const REPORT_LIMIT: Duration = Duration::from_secs(300);
 /// A screenshot and the checks.
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
-/// Built pages in base64. A dashboard's are about 3 MiB.
-const MAX_PAGES_BYTES: usize = 64 * 1024 * 1024;
+/// The runner hands out at most 64 MiB of built pages, which base64 makes a third larger.
+/// The starter's are about 5 MiB.
+const MAX_PAGES_BYTES: usize = 90 * 1024 * 1024;
 const RETRY_BASE: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -396,11 +398,20 @@ impl Runner<'_> {
         Ok(Answer::Report(Box::new(report)))
     }
 
-    /// The pages built from `commit`, by path under the site's root.
-    pub(crate) async fn pages(&self, commit: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    /// The pages built from `commit`, by path under the site's root. Rejected when the
+    /// commit itself is the reason the runner has none to give: it would be so every time.
+    pub(crate) async fn pages(
+        &self,
+        commit: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, ImportError> {
         #[derive(Deserialize)]
         struct Pages {
             files: Vec<SourceFile>,
+        }
+        #[derive(Default, Deserialize)]
+        struct Refusal {
+            error: String,
+            message: String,
         }
         let answer = self
             .http
@@ -414,11 +425,22 @@ impl Runner<'_> {
         let status = answer.status();
         let body = read_bounded(answer, MAX_PAGES_BYTES).await?;
         if !status.is_success() {
-            bail!("the pod answered {status} for the built pages");
+            let why: Refusal = serde_json::from_slice(&body).unwrap_or_default();
+            let words = tail(&why.message, 500);
+            return Err(match why.error.as_str() {
+                "pages_changed" => ImportError::Rejected(format!(
+                    "{words}. The app's own code and tests must leave the built pages alone."
+                )),
+                "too_large" => ImportError::Rejected(format!("{words}.")),
+                _ => anyhow!("the pod answered {status} for the built pages: {words}").into(),
+            });
         }
         let pages: Pages = serde_json::from_slice(&body).context("read the built pages")?;
+        drop(body);
         let decode = |f: SourceFile| {
-            let bytes = base64::engine::general_purpose::STANDARD.decode(&f.content_b64)?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&f.content_b64)
+                .context("read a built page")?;
             Ok((f.path, bytes))
         };
         pages.files.into_iter().map(decode).collect()

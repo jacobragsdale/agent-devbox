@@ -38,6 +38,7 @@ examples/          `apps-dashboard/`: the image that previews and checks an app 
 pipeline/          The release recipe and the lab's local build
 catalog/           `envs.toml`: who may build apps, by business unit
 skills/desktop/    The skill for the builder's agent
+evals/             A small model uses the whole service for a person; scored from the server and a real browser
 deploy/            Helm chart, Traefik settings, and PostgreSQL for the lab
 scripts/           Checks (see below)
 ```
@@ -45,19 +46,19 @@ scripts/           Checks (see below)
 ## Commands
 
 ```text
+agent-devbox create "<name>" --purpose "<one sentence>"
+agent-devbox list | pull <app>        what is there, and its files into a folder
+agent-devbox push -m "<what changed>" save, run, check and photograph it
+agent-devbox status | history | restore <version>
+agent-devbox share | unshare <email>... | viewers
+agent-devbox publish | rollback
 agent-devbox doctor | whoami
-agent-devbox env list | check
-agent-devbox app create | list | status | history | restore
-agent-devbox deploy dev | status
-agent-devbox release request | rollback | history
-agent-devbox access list | check | grant | revoke
-agent-devbox confirm status
 agent-devbox admin apps | pause | resume | reconcile
 ```
 
-Every command takes `--json` and prints `{ "ok": true, "data": ... }` or `{ "ok": false, "error": { "code", "message", "hint", "details" } }`. No command confirms anything: a new viewer, a release and a rollback wait for a person on the portal page.
+Every command takes `--json` and prints `{ "ok": true, "data": ... }` or `{ "ok": false, "error": { "code", "message", "hint", "details" } }`. No command confirms anything: a new viewer, a publish and a rollback wait for a person on the portal page.
 
-**Exit codes:** `0` ok, `1` internal, `2` usage, `3` setup or access denied, `4` not found, `5` conflict, `7` unauthorized, `124` timeout.
+**Exit codes:** `0` ok, `1` internal, `2` usage, `3` setup or access denied, `4` not found, `5` conflict, `6` saved but a check failed, `7` unauthorized, `124` timeout.
 
 ## Checks
 
@@ -67,6 +68,7 @@ Every command takes `--json` and prints `{ "ok": true, "data": ... }` or `{ "ok"
 | `scripts/apps-e2e.py --skip-build` | The real server and CLI against PostgreSQL and local Git, from creating an app to restoring a backup |
 | `scripts/apps-cluster-e2e.py` | The real deployers and gateway on a throwaway K3s virtual machine |
 | `scripts/template-check.sh` | Real builds of the starter, its development image and the release recipe |
+| `scripts/preview-runner-test.py` | The preview runner in the development image, from a first version to hostile tests |
 
 `check.sh` starts a disposable PostgreSQL in Docker. To use your own, set `TEST_DATABASE_URL` to a server on which the tests may create databases.
 

@@ -201,7 +201,7 @@ Shared:
 | `apiUrl` | `""` (in-cluster API) | `--api-url`. Required without the API. |
 | `apiEgress.cidrs`, `.ports` | `[]`, `[443]` | Egress to an external API. Empty: the in-cluster API pods. |
 | `kubeApiEgress.cidrs`, `.ports` | `[]`, `[443, 6443]` | PORT: Kubernetes API server addresses. Required. |
-| `intervalSecs` | `15` | `--interval-secs`. |
+| `intervalSecs` | `15` | `--interval-secs`: the longest time between two passes. A deployer also waits on the API and starts a pass as soon as something else is asked for, so this bounds only how long a hand edit or a dead pod goes unnoticed. |
 | `maxRemovalsPerPass` | `5` | `--max-removals-per-pass`: the most running Deployments (one replica or more, ready or not) that one pass removes. Every removal counts except a production release replaced by the app's newer serving release. The rest wait for later passes, and the pass logs an error that names the next ones. |
 | `workDir` | `/var/tmp/agent-devbox-deployer` | `--work-dir`. The emptyDir is mounted at the parent directory, which is also `TMPDIR`. |
 | `appResources.*` | `100m`, `128Mi`, `500m`, `384Mi`, `128Mi` | `--cpu-request`, `--memory-request`, `--cpu-limit`, `--memory-limit`, `--ephemeral-storage` of every app pod. |
@@ -225,15 +225,18 @@ Per target (`dev`, `prod`):
 | `registry`, `insecureRegistry` | `registry.contoso.internal/apps-<t>`, `false` | PORT: `--registry`. |
 | `sourceRegistry`, `insecureSourceRegistry` (prod) | `registry.contoso.internal/apps-dev` | PORT: `--source-registry`. |
 | `registryEgress.cidrs`, `.ports` | `["10.40.10.0/24"]`, `[443]` | PORT: registry addresses. |
-| `artifactSource` (dev) | `""` | `github` (work) or `dir` (home lab). Prod must leave it empty. |
+| `artifactSource` (dev) | `""` | Who builds releases: `pod` (this deployer, in a new pod per release), `github` (the platform repository's workflow) or `dir` (a program outside that writes files). The API follows it: it starts no build with `pod`. Prod must leave it empty. |
+| `runtimeImages.<template>` (dev) | `{}` | `--runtime-image`, required with `pod`: the image a release's own layer goes on. PORT: by digest. |
+| `preview.images.<template>` (dev) | `{}` | `--preview-image`: the development image that runs previews and, with `pod`, builds releases. Empty: no previews. PORT: by digest. |
+| `preview.resources.*` (dev) | `250m`, `512Mi`, `2`, `1536Mi` | Requests and limits of each preview and build pod. |
 | `artifactDir.path`, `.existingClaim` (dev) | `/var/lib/agent-devbox/artifacts`, `""` | `dir` source, PVC mounted read-only. |
 | `github.apiUrl`, `.pipelineRepo`, `.egress` (dev) | `https://api.github.com`, `""` (= `apps.api.pipeline.repo`), `[]` | PORT: `github` source and its egress. With source `github` the dev deployer also gets `--pipeline-workflow .github/workflows/<apps.api.pipeline.workflow>` and `--pipeline-ref <apps.api.pipeline.ref>`. |
 | `maxArtifactBytes` (dev) | `""` (= 2 GiB) | `--max-artifact-bytes`, the cap on the artifact zip and on the `image.tar` in it. Below 4 GiB (at most 4294967294), because artifacts are plain zips and the deployer refuses zip64. Empty or `0` keeps the default; the chart fails on anything else outside 1 to 4294967294. |
 | `workDirSize` | `5Gi` / `1Gi` | emptyDir `sizeLimit` and ephemeral-storage request. |
 | `tlsSecret` | `apps-<t>-wildcard-tls` | PORT: wildcard certificate Secret in the app namespace. |
 | `appImagePullSecrets` | `[]` | `--image-pull-secret`. |
-| `quota.*` | 60 pods dev, 40 prod | ResourceQuota of the app namespace. |
-| `limits.*` | 500m/384Mi default, 1/1Gi max | LimitRange of the app namespace. |
+| `quota.*` | 60 pods dev, 40 prod | ResourceQuota of the app namespace. On dev it is also the number of people who can edit at once: each has one preview pod for four hours after a push. |
+| `limits.*` | 500m/384Mi default, 1/1Gi max (dev 2/1536Mi) | LimitRange of the app namespace. |
 
 What each deployer gets:
 
@@ -241,17 +244,33 @@ What each deployer gets:
   ClusterRole:
   - `apps/deployments`, `services`, `networking.k8s.io/networkpolicies` and `ingresses`:
     `get, list, create, patch, delete`;
-  - `pods`: `list`.
+  - `pods`: `list`. It cannot create, read or enter a pod; it reaches a preview's runner over
+    the network, with a token of its own for each pod.
 - A `restricted` pod: non-root, read-only root, all capabilities dropped, RuntimeDefault
   seccomp.
 - Secrets mounted as files, no Service, and `Recreate` updates, so two passes never run
   together.
 - A NetworkPolicy that allows no ingress, and egress only to DNS, the API, the
-  Kubernetes API, the registries, and GitHub (dev with source `github` only).
+  Kubernetes API, the registries, the runners in preview and build pods (dev), and GitHub
+  (dev with source `github` only).
 
 App pods get no ServiceAccount token: the deployer sets
 `automountServiceAccountToken: false` on them. The chart does not change the namespace's
 `default` ServiceAccount.
+
+### Images for previews and builds
+
+Each template needs two images in the registry, built together from one checkout and pinned by digest:
+
+```bash
+REPO=$PWD VENDOR_DIR=<directory with the Basis UI tarball> \
+TAG=<registry>/apps-dev/dashboard-dev:<version> RUNTIME_TAG=<registry>/apps-dev/dashboard-runtime:<version> \
+  docker buildx bake -f examples/apps-dashboard/docker-bake.hcl --push dev runtime
+```
+
+`dev` is about 1.8 GB, so pull it onto the nodes that run previews before people start: the first preview on a new node otherwise waits for it. `runtime` is about 140 MB, and every app of that template version shares it. A new template version needs both again.
+
+With `artifactSource: pod` the dev deployer pulls `runtime` for each build, adds the app as one layer of some hundred kilobytes and pushes the result. No GitHub workflow, artifact or token is involved.
 
 ### What a deployer changes
 
@@ -289,6 +308,12 @@ The rules below are in `crates/deployer/src/converge.rs`, `runner.rs` and `artif
   and `agent-devbox.io/desired-state` (`serve` or `paused`). Any other entry is refused
   and logged. One exception: on dev, pausing or resuming an app gives all its reviews the
   same new revision, so each review at the app's highest revision is accepted.
+- **Dev builds** (artifact source `pod`). The deployer starts a pod for the release, with the
+  same policies as a preview, sends it the saved commit and waits for its five checks. It then
+  removes the pod, whatever the outcome. The built pages come from the runner's record of the
+  build, made before any of the app's code ran, and the backend's files from the API. A
+  check that fails is reported with its reason and no image is pushed. Releases are built one
+  at a time.
 - **Dev imports** (artifact source `github`). Before it imports a build, the dev deployer
   checks the workflow run:
   - its workflow is `--pipeline-workflow` in `--pipeline-repo`;

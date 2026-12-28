@@ -3,9 +3,12 @@
 //
 //   adb-screenshot URL OUT.png [--width 1366] [--height 900] [--settle-ms 15000]
 //
-// Prints one JSON object: { path, width, height, elapsed_ms, page_errors }. `page_errors` holds console errors,
-// uncaught exceptions, failed requests and responses of 400 or more. The page counts as loaded once no request has
-// been in flight for 750 ms, or after --settle-ms, whichever comes first. Exit status 0 when the file was written.
+// Prints one JSON object: { path, width, height, elapsed_ms, page_errors, problems, blank, text }. `page_errors` holds
+// console errors, uncaught exceptions, failed requests and responses of 400 or more, as text. `problems` holds the same
+// for a program: { kind: "error", name, message, stack, issues, context }, { kind: "console", text },
+// { kind: "http", status, method, url } or { kind: "request", method, url, reason }. `blank` is true when the page shows
+// no text and no picture; `text` is the start of the text it shows. The page counts as loaded once no request has been
+// in flight for 750 ms, or after --settle-ms, whichever comes first. Exit status 0 when the file was written.
 import { chromium } from "/opt/adb/tools/node_modules/playwright-core/index.mjs";
 
 function parse(argv) {
@@ -36,7 +39,43 @@ const errors = [];
 const note = (text) => {
   if (errors.length < 50) errors.push(text.slice(0, 500));
 };
+const problems = [];
+const problem = (fields) => {
+  if (problems.length < 50) problems.push(fields);
+};
 
+// A console argument as { error } when it is an Error, with what a failed zod check found, or as { text }.
+function described(value) {
+  if (value instanceof Error) {
+    const issues = Array.isArray(value.issues)
+      ? value.issues.slice(0, 200).map((issue) => ({
+          message: String(issue.message).slice(0, 300),
+          path: Array.isArray(issue.path) ? issue.path.map(String) : [],
+        }))
+      : [];
+    const text = (field) => String(field ?? "").slice(0, 8000);
+    return { error: { issues, message: text(value.message), name: text(value.name), stack: text(value.stack) } };
+  }
+  try {
+    return { text: (typeof value === "object" ? JSON.stringify(value) : String(value)).slice(0, 500) };
+  } catch {
+    return { text: "" };
+  }
+}
+
+// What the page shows, read in the page itself.
+function seen() {
+  const text = document.body?.innerText.trim() ?? "";
+  const pictures = [...document.querySelectorAll("canvas, img, svg, video")];
+  const visible = pictures.some((picture) => {
+    const box = picture.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  });
+  const main = document.querySelector("main")?.innerText.trim();
+  return { blank: text === "" && !visible, text: (main || text).slice(0, 1000) };
+}
+
+const shown = { blank: false, text: "" };
 const browser = await chromium.launch({
   args: ["--disable-dev-shm-usage", "--disable-gpu"],
   executablePath: process.env.ADB_CHROMIUM || undefined,
@@ -59,26 +98,56 @@ try {
   page.on("requestfinished", settled);
   page.on("requestfailed", (request) => {
     settled(request);
+    const reason = request.failure()?.errorText ?? "";
+    problem({ kind: "request", method: request.method(), reason, url: request.url() });
     note(`request failed: ${request.method()} ${request.url()} ${request.failure()?.errorText ?? ""}`);
   });
   page.on("response", (response) => {
-    if (response.status() >= 400) note(`HTTP ${response.status()}: ${response.request().method()} ${response.url()}`);
+    const status = response.status();
+    if (status < 400) return;
+    const method = response.request().method();
+    note(`HTTP ${status}: ${method} ${response.url()}`);
+    problem({ kind: "http", method, status, url: response.url() });
   });
+  const reading = [];
   page.on("console", (message) => {
-    if (message.type() === "error") note(`console error: ${message.text()}`);
+    if (message.type() !== "error") return;
+    note(`console error: ${message.text()}`);
+    // Chromium's own line about a request that failed; the request itself is noted above.
+    if (message.text().startsWith("Failed to load resource:")) return;
+    const values = Promise.all(message.args().map((arg) => arg.evaluate(described).catch(() => ({ text: "" }))));
+    reading.push(
+      values.then((parts) => {
+        const thrown = parts.find((part) => part.error !== undefined)?.error;
+        const text = parts.map((part) => part.text ?? "").join(" ").trim() || message.text();
+        problem(
+          thrown === undefined
+            ? { kind: "console", text: text.slice(0, 1000) }
+            : { ...thrown, context: text.slice(0, 500), kind: "error" },
+        );
+      }),
+    );
   });
-  page.on("pageerror", (error) => note(`page error: ${error.message}`));
+  page.on("pageerror", (error) => {
+    note(`page error: ${error.message}`);
+    problem({ context: "", issues: [], kind: "error", message: error.message, name: error.name, stack: error.stack ?? "" });
+  });
 
   await page.goto(url, { timeout: settleMs + 15000, waitUntil: "load" });
   const deadline = started + settleMs;
   while (Date.now() < deadline && (inFlight.size > 0 || Date.now() - lastActivity < 750)) {
     await page.waitForTimeout(100);
   }
-  for (const request of inFlight) note(`still loading when the screenshot was taken: ${request.method()} ${request.url()}`);
+  for (const request of inFlight) {
+    note(`still loading when the screenshot was taken: ${request.method()} ${request.url()}`);
+    problem({ kind: "request", method: request.method(), reason: "still loading", url: request.url() });
+  }
   await page.screenshot({ path: out });
+  await Promise.all(reading);
+  Object.assign(shown, await page.evaluate(seen));
 } finally {
   await browser.close();
 }
 process.stdout.write(
-  `${JSON.stringify({ elapsed_ms: Date.now() - started, height, page_errors: errors, path: out, width })}\n`,
+  `${JSON.stringify({ ...shown, elapsed_ms: Date.now() - started, height, page_errors: errors, path: out, problems, width })}\n`,
 );

@@ -53,8 +53,10 @@ Five files are frozen: `frontend/package.json`, `frontend/pnpm-lock.yaml`, `fron
 byte for byte.
 
 - **Save** refuses a change to one (the server hashes them from `template.toml` of the app's template version).
-- **Preview**: the development image holds every package the lockfiles name; `adb-app-install` installs offline,
-  with install scripts off. It runs with no network, so `pnpm add` or `uv add` cannot fetch anything.
+- **Preview**: the development image has the lockfiles' packages installed at `/opt/adb-deps`, and `adb-preview` uses
+  them as they are. It refuses an app whose frozen files differ and names the files. `adb-app-install` installs them into
+  a mounted project offline, with install scripts off. There is no network, so `pnpm add` or `uv add` cannot fetch
+  anything.
 - **Release**: the recipe recomputes the hashes from `templates/dashboard/template.toml` in the pipeline's own copy
   and refuses the tree before installing anything. The install steps see only the five frozen files (and the Basis UI
   tarball); app code is copied in afterwards and runs with no network.
@@ -85,8 +87,8 @@ frozen files upgraded (the server's job) or a pipeline commit that still has the
 
 ## devbox.toml
 
-The commands that preview, screenshot and check the app, each run with `bash -lc` in `/work/repo`. Today only
-`scripts/preview-test.sh` reads it. The remote preview will too. The schema:
+The commands that preview, screenshot and check the app, each run with `bash -lc` in `/work/repo`. Only
+`scripts/preview-test.sh` reads it; [the preview runner](#the-preview-runner) has its own fixed steps. The schema:
 
 ```toml
 [preview]                 # optional; command is required when the section exists
@@ -124,11 +126,42 @@ locally.
 | `/opt/adb/uv-cache` | Every wheel `uv.lock` names |
 | `/opt/adb/ms-playwright`, `/usr/local/bin/chrome-headless-shell` | Playwright 1.65.0's headless shell (Chrome for Testing 158), with its libraries and fonts |
 | `/usr/local/bin/adb-app-install` | Installs `frontend/node_modules` and `backend/.venv` offline from the store and cache |
-| `/usr/local/bin/adb-screenshot` | One screenshot with Playwright; prints `{elapsed_ms, height, page_errors, path, width}` |
+| `/usr/local/bin/adb-screenshot` | One screenshot with Playwright; prints `{blank, elapsed_ms, height, page_errors, path, problems, text, width}` |
+| `/opt/adb-deps/frontend`, `/opt/adb-deps/backend` | The template's packages, installed. Hard links into the store, so they take little room of their own |
+| `/usr/local/bin/adb-preview`, `/usr/local/lib/adb-preview/` | [The preview runner](#the-preview-runner) and its Vite settings, Vitest reporter and source map reader |
+| `/opt/adb/node-cache` | Compiled code of the build tools, which each preview starts from |
 
 Everything a command needs is in `/usr/local/bin` or `/usr/bin`, because `bash -lc` resets `PATH` from
-`/etc/profile`. The build proves the offline install: its last step runs `adb-app-install` with `--network=none`.
+`/etc/profile`. The build's last step runs with `--network=none` and proves two things: that `adb-app-install` needs no
+network, and that the pages built with the preview runner's settings are byte for byte those of a release-style build.
 The image is 1.81 GB uncompressed.
+
+## The preview runner
+
+`adb-preview` shows one app as a release would and checks it, each time a controller sends its files. It is the
+container's first process, with no init in front. `adb-preview --help` documents its HTTP API, which this summarizes:
+
+| Port | What |
+| --- | --- |
+| 8080 | The app: its built pages and API from its own FastAPI process. A new version takes over once it built and answers `/healthz`; until then the last good one stays. |
+| 9000 | Control: `POST /v1/apply` takes the complete project, `GET /v1/report` waits for news on a commit, `GET /v1/pages` hands out the commit's built pages, `GET /v1/shot` takes a picture of any page, `GET /healthz` needs no token. |
+
+**Token:** `ADB_PREVIEW_TOKEN_SHA256` holds the SHA-256 of the control token, so the container holds no secret.
+`ADB_PREVIEW_TOKEN_FILE` names a file with the token itself instead, which app code can read. The checks inform and are no
+security control: app code runs as the same user and can misreport its own checks. Containment is the control.
+
+**Pages for a release:** the runner keeps the SHA-256 of every built file in its own memory, from before any backend or
+test of the commit starts, and `/v1/pages` hands out only bytes that match. The app's Vite config runs during the build
+and is part of it. Code of other commits shown in the same container ran too, so a release needs a new container.
+
+**Writable:** `/work` (about 160 MiB; an empty volume is enough) and `/tmp`. Everything else can be read-only.
+
+**Steps:** build the pages, start the backend and swap (`ready`), then the first page's picture, the type check and both
+test suites at once (`finished`). A check that passed is not run again while the files of its side stay the same, so a
+change in `backend/` alone skips the build. Each step has a time limit, and its processes are killed at the end of it. A
+Python process may hold 640 MiB; a watchdog stops the largest step before the container reaches its limit.
+
+**The checks' texts** are written for a weak model: the app's own lines as `path:line`, the line itself, and the cause.
 
 ## The release recipe
 
@@ -212,6 +245,7 @@ No job can push an image. The dev deployer imports `image-<release_id>` (`crates
 | --- | --- |
 | `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`adb-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `preview-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`ADB_BASIS_UI_TGZ`). |
 | `scripts/preview-test.sh [--cpus N] [--memory-mib N]` | The preview loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
+| `scripts/preview-runner-test.py [--mount] [--details]` | `adb-preview` in the development image under a cluster's limits, with a read-only root and no network: edits to each side, every kind of failure, a newer version overtaking an older one, wrong tokens, paths that escape, tests that hang, eat memory or go for the runner. Prints the seconds to `ready` and to `finished` for each. Builds nothing: `--image` names the image, `--mount` tests this checkout's runner in it. |
 | `scripts/pipeline-check.py` | The workflow's rules: top-level and job keys from an allowlist (no top-level `env` or `defaults`, no job-level `uses`, `secrets`, `environment` or `container`), the expected `runs-on` per job, exact permissions per job (`id-token` nowhere), `secrets` only in fetch, no `github.token`, no content App secret names, the input check first in fetch and `needs: fetch` on build, an allowlist of SHA-pinned actions per job (so no checkout in build), exactly the artifact names each job may download or upload, no expressions in `run:`, no YAML anchors and no flow collections. Then it runs 38 rule-breaking copies of the workflow and fails unless each is refused for its rule, then actionlint if it is installed. |
 
 ## Measured

@@ -1,0 +1,2460 @@
+#!/usr/local/bin/python3 -I
+"""Shows one app in this container as a release would, and checks it, each time a controller sends its files.
+
+    ADB_PREVIEW_TOKEN_SHA256=<64 lowercase hex digits> adb-preview
+    ADB_PREVIEW_TOKEN_FILE=/path/to/token adb-preview
+
+The first form gives only the SHA-256 of the control token's ASCII text, so the container holds no secret. The second names
+a file with the token itself. One of the two is needed; with both, the digest counts. It does not start with neither, with
+a malformed digest, or with a token under 16 characters.
+
+Two ports:
+
+  0.0.0.0:8080  the app: its built pages and its API, served by its own FastAPI process as in a release. A new version
+                takes over only once it built and answers /healthz. Until then the last good one stays; before there is
+                one, a plain page says so (503).
+  0.0.0.0:9000  control. Every request but GET /healthz needs `Authorization: Bearer <token>`.
+
+    GET  /healthz                  200 {"status":"ok"}
+    POST /v1/apply                 {"commit": "...", "files": [{"path", "executable", "content_b64"}]}: the complete
+                                   project. 202 {"commit"} at once; work on an older commit stops. Sending what is
+                                   already shown or in progress again changes nothing. 400 for a path that is absolute,
+                                   holds `..`, or lies in node_modules, .venv or dist; 413 above 24 MiB.
+    GET  /v1/report?commit=C&wait=S&seen=N
+                                   200 PreviewReport (crates/protocol/src/apps.rs) plus an integer `seq`, as soon as
+                                   there is one with a `seq` other than N, or after S seconds (at most 60) the current
+                                   one. The last report on a commit has "finished": true. 404 {"error":"not_current",
+                                   "current": commit or null} when the runner is not on that commit: send it (again).
+    GET  /v1/pages?commit=C        200 {"files": [{"path", "executable", "content_b64"}]}: every file the page build wrote,
+                                   sorted, exactly as it wrote them. A release takes its pages from here. 404 not_current
+                                   as above. 409 not_built while the build runs or when it failed. 409 pages_changed when
+                                   anything in the folder is not as the build left it. 413 above 64 MiB.
+    GET  /v1/shot?path=/some/page  200 {"commit","path","png_b64","blank","page_errors":[text],"elapsed_ms"} of the
+                                   running app; `commit` is the one it shows. 409 when none runs.
+
+  Errors are {"error": code, "message": text}. Every answer closes its connection.
+
+The app's code is untrusted, and it runs as the same user as this program, so what that code can do matters:
+
+- With the digest there is no token to read. A token file it can read, because this program can. With the token, app code
+  can send files to its own preview and misreport its own checks, which its own tests can do anyway: the checks inform,
+  and the container's limits and its missing network are the control. So give each preview a token of its own.
+- It cannot read this program's memory or environment (the process is not dumpable), cannot kill it or stop it when it
+  is the container's first process (the kernel drops those signals, and SIGTERM counts only from outside), and does not
+  inherit its environment. So run this program directly, without an init in front.
+- It can change the built pages on disk. So their SHA-256 are kept in this program's memory from the moment the build and
+  every process it left have ended, before the commit's backend or tests start, and /v1/pages hands out only bytes that
+  match. The build itself runs the app's vite.config.ts and any plugin in it: what those write is that commit's own build.
+  A container that has shown other commits has run their code too, also during the build, so a release needs a new one.
+- Each step has a time limit. When it ends, its process group and everything it left behind is killed. When the
+  container nears its memory limit, the largest step is stopped before the kernel has to choose.
+
+Only two places must be writable: /work (the files, the built pages, caches; about 160 MiB for the starter) and /tmp (as in a release).
+
+Steps, on two CPUs: build the pages, start the backend and swap (`ready`), then take the first page's picture and run the
+type check and both test suites together (`finished`). What one side's files decide is not run again while they stay the
+same: a change in backend/ keeps the built pages, the type check and the page tests that passed, and the reverse.
+
+The packages come from the image (/opt/adb-deps), where the template's own lockfiles were installed. An app whose frozen
+dependency files differ from the template's is refused with a message that names them, as a release refuses it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import contextlib
+import ctypes
+import difflib
+import hashlib
+import hmac
+import http
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import socket
+import stat
+import sys
+import threading
+import time
+import tomllib
+import traceback
+import urllib.parse
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+APP_PORT = 8080
+CONTROL_PORT = 9000
+
+WORK = Path("/work")
+REPO = WORK / "repo"
+PAGES = WORK / "pages"
+APPS = WORK / "apps"
+SCRATCH = WORK / "scratch"
+NODE_CACHE = WORK / ".cache" / "node"
+DEPS = Path("/opt/adb-deps")
+MODULES = DEPS / "frontend" / "node_modules"
+PYTHON = DEPS / "backend" / ".venv" / "bin" / "python"
+SEED_NODE_CACHE = Path("/opt/adb/node-cache")
+HELPERS = Path("/usr/local/lib/adb-preview")
+
+MAX_BODY = 24 * 1024 * 1024
+MAX_FILES = 5000
+MAX_PAGES = 64 * 1024 * 1024
+MAX_WAIT = 60
+MAX_SCREENSHOT = 4 * 1024 * 1024
+MAX_DETAIL = 1500
+KEPT_DIRS = {"node_modules", ".venv", "dist"}
+KEPT_PAGES = 3
+
+CHECKS = ("page build", "types", "page tests", "API tests", "page opens")
+CHECK_SECONDS = float(os.environ.get("ADB_PREVIEW_CHECK_SECONDS") or 45)
+BUILD_SECONDS = 60
+START_SECONDS = 20
+OPEN_SECONDS = 30
+SETTLE_MS = 8000
+MEMORY_SHARE = 0.9
+# Data one Python process may hold, thread stacks included. A greedy one gets a MemoryError with a stack this way, long
+# before the container is full. A release gives the whole app less.
+PYTHON_MIB = 640
+
+# A release's environment (pipeline/recipe/Dockerfile): nothing of this program's own, no proxy and no secret.
+RELEASE_ENV = {
+    "PATH": f"{PYTHON.parent}:/usr/local/bin:/usr/bin:/bin",
+    "HOME": "/home/app",
+    "LANG": "C.UTF-8",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONUNBUFFERED": "1",
+}
+
+
+def log(text: str) -> None:
+    print(f"adb-preview: {text}", file=sys.stderr, flush=True)
+
+
+def cpu_count() -> int:
+    """The CPUs this container may use. Tools that count the host's start far too many threads and test processes."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        return max(1, round(int(quota) / int(period)))
+    except (OSError, ValueError):
+        return min(4, os.cpu_count() or 1)
+
+
+def tool_env(scratch: Path) -> dict[str, str]:
+    """The environment of the build, the type check and the tests."""
+    cpus = str(cpu_count())
+    return {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(WORK / ".home"),
+        "LANG": "C.UTF-8",
+        "TMPDIR": str(scratch),
+        "NO_COLOR": "1",
+        "NODE_COMPILE_CACHE": str(NODE_CACHE),
+        "RAYON_NUM_THREADS": cpus,
+        "GOMAXPROCS": cpus,
+        "DEBUG_PRINT_LIMIT": "60000",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONFAULTHANDLER": "1",
+        "PLAYWRIGHT_BROWSERS_PATH": "/opt/adb/ms-playwright",
+    }
+
+
+# --- processes -----------------------------------------------------------------------------------------------------
+
+
+class Output(asyncio.Protocol):
+    """What a process printed: the start and the end of it, however much that was."""
+
+    def __init__(self, head: int = 64 * 1024, tail: int = 256 * 1024) -> None:
+        self.head, self.tail = head, tail
+        self.first, self.last = bytearray(), bytearray()
+        self.total = 0
+        self.closed = asyncio.get_running_loop().create_future()
+
+    def data_received(self, data: bytes) -> None:
+        self.total += len(data)
+        room = self.head - len(self.first)
+        self.first += data[:room]
+        self.last += data[max(room, 0) :]
+        if len(self.last) > 2 * self.tail:
+            del self.last[: -self.tail]
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if not self.closed.done():
+            self.closed.set_result(None)
+
+    def text(self) -> str:
+        return (bytes(self.first) + bytes(self.last)).decode("utf-8", "replace")
+
+    def since(self, total: int) -> str:
+        """What came after `total` bytes, or as much of it as is left."""
+        new = self.total - total
+        return (
+            (bytes(self.first) + bytes(self.last))[-new:].decode("utf-8", "replace")
+            if new
+            else ""
+        )
+
+
+@dataclass
+class Child:
+    process: asyncio.subprocess.Process
+    output: Output
+    pipe: asyncio.ReadTransport
+    is_app: bool
+    out_of_memory: bool = False
+
+
+@dataclass
+class Result:
+    code: int
+    text: str
+    timed_out: bool
+    out_of_memory: bool
+
+
+class Processes:
+    """Starts every process here, and leaves none behind."""
+
+    def __init__(self) -> None:
+        self.children: dict[int, Child] = {}
+        # A process exists before asyncio hands it over, so a sweep must not run between the two.
+        self.lock = asyncio.Lock()
+
+    async def start(
+        self,
+        argv: Sequence[str | Path],
+        cwd: Path,
+        env: dict[str, str],
+        is_app: bool = False,
+    ) -> Child:
+        starting = asyncio.ensure_future(self._start(argv, cwd, env, is_app))
+        try:
+            return await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # A process that was just made must not be lost sight of.
+            await self.finish(await starting)
+            raise
+
+    async def _start(
+        self,
+        argv: Sequence[str | Path],
+        cwd: Path,
+        env: dict[str, str],
+        is_app: bool,
+    ) -> Child:
+        # Under memory pressure the kernel takes a step first, then the app, and this program last. The signals this
+        # program blocks are unblocked again, and no process may write a core file or fill the disk with one file.
+        wrap = ["choom", "-n", "400" if is_app else "800", "--"]
+        wrap += ["prlimit", "--core=0", "--fsize=268435456"]
+        wrap += [f"--data={PYTHON_MIB << 20}", "--"] if argv[0] == PYTHON else ["--"]
+        wrap += ["env", "--default-signal=TERM,INT"]
+        reader, writer = os.pipe()
+        async with self.lock:
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *wrap,
+                    *map(str, argv),
+                    cwd=cwd,
+                    env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=writer,
+                    stderr=writer,
+                    start_new_session=True,
+                )
+            except BaseException:
+                os.close(reader)
+                raise
+            finally:
+                os.close(writer)
+            pipe, output = await asyncio.get_running_loop().connect_read_pipe(
+                Output, os.fdopen(reader, "rb", 0)
+            )
+            child = Child(process, output, pipe, is_app)
+            self.children[process.pid] = child
+        return child
+
+    async def finish(self, child: Child) -> None:
+        """Kills what is left of a child's group, and whatever escaped from it."""
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.process.pid, signal.SIGKILL)
+        await child.process.wait()
+        self.children.pop(child.process.pid, None)
+        await self.sweep()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(1):
+                await child.output.closed
+        child.pipe.close()
+
+    async def run(
+        self,
+        argv: Sequence[str | Path],
+        cwd: Path,
+        env: dict[str, str],
+        seconds: float,
+        python: bool = False,
+    ) -> Result:
+        child = await self.start(argv, cwd, env)
+        timed_out = False
+        try:
+            async with asyncio.timeout(seconds):
+                await child.process.wait()
+        except TimeoutError:
+            timed_out = True
+            if python:
+                await self.ask_where(child)
+        finally:
+            await self.finish(child)
+        code = child.process.returncode or 0
+        return Result(code, child.output.text(), timed_out, child.out_of_memory)
+
+    async def ask_where(self, child: Child) -> None:
+        """Makes a Python process that hangs print where it is: PYTHONFAULTHANDLER answers SIGABRT with a stack."""
+        with contextlib.suppress(ProcessLookupError, TimeoutError):
+            child.process.send_signal(signal.SIGABRT)
+            async with asyncio.timeout(2):
+                await child.process.wait()
+
+    @staticmethod
+    def table() -> dict[int, tuple[int, str, int]]:
+        """Every process here: its parent, its state and its resident memory in pages."""
+        found = {}
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                with contextlib.suppress(OSError, ValueError, IndexError):
+                    text = Path("/proc", name, "stat").read_text()
+                    fields = text[text.rindex(")") + 2 :].split()
+                    found[int(name)] = (int(fields[1]), fields[0], int(fields[21]))
+        return found
+
+    @staticmethod
+    def below(pid: int, table: dict[int, tuple[int, str, int]]) -> set[int]:
+        family = {pid}
+        while more := {p for p, row in table.items() if row[0] in family} - family:
+            family |= more
+        return family
+
+    async def sweep(self) -> None:
+        """Kills processes that left their group: once their parent is gone they become children of this one."""
+        async with self.lock:
+            for _ in range(100):
+                table = self.table()
+                me = os.getpid()
+                strays = [
+                    p
+                    for p, row in table.items()
+                    if row[0] == me and p not in self.children
+                ]
+                if not strays:
+                    return
+                for pid in strays:
+                    for victim in self.below(pid, table):
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.kill(victim, signal.SIGKILL)
+                    with contextlib.suppress(ChildProcessError):
+                        os.waitpid(pid, os.WNOHANG)  # noqa: ASYNC222 (does not wait)
+                await asyncio.sleep(0.01)
+            log("some processes did not stop")
+
+    async def watch_memory(self) -> None:
+        """Stops the largest step before the container's limit is reached. On a cluster, reaching it ends the whole
+        container, control port included."""
+        root = Path("/sys/fs/cgroup")
+        try:
+            limit = int((root / "memory.max").read_text())
+        except (OSError, ValueError):
+            log("no memory limit to watch")
+            return
+        while True:
+            busy = any(not child.is_app for child in self.children.values())
+            await asyncio.sleep(0.05 if busy else 0.5)
+            rows = dict(
+                line.split() for line in (root / "memory.stat").read_text().splitlines()
+            )
+            used = int((root / "memory.current").read_text())
+            used -= int(rows["active_file"]) + int(rows["inactive_file"])
+            if used < MEMORY_SHARE * limit or not self.children:
+                continue
+            table = self.table()
+            pid = max(
+                self.children,
+                key=lambda pid: sum(
+                    table[p][2] for p in self.below(pid, table) if p in table
+                ),
+            )
+            log(f"near the memory limit: stopping process {pid}")
+            self.children[pid].out_of_memory = True
+            # SIGABRT ends a process as fast, and a Python one prints where it was.
+            for number in (signal.SIGABRT, signal.SIGKILL):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pid, number)
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(0.2)
+
+
+# --- the app's files -----------------------------------------------------------------------------------------------
+
+
+class Refused(Exception):
+    """A request that asks for something this program does not do."""
+
+
+@dataclass(frozen=True)
+class Source:
+    content: bytes
+    executable: bool
+
+
+Tree = dict[str, Source]
+TREE_LOCK = threading.Lock()
+
+
+def read_apply(body: bytes) -> tuple[str, Tree]:
+    try:
+        request = json.loads(body)
+        commit, files = request["commit"], request["files"]
+        entries = [
+            (f["path"], f.get("executable", False), f["content_b64"]) for f in files
+        ]
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise Refused(
+            'the body must be {"commit", "files": [{"path", "executable", "content_b64"}]}'
+        ) from error
+    if not isinstance(commit, str) or not re.fullmatch(
+        r"[A-Za-z0-9._-]{1,128}", commit
+    ):
+        raise Refused(
+            "commit must be 1 to 128 letters, digits, dots, dashes or underscores"
+        )
+    if len(entries) > MAX_FILES:
+        raise Refused(f"more than {MAX_FILES} files")
+    tree: Tree = {}
+    for path, executable, content in entries:
+        check_path(path)
+        if path in tree:
+            raise Refused(f"{path!r} is there twice")
+        try:
+            tree[path] = Source(
+                base64.b64decode(content, validate=True), executable is True
+            )
+        except (binascii.Error, TypeError, ValueError) as error:
+            raise Refused(f"content_b64 of {path!r} is not base64") from error
+    for path in tree:
+        for parent in Path(path).parents:
+            if str(parent) in tree:
+                raise Refused(f"{str(parent)!r} is both a file and a folder")
+    return commit, tree
+
+
+def check_path(path: object) -> None:
+    if (
+        not isinstance(path, str)
+        or not 1 <= len(path.encode("utf-8", "replace")) <= 1024
+    ):
+        raise Refused("a path must be text of 1 to 1024 bytes")
+    parts = path.split("/")
+    if path.startswith("/") or any(
+        part in ("", ".", "..") or len(part) > 200 for part in parts
+    ):
+        raise Refused(f"{path!r} is not a plain path inside the project")
+    if not path.isprintable() or "\\" in path:
+        raise Refused(f"{path!r} holds a character a path may not have")
+    # frontend/node_modules is a folder of links into the image: writing below it would follow one out of the project.
+    if kept := KEPT_DIRS.intersection(parts):
+        raise Refused(f"{path!r} is in {kept.pop()}, which belongs to the preview")
+
+
+def write_tree(tree: Tree) -> int:
+    """Makes the project folder hold exactly `tree`, but for KEPT_DIRS. Returns how many files it wrote or removed.
+
+    Only what differs on disk is touched. App code may have left anything here, links included. A link is never part of a
+    project, so it is removed, never followed: each folder is opened from the one above it, without following links.
+    """
+    folders = {str(parent) for path in tree for parent in Path(path).parents}
+    REPO.mkdir(parents=True, exist_ok=True)
+    root = os.open(REPO, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # A cancelled job's thread can still be writing: the newer one waits for it, and has the last word.
+    TREE_LOCK.acquire()
+    try:
+        same: set[str] = set()
+        changes = clear_folder(root, "", tree, folders, same)
+        for path, source in tree.items():
+            if path not in same:
+                write_file(root, path, source)
+                changes += 1
+        return changes
+    finally:
+        TREE_LOCK.release()
+        os.close(root)
+
+
+def clear_folder(
+    folder: int, prefix: str, tree: Tree, folders: set[str], same: set[str]
+) -> int:
+    """Removes what does not belong in one folder and those below it, and notes in `same` the files already right."""
+    changes = 0
+    with os.scandir(folder) as entries:
+        found = list(entries)
+    for entry in found:
+        path = prefix + entry.name
+        if entry.is_dir(follow_symlinks=False):
+            if entry.name in KEPT_DIRS:
+                continue
+            if path in folders:
+                os.chmod(entry.name, 0o755, dir_fd=folder)
+                below = os.open(
+                    entry.name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=folder,
+                )
+                try:
+                    changes += clear_folder(below, f"{path}/", tree, folders, same)
+                finally:
+                    os.close(below)
+                continue
+            remove_folder(REPO / path)
+        elif (
+            path in tree
+            and entry.is_file(follow_symlinks=False)
+            and holds(folder, entry.name, tree[path])
+        ):
+            same.add(path)
+            continue
+        else:
+            os.unlink(entry.name, dir_fd=folder)
+        # A file that only changed is counted when it is written.
+        changes += path not in tree
+    return changes
+
+
+def holds(folder: int, name: str, source: Source) -> bool:
+    try:
+        file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        return False
+    with open(file, "rb") as opened:
+        info = os.fstat(file)
+        right = (
+            info.st_size == len(source.content)
+            and bool(info.st_mode & 0o100) == source.executable
+        )
+        return right and info.st_nlink == 1 and opened.read() == source.content
+
+
+def write_file(root: int, path: str, source: Source) -> None:
+    *parents, name = path.split("/")
+    folder = os.dup(root)
+    try:
+        for part in parents:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o755, dir_fd=folder)
+            below = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder
+            )
+            os.close(folder)
+            folder = below
+        mode = 0o755 if source.executable else 0o644
+        file = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            mode,
+            dir_fd=folder,
+        )
+        with open(file, "wb") as opened:
+            opened.write(source.content)
+            os.fchmod(file, mode)
+    finally:
+        os.close(folder)
+
+
+def remove_folder(path: Path) -> None:
+    """Removes a folder, also when its modes forbid it, without following a link out of it."""
+
+    def unlock(folder: str | Path) -> None:
+        os.chmod(folder, 0o755)
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    unlock(entry.path)
+
+    unlock(path)
+    shutil.rmtree(path)
+
+
+class PagesChanged(Exception):
+    """Something other than their build changed the built pages."""
+
+
+def open_in_work(path: Path, flags: int = 0) -> int:
+    """Opens something below /work for reading. No part of the way may be a link."""
+    folder = os.open(WORK, os.O_RDONLY | os.O_DIRECTORY)
+    *parents, name = path.relative_to(WORK).parts
+    common = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    for part, more in [
+        *((parent, os.O_DIRECTORY) for parent in parents),
+        (name, flags),
+    ]:
+        try:
+            below = os.open(part, common | more, dir_fd=folder)
+        finally:
+            os.close(folder)
+        folder = below
+    return folder
+
+
+@dataclass(frozen=True)
+class Site:
+    """What one build of the pages wrote. App code runs later, as the same user, and can change the files. It cannot change
+    this record, which is made as soon as the build and every process it left have ended."""
+
+    folder: Path
+    files: dict[str, tuple[int, bytes]]  # size and SHA-256, by path
+    folders: frozenset[str]
+
+    @classmethod
+    def record(cls, root: Path) -> Site:
+        files: dict[str, tuple[int, bytes]] = {}
+        folders, waiting = set(), [""]
+        while waiting:
+            folder = waiting.pop()
+            folders.add(folder)
+            for name, is_folder in cls.entries(root / folder):
+                path = f"{folder}/{name}" if folder else name
+                try:
+                    path.encode()
+                except UnicodeEncodeError as error:
+                    raise Refused(
+                        f"The build made a file whose name is not text: {path!r}."
+                    ) from error
+                if is_folder:
+                    waiting.append(path)
+                    continue
+                try:
+                    file = open_in_work(root / path)
+                except OSError as error:
+                    raise Refused(
+                        f"The build made {path}, which is not a plain file."
+                    ) from error
+                with open(file, "rb") as opened:
+                    info = os.fstat(file)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise Refused(
+                            f"The build made {path}, which is not a plain file."
+                        )
+                    files[path] = (
+                        info.st_size,
+                        hashlib.file_digest(opened, "sha256").digest(),
+                    )
+        return cls(root, files, frozenset(folders))
+
+    @staticmethod
+    def entries(folder: Path) -> Iterator[tuple[str, bool]]:
+        """Names in a folder, and which are folders themselves."""
+        opened = open_in_work(folder, os.O_DIRECTORY)
+        try:
+            with os.scandir(opened) as entries:
+                for entry in entries:
+                    yield entry.name, entry.is_dir(follow_symlinks=False)
+        finally:
+            os.close(opened)
+
+    @property
+    def size(self) -> int:
+        return sum(size for size, _ in self.files.values())
+
+    def check(self) -> Iterator[tuple[str, bytes]]:
+        """Each file as the build wrote it, sorted by path. Raises PagesChanged at the first thing that differs. What is
+        compared are the bytes handed out, so a change in between does not slip through."""
+        try:
+            for folder in self.folders:
+                for name, is_folder in self.entries(self.folder / folder):
+                    path = f"{folder}/{name}" if folder else name
+                    if path not in (self.folders if is_folder else self.files):
+                        raise PagesChanged(f"{path!r} was added")
+            for path, (size, sha256) in sorted(self.files.items()):
+                file = open_in_work(self.folder / path)
+                with open(file, "rb") as opened:
+                    info = os.fstat(file)
+                    same = stat.S_ISREG(info.st_mode) and info.st_size == size
+                    content = opened.read(size + 1) if same else b""
+                if not same or hashlib.sha256(content).digest() != sha256:
+                    raise PagesChanged(f"{path!r} was changed")
+                yield path, content
+        except OSError as error:
+            raise PagesChanged(
+                f"a file is missing or is now a link: {error.strerror}"
+            ) from error
+
+    def intact(self) -> bool:
+        try:
+            for _ in self.check():
+                pass
+        except PagesChanged as why:
+            log(f"the pages in {self.folder.name} are not as they were built: {why}")
+            return False
+        return True
+
+
+def digest(tree: Tree, below: str) -> str:
+    """Names the state of one side of the app, `frontend/` or `backend/`."""
+    total = hashlib.sha256()
+    for path in sorted(tree):
+        if path.startswith(below):
+            source = tree[path]
+            total.update(
+                f"{path}\0{source.executable}\0{len(source.content)}\0".encode()
+            )
+            total.update(source.content)
+    return total.hexdigest()[:20]
+
+
+def dependency_problem(tree: Tree) -> str:
+    """What is wrong with the files that decide which packages the app has, or nothing."""
+    template = tomllib.loads((DEPS / "template.toml").read_text())
+    wrong = []
+    for path in template["frozen"]:
+        if path not in tree:
+            wrong.append(f"{path} is missing")
+        elif tree[path].content != (DEPS / path).read_bytes():
+            wrong.append(f"{path} was changed")
+    if not wrong:
+        return ""
+    return (
+        f"The app's packages are fixed by its template, {template['id']} {template['version']}, and these files are not the"
+        f" template's own: {'; '.join(wrong)}. Put them back as they were. The app has to do with the packages it has;"
+        " a new package needs a new template version from the platform team."
+    )
+
+
+def link_packages() -> None:
+    """Gives frontend/ a node_modules of links to the image's packages. The folder itself is real and writable, because
+    Vite and Vitest keep small caches in it."""
+    folder = REPO / "frontend" / "node_modules"
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        folder.unlink()
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in os.listdir(MODULES):
+        if name.startswith(".") and name not in (".bin", ".pnpm"):
+            continue
+        link, target = folder / name, str(MODULES / name)
+        if link.is_symlink() and os.readlink(link) == target:
+            continue
+        if link.is_dir() and not link.is_symlink():
+            remove_folder(link)
+        elif link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+
+
+# --- what went wrong, in words -------------------------------------------------------------------------------------
+#
+# The reader is an AI agent that sees only the app's folder, often a small model. Each text names the file and the line
+# as they are in that folder, shows that line, says what is wrong with it, and leaves out everything else.
+
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])")
+NOISE = re.compile(
+    r"node_modules|site-packages|/opt/|node:internal|<frozen |^\s*\^+\s*$"
+)
+NO_PACKAGES = "The app's packages are fixed, and it cannot install more"
+
+
+def plain(text: str) -> str:
+    """Text without colours and control characters, and with paths as they are in the app's folder."""
+    text = ANSI.sub("", text).replace("\r\n", "\n")
+    text = re.sub(r"[^\n\t\x20-\x7e\xa0-\U0010ffff]", "", text)
+    text = re.sub(r"(?:file://)?/work/repo/", "", text)
+    text = re.sub(r"/work/apps/\d+/", "", text)
+    return re.sub(r"https?://(?:127\.0\.0\.1|localhost):\d+", "", text)
+
+
+def fit(text: str, limit: int = MAX_DETAIL) -> str:
+    text = re.sub(r"\n{3,}", "\n\n", text.strip())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 2]
+    end = cut.rfind("\n")
+    return (cut[:end] if end > limit // 2 else cut).rstrip() + "\n…"
+
+
+def short(text: str, limit: int = 300) -> str:
+    """One line of at most `limit` characters. The middle goes: compilers put their advice at the end."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return f"{text[: limit * 2 // 3].rstrip()} … {text[-(limit // 3) :].lstrip()}"
+
+
+def sentence(text: str) -> str:
+    text = short(text)
+    return text[:1].upper() + text[1:] + ("" if text[-1:] in ".)!?" else ".")
+
+
+def project_file(name: str, below: str) -> str:
+    """A path as a tool prints it, made relative to the app's folder; "" when it is not one of the app's files. `below`
+    is the folder the tool ran in."""
+    name = plain(name.strip())
+    if NOISE.search(name) or name.startswith(("<", "/")):
+        return ""
+    if (REPO / name).is_file():
+        return name
+    path = os.path.normpath(f"{below}/{name}")
+    return path if not path.startswith("..") and (REPO / path).is_file() else ""
+
+
+def source_line(path: str, line: int) -> str:
+    try:
+        return short(
+            (REPO / path).read_text("utf-8", "replace").splitlines()[line - 1], 160
+        )
+    except (OSError, IndexError):
+        return ""
+
+
+def at(path: str, line: int) -> str:
+    """`path:line`, and that line of the file below it. Without a line only the path, without a path nothing."""
+    if not path or not line:
+        return path
+    code = source_line(path, line)
+    return f"{path}:{line}" + (f"\n    {code}" if code else "")
+
+
+def lines_of(*parts: str) -> str:
+    return "\n".join(part for part in parts if part)
+
+
+def find_line(path: str, words: str) -> int:
+    """The first line of a file that holds `words`, or 0."""
+    with contextlib.suppress(OSError):
+        for number, line in enumerate(
+            (REPO / path).read_text("utf-8", "replace").splitlines(), 1
+        ):
+            if words in line:
+                return number
+    return 0
+
+
+def closest(word: str, words: Iterable[str]) -> str:
+    near = difflib.get_close_matches(word, sorted(set(words)), n=3, cutoff=0.5)
+    return f" The closest there: {', '.join(near)}." if near else ""
+
+
+def ended(result: Result, what: str, seconds: float) -> str:
+    """Why a step was stopped, when it was."""
+    if result.out_of_memory:
+        return (
+            f"Stopped: {what} used more memory than the preview has. Look for a loop that keeps adding to a list or a"
+            " string, or for very large data."
+        )
+    if result.timed_out:
+        return f"Stopped: {what} did not end within {seconds:.0f} seconds."
+    return ""
+
+
+def tail(text: str, lines: int = 12) -> str:
+    """The end of an output nothing above understood."""
+    kept = [
+        line.rstrip()
+        for line in plain(text).splitlines()
+        if line.strip() and not NOISE.search(line)
+    ]
+    return "\n".join(line[:300] for line in kept[-lines:])
+
+
+# Python
+
+
+def python_frames(text: str) -> list[tuple[str, int]]:
+    """The app's own places in a Python stack, in the order it prints them."""
+    found = re.findall(r'^\s*(?:E\s+)?File "([^"]+)", line (\d+)', text, re.MULTILINE)
+    places = [(project_file(name, "backend"), int(line)) for name, line in found]
+    return list(dict.fromkeys(place for place in places if place[0]))
+
+
+def python_error(text: str) -> str:
+    """The last Python traceback in a log: the app's own lines on the way to it, and the error. "" without one."""
+    start = text.rfind("Traceback (most recent call last):")
+    if start < 0:
+        return ""
+    block = plain(text[start:])
+    raw = text[start:]
+    # The error starts at the first line after the stack that is not indented, and can go on below.
+    lines = block.splitlines()[1:]
+    error: list[str] = []
+    for line in lines:
+        if error and (
+            not line.strip() or re.match(r"(INFO|WARNING|ERROR|DEBUG|CRITICAL):", line)
+        ):
+            break
+        if error or (line and not line[0].isspace()):
+            error.append(line)
+    frames = python_frames(raw)
+    shown = [at(path, line) for path, line in frames[-3:]]
+    message = "\n".join(short(line) for line in error[:5])
+    return "\n".join([*shown, message + python_hint(message)])
+
+
+def python_hint(message: str) -> str:
+    if re.search(r"^MemoryError\b", message, re.MULTILINE):
+        return (
+            f"\nIt used more than {PYTHON_MIB} MiB of memory. Look for a loop that keeps adding to a list or a string, or"
+            " for very large data."
+        )
+    missing = re.search(r"No module named '([^'.]+)", message)
+    if missing is None or missing[1] in ("app", "tests"):
+        return ""
+    return f"\n{NO_PACKAGES}: use Python's standard library, FastAPI and Pydantic instead of {missing[1]}."
+
+
+def missing_main(text: str) -> str:
+    if 'Could not import module "app.main"' in text:
+        return (
+            "There is no backend/app/main.py: the server starts the `app` it defines."
+        )
+    if 'Attribute "app" not found' in text:
+        return "backend/app/main.py defines no `app`: the server starts `app = FastAPI(...)` from there."
+    return ""
+
+
+def python_hang(text: str) -> str:
+    """Where a stopped Python process was, from the stack it printed (innermost line first)."""
+    start = max(text.rfind("Fatal Python error: Aborted"), 0)
+    frames = python_frames(
+        re.sub(r'(File "[^"]+", line \d+) in', r"\1, in", text[start:])
+    )
+    if not frames:
+        return ""
+    return "It was here:\n" + "\n".join(at(path, line) for path, line in frames[:3])
+
+
+def api_tests_detail(result: Result) -> str:
+    stopped = ended(result, "the API tests", CHECK_SECONDS)
+    if stopped:
+        return "\n\n".join(filter(None, [stopped, python_hang(result.text)]))
+    if result.code == 5:
+        return "No API test was found: keep at least one test_*.py file with a test in backend/tests."
+    text = plain(result.text)
+    counts = re.findall(
+        r"^(?:=+ )?(\d+ (?:failed|passed|error).*?)(?: in [\d.]+s.*)?$",
+        text,
+        re.MULTILINE,
+    )
+    # One block a failure, headed by a line such as `____ test_name ____`.
+    pieces = re.split(
+        r"^_{3,} (.+?) _{3,}$",
+        text.split("short test summary info")[0],
+        flags=re.MULTILINE,
+    )
+    same: dict[str, list[str]] = {}
+    for name, block in zip(pieces[1::2], pieces[2::2], strict=False):
+        body = pytest_failure(block)
+        same.setdefault(body, []).append(
+            re.sub(
+                r"^ERROR (?:collecting|at) (?=(tests/)?)",
+                lambda m: "backend/" if m[1] else "",
+                name,
+            )
+        )
+    if not same:
+        return (
+            tail(result.text)
+            or f"pytest ended with status {result.code} and said nothing."
+        )
+    parts = [f"API tests: {counts[-1]}."] if counts else []
+    for body, names in list(same.items())[:4]:
+        also = f"\nThe same in: {', '.join(names[1:6])}." if len(names) > 1 else ""
+        heading = "" if body.startswith(f"{names[0]}:") else f"{names[0]}\n"
+        parts.append(f"{heading}{body}{also}")
+    if len(same) > 4:
+        parts.append(f"And {len(same) - 4} more.")
+    return "\n\n".join(parts)
+
+
+def pytest_failure(block: str) -> str:
+    """One failure of `--tb=short`: the app's own lines, then the error."""
+    places = []
+    for name, line in re.findall(r"^([^\s:]+\.py):(\d+): ", block, re.MULTILINE):
+        if path := project_file(name, "backend"):
+            places.append((path, int(line)))
+    places += python_frames(block)
+    message = [
+        line[1:].strip() for line in block.splitlines() if re.match(r"E\s", line)
+    ]
+    message = [
+        line
+        for line in message
+        if line
+        and not re.match(r'(?:\^+|~+|File ".*)$', line)
+        and line not in {source_line(*place) for place in places}
+    ]
+    error = "\n".join(short(line, 260) for line in message[:6])
+    shown = [at(path, line) for path, line in dict.fromkeys(places)]
+    # The test's own line, and the last ones before the error.
+    shown = shown if len(shown) <= 3 else [shown[0], *shown[-2:]]
+    return (
+        "\n".join([*shown, error + python_hint(error)])
+        if shown or error
+        else tail(block)
+    )
+
+
+# TypeScript
+
+
+def types_detail(result: Result) -> str:
+    if stopped := ended(result, "the type check", CHECK_SECONDS):
+        return stopped
+    found = []
+    for line in plain(result.text).splitlines():
+        if start := re.match(r"(.+?)\((\d+),\d+\): error (TS\d+): (.*)", line):
+            found.append([start[1], int(start[2]), start[3], [start[4]]])
+        elif found and line.startswith(" "):
+            found[-1][3].append(line.strip())
+    if not found:
+        return (
+            tail(result.text)
+            or f"tsc ended with status {result.code} and said nothing."
+        )
+    parts = [f"{len(found)} type error{'s' if len(found) > 1 else ''}."]
+    for name, line, code, message in found[:6]:
+        path = project_file(name, "frontend") or name
+        # A type error's first line says what does not fit, its last why.
+        words = [message[0], *([message[-1]] if len(message) > 1 else [])]
+        words = [
+            short(re.sub(r"'([^']{90,})'", lambda m: f"'{m[1][:60]} …'", w))
+            for w in words
+        ]
+        parts.append(
+            f"{at(path, line)}\n"
+            + "\n".join(words)
+            + f" ({code})"
+            + types_hint(code, message[0])
+        )
+    if len(found) > 6:
+        parts.append(f"And {len(found) - 6} more.")
+    return "\n\n".join(parts)
+
+
+def types_hint(code: str, message: str) -> str:
+    package = (
+        re.search(r"Cannot find module '([^'.][^']*)'", message)
+        if code == "TS2307"
+        else None
+    )
+    return f"\n{NO_PACKAGES}: do without {package[1]}." if package else ""
+
+
+# The page build
+
+
+def build_detail(result: Result) -> str:
+    if stopped := ended(result, "the page build", BUILD_SECONDS):
+        return stopped
+    text = plain(result.text)
+    text = text.split("error during build:", 1)[-1]
+    # Without its stack; a plugin's cause can stand below it and matters only when there is nothing above.
+    body = re.split(r"^\s+at .+[:)]\d*", text, maxsplit=1, flags=re.MULTILINE)[0]
+    body = re.sub(
+        r"^Build failed with \d+ errors?:\n", "", body.strip(), flags=re.MULTILINE
+    ).strip()
+    return (
+        known_build_error(body)
+        or babel_error(body)
+        or other_build_error(body)
+        or tail(result.text)
+    )
+
+
+def known_build_error(body: str) -> str:
+    """Errors whose line number the bundler takes from code it already changed: the right line is found by its words."""
+    if missing := re.search(r"Could not resolve '([^']+)' in (\S+)", body):
+        wanted, path = missing[1], project_file(missing[2], "frontend")
+        folder = os.path.normpath(
+            os.path.join(os.path.dirname(path), os.path.dirname(wanted))
+        )
+        there = os.listdir(REPO / folder) if (REPO / folder).is_dir() else []
+        hint = (
+            closest(os.path.basename(wanted), there)
+            or f" In {folder}: {', '.join(sorted(there)[:12])}."
+        )
+        return lines_of(
+            at(path, find_line(path, wanted)), f"There is no file {wanted}.{hint}"
+        )
+    if missing := re.search(r'failed to resolve import "([^"]+)" from "([^"]+)"', body):
+        path = project_file(missing[2], "frontend")
+        what = f"There is no package {missing[1]}. {NO_PACKAGES}: do without it."
+        return lines_of(at(path, find_line(path, missing[1])), what)
+    if missing := re.search(r'"([^"]+)" is not exported by "([^"]+)"', body):
+        name, module = missing[1], missing[2]
+        importer = re.search(r"\[ (\S+?):\d+:\d+ \]", body)
+        path = project_file(importer[1], "frontend") if importer else ""
+        package = re.search(r".*node_modules/((?:@[^/]+/)?[^/]+)/", module)
+        exports = (
+            package_exports(module)
+            if package
+            else module_exports(project_file(module, "frontend"))
+        )
+        where = package[1] if package else project_file(module, "frontend") or module
+        what = f"{where} has no export named {name}.{closest(name, exports)}"
+        return lines_of(at(path, find_word(path, name)), what)
+    if missing := re.search(r"Cannot apply unknown utility class `([^`]+)`", body):
+        styles = re.search(r"\] (\S+\.css)", body)
+        path = project_file(styles[1], "frontend") if styles else ""
+        return lines_of(
+            at(path, find_line(path, missing[1])),
+            f"There is no Tailwind class {missing[1]}.",
+        )
+    if "vite-json" in body:
+        for file in sorted((REPO / "frontend" / "src").rglob("*.json")):
+            try:
+                json.loads(file.read_bytes())
+            except ValueError as error:
+                line = getattr(error, "lineno", 1)
+                return f"{at(str(file.relative_to(REPO)), line)}\nThis is not valid JSON: {error}."
+    return ""
+
+
+def find_word(path: str, word: str) -> int:
+    with contextlib.suppress(OSError):
+        lines = (REPO / path).read_text("utf-8", "replace").splitlines()
+        return next(
+            (
+                n
+                for n, line in enumerate(lines, 1)
+                if re.search(rf"\b{re.escape(word)}\b", line)
+            ),
+            0,
+        )
+    return 0
+
+
+def package_exports(module: str) -> list[str]:
+    with contextlib.suppress(OSError, IndexError):
+        text = (MODULES / module.split("node_modules/", 1)[1]).read_text(
+            "utf-8", "replace"
+        )
+        listed = ",".join(re.findall(r"export\s*\{([^}]*)\}", text))
+        return [
+            part.split(" as ")[-1].strip() for part in listed.split(",") if part.strip()
+        ]
+    return []
+
+
+def module_exports(path: str) -> list[str]:
+    with contextlib.suppress(OSError):
+        text = (REPO / path).read_text("utf-8", "replace")
+        listed = ",".join(re.findall(r"export\s*(?:type\s*)?\{([^}]*)\}", text))
+        named = re.findall(
+            r"export\s+(?:async\s+)?(?:const|let|function|class|type|interface)\s+(\w+)",
+            text,
+        )
+        return named + [
+            part.split(" as ")[-1].strip() for part in listed.split(",") if part.strip()
+        ]
+    return []
+
+
+def babel_error(body: str) -> str:
+    """A syntax error, or code the React Compiler refuses. Both come with the lines around the place."""
+    if "[BabelError]" not in body:
+        return ""
+    frame = re.search(
+        r"(?:^\s*>?\s*\d+ \|.*\n|^\s+\| .*\n?)+", body + "\n", re.MULTILINE
+    )
+    lines = frame[0].strip("\n").splitlines() if frame else []
+    syntax = re.search(r"\[BabelError\] (\S+): (.+?) \((\d+):\d+\)", body)
+    if syntax:
+        path = project_file(syntax[1], "frontend") or syntax[1]
+        head = f"{path}:{syntax[3]}\n{syntax[2]}"
+    else:
+        plugin = re.search(r"^\[plugin [^\]]+\] (\S+)", body, re.MULTILINE)
+        path = project_file(plugin[1], "frontend") if plugin else ""
+        number = next(
+            (m[1] for line in lines if (m := re.match(r"\s*>\s*(\d+) \|", line))), ""
+        )
+        advice = re.search(r"cannot compile this component: (.+)", body)
+        reason = re.search(
+            r"^(?:Error|\w+Error): (.+)",
+            body[body.index("[BabelError]") :],
+            re.MULTILINE,
+        )
+        head = "\n".join(
+            filter(
+                None,
+                [
+                    f"{path}:{number}",
+                    reason and sentence(reason[1]),
+                    advice and sentence(advice[1]),
+                ],
+            )
+        )
+    # The caret line can repeat the message.
+    lines = [re.sub(r"(\|\s*\^+).*", r"\1", line)[:160] for line in lines]
+    return "\n".join([head, *lines])
+
+
+def other_build_error(body: str) -> str:
+    kept = [
+        line for line in body.splitlines() if line.strip() and not NOISE.search(line)
+    ]
+    text = "\n".join(line[:300] for line in kept[:15])
+    if missing := re.search(
+        r"Cannot resolve entry module (\S+?)\.?$", text, re.MULTILINE
+    ):
+        return f"There is no file frontend/{missing[1]}, where the pages start."
+    return re.sub(r"^\[plugin [^\]]+\] ", "", text)
+
+
+# The page tests
+
+
+def page_test_places() -> list[tuple[str, str, int]]:
+    """Name, file and line of each page test, as far as the source shows them."""
+    found = []
+    for file in sorted((REPO / "frontend/src").rglob("*.test.ts*")):
+        path = file.relative_to(REPO).as_posix()
+        for number, line in enumerate(
+            file.read_text("utf-8", "replace").splitlines(), 1
+        ):
+            if match := re.match(
+                r"""\s*(?:test|it)\b[^"'`]*\(\s*(["'`])(.+?)\1""", line
+            ):
+                found.append((match[2], path, number))
+    return found
+
+
+def page_tests_detail(result: Result, events: list[dict]) -> str:
+    stopped = ended(result, "the page tests", CHECK_SECONDS)
+    ends = [e for e in events if e["event"] == "result"]
+    if stopped:
+        done = {e["test"].split(" > ")[-1] for e in ends}
+        waiting = [place for name, *place in page_test_places() if name not in done]
+        if waiting:
+            # Vitest tells of a test's start late, so with a loop that never yields the last start names an earlier one.
+            which = "This test" if len(waiting) == 1 else "One of these tests"
+            stopped += (
+                f" {which} did it, or the page it shows:\n"
+                + "\n".join(at(*place) for place in waiting[:5])
+                + "\nA component that sets state each time it renders is a loop that never ends."
+            )
+        return stopped
+    failures = [(e["test"], e) for e in ends if e["state"] == "failed"]
+    broken = [
+        (project_file(e["file"], "frontend"), e) for e in events if e["event"] == "file"
+    ]
+    loose = [
+        ("Outside any test", e) for e in events if e["event"] == "end" and e["errors"]
+    ]
+    same: dict[str, list[str]] = {}
+    for name, event in [*broken, *failures, *loose]:
+        same.setdefault(test_failure(event), []).append(name)
+    if not same:
+        if not ends and any(e["event"] == "end" for e in events):
+            return "No page test was found: keep at least one *.test.tsx file in frontend/src."
+        return (
+            tail(result.text)
+            or f"Vitest ended with status {result.code} and said nothing."
+        )
+    parts = (
+        [f"Page tests: {len(failures)} failed, {len(ends) - len(failures)} passed."]
+        if ends
+        else []
+    )
+    for body, names in list(same.items())[:3]:
+        also = f"\nThe same in: {'; '.join(names[1:4])}." if len(names) > 1 else ""
+        heading = "" if body.startswith(f"{names[0]}:") else f"{names[0]}\n"
+        parts.append(f"{heading}{body}{also}")
+    if len(same) > 3:
+        parts.append(f"And {len(same) - 3} more.")
+    return "\n\n".join(parts)
+
+
+def test_failure(event: dict) -> str:
+    parts = []
+    # A page that throws shows its error boundary, so the test only misses an element. The cause is what React logged.
+    thrown = js_error(event.get("stderr", ""))
+    if thrown:
+        parts.append(
+            f"The page threw an error while this test ran:\n{thrown}\nSo the test failed:"
+        )
+    error = (
+        event["errors"][0]
+        if event["errors"]
+        else {"message": "failed", "frames": [], "diff": "", "name": ""}
+    )
+    message = error["message"]
+    if "[BabelError]" in message:
+        return babel_error(plain(message))
+    if missing := re.search(
+        r'Failed to resolve import "([^"]+)" from "([^"]+)"', message
+    ):
+        path = project_file(missing[2], "frontend")
+        return lines_of(
+            at(path, find_line(path, missing[1])),
+            f"There is no file or package {missing[1]}.",
+        )
+    places = [(project_file(f["file"], "frontend"), f["line"]) for f in error["frames"]]
+    places = [place for place in places if place[0]]
+    if not places and "test" in event:
+        path = project_file(event["file"], "frontend")
+        places = [(path, find_line(path, event["test"].split(" > ")[-1]))]
+    if places:
+        parts.append(at(*places[0]))
+    # Testing Library prints the whole page after its message: the texts on it are enough.
+    head = plain(message.split("Ignored nodes:")[0]).strip()
+    head = head.split(" This could be because the text is broken up")[0]
+    head = re.sub(r"\.\.$", ".", head)
+    if late := re.match(r"Test timed out in (\d+)ms", head):
+        head = f"It did not end within {int(late[1]) // 1000} seconds: something it waits for never happens."
+    lines = [short(line) for line in head.splitlines() if line.strip()][:4]
+    parts.append("\n".join(lines))
+    if (
+        error["diff"]
+        and "\n" in error["diff"].strip()
+        and not re.search(r"expected \S+ to be \S+", head)
+    ):
+        parts.append(
+            "\n".join(
+                line[:160]
+                for line in plain(error["diff"]).splitlines()[:20]
+                if line.strip()
+            )
+        )
+    if "Ignored nodes:" in message and not thrown:
+        parts.append(page_texts(message, head))
+    return "\n".join(parts)
+
+
+def page_texts(message: str, head: str) -> str:
+    """What the page showed, from Testing Library's coloured print of it, starting with what is most like the text the
+    test looked for."""
+    texts = [
+        " ".join(t.split())
+        for t in re.findall(r"\x1b\[0m(.*?)\x1b\[0m", message, re.DOTALL)
+    ]
+    texts = list(dict.fromkeys(t for t in texts if t))
+    wanted = re.search(
+        r'(?:with the text: |name [`"])(.+?)[`"]?\.?$',
+        head.splitlines()[0] if head else "",
+    )
+    near = []
+    if wanted:
+        near = difflib.get_close_matches(wanted[1], texts, n=3, cutoff=0.4)
+        # `2 items` is what became of `2 milestones`, though it has fewer letters in common than `Milestones`.
+        numbers = set(re.findall(r"\d+", wanted[1]))
+        alike = [t for t in texts if len(t.split()) > 1 and numbers & set(t.split())]
+        near = list(dict.fromkeys([*alike[:2], *near]))
+    lines = (
+        [
+            f"The closest text on the page: {', '.join(json.dumps(t, ensure_ascii=False) for t in near)}."
+        ]
+        if near
+        else []
+    )
+    rest = short(" | ".join(t for t in texts if t not in near), 320)
+    return "\n".join([*lines, *([f"Also on the page: {rest}"] if rest else [])])
+
+
+def js_error(text: str) -> str:
+    """The first error with a stack in a page's log, at the app's own line. "" when there is none."""
+    for match in re.finditer(
+        r"^(\w*(?:Error|Exception)): (.*)\n((?:\s+at .*\n?)+)", text, re.MULTILINE
+    ):
+        for name, line in re.findall(
+            r"\(?([^\s()]+):(\d+):\d+\)?$", match[3], re.MULTILINE
+        ):
+            if path := project_file(name, "frontend"):
+                return f"{at(path, int(line))}\n{match[1]}: {short(plain(match[2]))}"
+    return ""
+
+
+# The first page
+
+
+@dataclass
+class Shot:
+    png: bytes
+    blank: bool
+    text: str
+    problems: list[dict]
+    elapsed_ms: int
+
+
+Position = tuple[str, int, int]
+
+
+def positions(stack: str) -> list[Position]:
+    """The places in the app's built files that a browser's stack names."""
+    found = re.findall(r"https?://[^/\s]+/([^\s():?]+\.js):(\d+):(\d+)", stack)
+    return [(name, int(line), int(column)) for name, line, column in found][:12]
+
+
+def page_problems(
+    shot: Shot, sources: dict[Position, tuple[str, int]], backend: str
+) -> list[str]:
+    """What went wrong while a page loaded, each thing once. `backend` is what the app's process printed meanwhile."""
+    found: dict[str, None] = {}
+    answered = [p for p in shot.problems if p["kind"] == "http"]
+    for problem in shot.problems:
+        kind = problem["kind"]
+        if kind == "error":
+            # Basis UI logs a request that was answered with an error once more; the answer itself is below.
+            if not (problem["name"] == "ApiError" and answered):
+                found[page_error(problem, sources)] = None
+        elif kind == "http":
+            found[failed_request(problem, backend)] = None
+        elif kind == "request" and problem["reason"] != "net::ERR_ABORTED":
+            url = plain(problem["url"])
+            if problem["reason"] == "still loading":
+                text = f"{problem['method']} {url} got no answer in time."
+            elif url.startswith("/"):
+                text = f"{problem['method']} {url} failed ({problem['reason']})."
+            else:
+                text = f"The page asks for {short(url, 120)}, and an app can load nothing from outside itself."
+            found[text] = None
+    if shot.blank:
+        found["The page is blank: it shows no text and no picture."] = None
+    return list(found)
+
+
+def page_error(problem: dict, sources: dict[Position, tuple[str, int]]) -> str:
+    message = f"{problem['name']}: {short(plain(problem['message']))}"
+    query = re.search(r'"query":\s*"?([^",}]+)|query: ([^,}]+)', problem["context"])
+    if problem["issues"]:
+        kinds: dict[str, None] = {}
+        for issue in problem["issues"]:
+            path = "".join(
+                "[]" if part.isdigit() else f".{part}" for part in issue["path"]
+            ).lstrip(".")
+            kinds[f"  {path or 'the answer'}: {short(issue['message'], 160)}"] = None
+        which = f" for the query {query[1] or query[2]}" if query else ""
+        return (
+            f"The API's answer{which} does not have the form the page's schema expects:\n"
+            + "\n".join(list(kinds)[:6])
+            + "\nMake the schema in frontend/src/api and the model in the backend the same."
+        )
+    for position in positions(problem["stack"]):
+        if place := sources.get(position):
+            return f"The page threw an error:\n{at(*place)}\n{message}"
+    return f"The page threw an error: {message}"
+
+
+def failed_request(problem: dict, backend: str) -> str:
+    status = problem["status"]
+    with contextlib.suppress(ValueError):
+        status = f"{status} {http.HTTPStatus(status).phrase}"
+    text = f"{problem['method']} {short(plain(problem['url']), 160)} was answered {status}."
+    error = python_error(backend) if problem["status"] >= 500 else ""
+    return f"{text} In the backend:\n{error}" if error else text
+
+
+class HttpError(Exception):
+    def __init__(self, status: int, code: str, message: str, **more: object) -> None:
+        super().__init__(message)
+        self.status, self.body = status, {"error": code, "message": message} | more
+
+
+# --- the running app -----------------------------------------------------------------------------------------------
+
+
+class App:
+    """One version of the app: its backend process, which also serves its built pages."""
+
+    count = 0
+
+    def __init__(
+        self, processes: Processes, commit: str, pages: Path, pages_key: str
+    ) -> None:
+        App.count += 1
+        self.processes, self.commit = processes, commit
+        self.pages, self.pages_key = pages, pages_key
+        self.folder = APPS / str(App.count)
+        self.child: Child | None = None
+        self.port = 0
+        self.starts = 0
+        self.hung = False
+        self.keeper: asyncio.Task | None = None
+
+    def copy(self) -> None:
+        """Takes the files a release's image takes, and like there they cannot be written."""
+        backend = self.folder / "backend"
+        backend.mkdir(parents=True)
+        source = REPO / "backend" / "app"
+        if source.is_dir():
+            shutil.copytree(
+                source, backend / "app", ignore=shutil.ignore_patterns("__pycache__")
+            )
+        for folder, _, files in os.walk(backend, topdown=False):
+            for name in files:
+                os.chmod(os.path.join(folder, name), 0o444)
+            os.chmod(folder, 0o555)
+
+    async def start(self) -> str:
+        """Starts the process and waits until it answers. Returns why it did not, or nothing."""
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            self.port = free.getsockname()[1]
+        self.starts += 1
+        argv = [
+            PYTHON,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+        ]
+        argv += ["--no-access-log", "--timeout-graceful-shutdown", "2"]
+        env = RELEASE_ENV | {
+            "APP_STATIC_DIR": str(self.pages),
+            "PYTHONFAULTHANDLER": "1",
+        }
+        child = self.child = await self.processes.start(
+            argv, self.folder / "backend", env, is_app=True
+        )
+        timed_out, status = False, 0
+        try:
+            async with asyncio.timeout(START_SECONDS):
+                while child.process.returncode is None:
+                    status = await self.health()
+                    if status == 200:
+                        return ""
+                    await asyncio.sleep(0.03)
+        except TimeoutError:
+            timed_out = True
+            await self.processes.ask_where(child)
+        except asyncio.CancelledError:
+            await self.processes.finish(child)
+            raise
+        await self.processes.finish(child)
+        self.hung = timed_out
+        text = child.output.text()
+        result = Result(
+            child.process.returncode or 0, text, timed_out, child.out_of_memory
+        )
+        if child.out_of_memory:
+            return ended(result, "the backend", START_SECONDS)
+        if timed_out:
+            said = f"it answered {status}" if status else "it gave no answer"
+            where = (
+                python_error(text.split("Fatal Python error: Aborted")[0])
+                if status
+                else python_hang(text)
+            )
+            return f"GET /healthz must answer 200 within {START_SECONDS} seconds of the start, and {said}.\n{where}"
+        return (
+            python_error(text)
+            or missing_main(text)
+            or tail(text)
+            or (
+                "The system stopped it, most likely because it used too much memory."
+                if result.code == -signal.SIGKILL
+                else f"It ended with status {result.code} and said nothing."
+            )
+        )
+
+    async def health(self) -> int:
+        """The status of GET /healthz, or 0 without an answer."""
+        writer = None
+        try:
+            async with asyncio.timeout(5):
+                reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+                writer.write(
+                    b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                return int((await reader.readline()).split()[1])
+        except (OSError, TimeoutError, ValueError, IndexError):
+            return 0
+        finally:
+            if writer is not None:
+                writer.close()
+
+    def keep(self) -> None:
+        """Starts the process again whenever it ends, as a cluster does with a release."""
+        self.keeper = asyncio.create_task(self._keep())
+
+    async def _keep(self) -> None:
+        pause = 0.5
+        while self.child is not None:
+            started = time.monotonic()
+            await self.child.process.wait()
+            await self.processes.finish(self.child)
+            log(
+                f"the app of {self.commit} ended with status {self.child.process.returncode}"
+            )
+            pause = 0.5 if time.monotonic() - started > 60 else min(pause * 2, 30)
+            await asyncio.sleep(pause)
+            while await self.start():
+                pause = min(pause * 2, 30)
+                await asyncio.sleep(pause)
+
+    async def stop(self) -> None:
+        """Ends the process: requests it is answering get two seconds."""
+        if self.keeper is not None:
+            self.keeper.cancel()
+            await asyncio.gather(self.keeper, return_exceptions=True)
+        if self.child is not None:
+            with contextlib.suppress(ProcessLookupError, TimeoutError):
+                self.child.process.terminate()
+                async with asyncio.timeout(3):
+                    await self.child.process.wait()
+            await self.processes.finish(self.child)
+        if self.folder.is_dir():
+            await asyncio.to_thread(remove_folder, self.folder)
+
+
+# --- the work on one commit ----------------------------------------------------------------------------------------
+
+
+@dataclass
+class Job:
+    commit: str
+    tree: Tree
+    digest: str
+    pages_key: str
+    api_key: str
+    scratch: Path
+    state: str = "building"
+    message: str = ""
+    checks: dict[str, tuple[str, str]] = field(
+        default_factory=lambda: {c: ("running", "") for c in CHECKS}
+    )
+    finished: bool = False
+    screenshot: str = ""
+    task: asyncio.Task | None = None
+    pages: Site | None = None
+
+
+def not_current(job: Job | None) -> HttpError:
+    current = job.commit if job else None
+    return HttpError(
+        404, "not_current", "the preview is not on that commit", current=current
+    )
+
+
+class Preview:
+    def __init__(self) -> None:
+        self.processes = Processes()
+        self.job: Job | None = None
+        self.app: App | None = None
+        self.jobs = 0
+        # Starts from the clock, so it also goes up across a restart of the container.
+        self.seq = int(time.time())
+        self.news = asyncio.Event()
+        self.built: dict[str, Site] = {}
+        self.passed: set[tuple[str, str]] = set()
+        self.maps: dict[str, Path] = {}
+        self.camera = asyncio.Lock()
+        self.applying = asyncio.Lock()
+        self.background: set[asyncio.Task] = set()
+
+    # Reports
+
+    def publish(self) -> None:
+        self.seq += 1
+        news, self.news = self.news, asyncio.Event()
+        news.set()
+
+    def report(self) -> dict:
+        job = self.job
+        assert job is not None
+        checks = [
+            {"name": name, "state": state} | ({"detail": detail} if detail else {})
+            for name, (state, detail) in job.checks.items()
+        ]
+        report = {
+            "seq": self.seq,
+            "commit": job.commit,
+            "state": job.state,
+            "checks": checks,
+            "finished": job.finished,
+        }
+        if job.message:
+            report["message"] = job.message
+        if job.screenshot:
+            report["screenshot_b64"] = job.screenshot
+        return report
+
+    def settle(self, job: Job, check: str, state: str, detail: str = "") -> None:
+        job.checks[check] = (state, fit(detail))
+        if job is self.job:
+            self.publish()
+
+    def skip(self, job: Job, why: str, *checks: str) -> None:
+        for check in checks:
+            if job.checks[check][0] == "running":
+                job.checks[check] = ("skipped", f"Not run, because {why}.")
+
+    def fail(self, job: Job, message: str) -> None:
+        still = (
+            "The preview still shows the last version that worked."
+            if self.app is not None
+            else "There is no version to show yet."
+        )
+        job.state, job.message = "failed", f"{fit(message)}\n\n{still}"
+
+    # Applying
+
+    async def apply(self, body: bytes) -> str:
+        commit, tree = await asyncio.to_thread(read_apply, body)
+        async with self.applying:
+            old = self.job
+            whole = digest(tree, "")
+            if old is not None and (old.commit, old.digest) == (commit, whole):
+                return commit
+            if old is not None and old.task is not None:
+                old.task.cancel()
+            self.jobs += 1
+            keys = digest(tree, "frontend/"), digest(tree, "backend/")
+            job = self.job = Job(commit, tree, whole, *keys, SCRATCH / str(self.jobs))
+            self.publish()
+            job.task = asyncio.create_task(self.work(job, old))
+        return commit
+
+    async def work(self, job: Job, old: Job | None) -> None:
+        started = time.monotonic()
+        try:
+            if old is not None and old.task is not None:
+                await asyncio.gather(old.task, return_exceptions=True)
+            job.scratch.mkdir(parents=True)
+            await self.steps(job)
+        except Exception:  # noqa: BLE001 (any mistake here must still reach the report)
+            traceback.print_exc()
+            self.fail(
+                job,
+                "The preview itself failed. This is not a mistake in the app: try again.",
+            )
+            self.skip(job, "the preview itself failed", *CHECKS)
+        finally:
+            await asyncio.to_thread(shutil.rmtree, job.scratch, ignore_errors=True)
+        job.finished = True
+        job.tree = {}
+        self.publish()
+        results = ", ".join(
+            f"{name} {state}" for name, (state, _) in job.checks.items()
+        )
+        log(
+            f"{job.commit} {job.state}, finished in {time.monotonic() - started:.1f} s: {results}"
+        )
+
+    async def steps(self, job: Job) -> None:
+        if problem := dependency_problem(job.tree):
+            self.fail(job, problem)
+            self.skip(job, "the app's packages differ from its template's", *CHECKS)
+            return
+        await asyncio.to_thread(write_tree, job.tree)
+        await asyncio.to_thread(link_packages)
+        pages = await self.build(job)
+        async with asyncio.TaskGroup() as group:
+            api_tests = group.create_task(self.api_tests(job))
+            if pages is None:
+                self.fail(
+                    job, "The pages do not build. The check `page build` says why."
+                )
+                self.skip(job, "the pages do not build", "page tests", "page opens")
+                self.publish()
+                group.create_task(self.types(job))
+                return
+            app = App(self.processes, job.commit, pages.folder, job.pages_key)
+            await asyncio.to_thread(app.copy)
+            try:
+                problem = await app.start()
+            except asyncio.CancelledError:
+                await app.stop()
+                raise
+            if problem:
+                await app.stop()
+                self.fail(job, f"The backend does not start.\n\n{problem}")
+                self.skip(job, "the backend does not start", "page opens")
+                if app.hung:
+                    # Whatever holds up the start holds up the tests too.
+                    api_tests.cancel()
+                    self.skip(job, "the backend does not start", "API tests")
+                self.publish()
+            else:
+                self.show(app)
+                job.state = "ready"
+                self.publish()
+                group.create_task(self.page_opens(job, app))
+            group.create_task(self.types(job))
+            group.create_task(self.page_tests(job))
+
+    def show(self, app: App) -> None:
+        old, self.app = self.app, app
+        app.keep()
+        if old is not None:
+            stopping = asyncio.create_task(old.stop())
+            self.background.add(stopping)
+            stopping.add_done_callback(self.background.discard)
+
+    # The checks
+
+    def known(self, job: Job, check: str, key: str) -> bool:
+        """Whether a check already passed with the same files."""
+        if (check, key) in self.passed:
+            self.settle(job, check, "passed")
+            return True
+        return False
+
+    def judge(self, job: Job, check: str, key: str, ok: bool, detail: str) -> None:
+        if ok:
+            self.passed.add((check, key))
+            self.settle(job, check, "passed")
+        else:
+            self.settle(job, check, "failed", detail)
+
+    async def vite(self, out: Path, scratch: Path, *more: str) -> Result:
+        argv = [
+            MODULES / ".bin" / "vp",
+            "build",
+            "--config",
+            HELPERS / "vite.config.mjs",
+            "--configLoader",
+            "native",
+        ]
+        argv += ["--outDir", out, "--emptyOutDir", *more]
+        return await self.processes.run(
+            argv, REPO / "frontend", tool_env(scratch), BUILD_SECONDS
+        )
+
+    async def build(self, job: Job) -> Site | None:
+        key = job.pages_key
+        site = self.built.pop(key, None)
+        # App code of an earlier version may have changed what was built for it.
+        if site is None or not await asyncio.to_thread(site.intact):
+            out = PAGES / f"{key}.{self.jobs}"
+            result = await self.vite(out, job.scratch)
+            if result.code != 0 or not (out / "index.html").is_file():
+                self.settle(job, "page build", "failed", build_detail(result))
+                return None
+            try:
+                site = await asyncio.to_thread(Site.record, out)
+            except Refused as error:
+                self.settle(job, "page build", "failed", str(error))
+                return None
+        self.built[key] = job.pages = site
+        await asyncio.to_thread(self.tidy, key)
+        self.settle(job, "page build", "passed")
+        return site
+
+    def tidy(self, key: str) -> None:
+        """Removes the pages of older versions, and what cancelled builds left."""
+        in_use = {key, self.app.pages_key if self.app else key}
+        others = [k for k in self.built if k not in in_use]
+        for old in others[: max(0, len(self.built) - KEPT_PAGES)]:
+            del self.built[old]
+        in_use |= set(self.built)
+        self.maps = {k: folder for k, folder in self.maps.items() if k in in_use}
+        kept = {site.folder.name for site in self.built.values()}
+        kept |= {f"{k}.maps" for k in in_use}
+        if self.app:
+            kept.add(self.app.pages.name)
+        for path in PAGES.iterdir():
+            if path.name in kept:
+                continue
+            if path.is_dir() and not path.is_symlink():
+                remove_folder(path)
+            else:
+                path.unlink()
+
+    async def site(self, commit: str) -> dict[str, bytes]:
+        """The built pages of the current commit, exactly as the build wrote them."""
+        job = self.job
+        if job is None or job.commit != commit:
+            raise not_current(job)
+        if job.pages is None:
+            why = (
+                "failed" if job.checks["page build"][0] != "running" else "is not done"
+            )
+            raise HttpError(409, "not_built", f"the page build of that commit {why}")
+        if job.pages.size > MAX_PAGES:
+            raise HttpError(
+                413, "too_large", f"the built pages hold more than {MAX_PAGES} bytes"
+            )
+        try:
+            files = await asyncio.to_thread(
+                lambda pages: dict(pages.check()), job.pages
+            )
+        except PagesChanged as why:
+            raise HttpError(
+                409,
+                "pages_changed",
+                f"the built pages are not as they were built: {why}",
+            ) from why
+        if job is not self.job:
+            raise not_current(self.job)
+        return files
+
+    async def types(self, job: Job) -> None:
+        if self.known(job, "types", job.pages_key):
+            return
+        argv = [MODULES / ".bin" / "tsc", "--noEmit", "--pretty", "false"]
+        env = tool_env(job.scratch)
+        result = await self.processes.run(argv, REPO / "frontend", env, CHECK_SECONDS)
+        ok = result.code == 0
+        self.judge(job, "types", job.pages_key, ok, "" if ok else types_detail(result))
+
+    async def page_tests(self, job: Job) -> None:
+        if self.known(job, "page tests", job.pages_key):
+            return
+        lines = job.scratch / "page-tests.jsonl"
+        argv = [MODULES / ".bin" / "vp", "test", "run", f"--maxWorkers={cpu_count()}"]
+        argv += [f"--reporter={HELPERS / 'vitest-reporter.mjs'}"]
+        env = tool_env(job.scratch) | {"ADB_PREVIEW_TESTS": str(lines)}
+        result = await self.processes.run(argv, REPO / "frontend", env, CHECK_SECONDS)
+        ok = result.code == 0
+        detail = (
+            ""
+            if ok
+            else await asyncio.to_thread(
+                lambda: page_tests_detail(result, read_events(lines))
+            )
+        )
+        self.judge(job, "page tests", job.pages_key, ok, detail)
+
+    async def api_tests(self, job: Job) -> None:
+        if self.known(job, "API tests", job.api_key):
+            return
+        argv = [PYTHON, "-m", "pytest", "-q", "--tb=short", "--no-header", "--color=no"]
+        env = tool_env(job.scratch)
+        result = await self.processes.run(
+            argv, REPO / "backend", env, CHECK_SECONDS, python=True
+        )
+        ok = result.code == 0
+        self.judge(
+            job, "API tests", job.api_key, ok, "" if ok else api_tests_detail(result)
+        )
+
+    async def page_opens(self, job: Job, app: App) -> None:
+        async with self.camera:
+            try:
+                shot, problems = await self.open_page(
+                    app, "/", job.scratch, job.pages_key
+                )
+            except Refused as error:
+                self.settle(job, "page opens", "failed", str(error))
+                return
+        if len(shot.png) <= MAX_SCREENSHOT:
+            job.screenshot = base64.b64encode(shot.png).decode()
+        if problems:
+            shows = (
+                f"\n\nThe page shows: {short(plain(shot.text), 200)}"
+                if shot.text
+                else ""
+            )
+            self.settle(
+                job,
+                "page opens",
+                "failed",
+                fit("\n\n".join(problems), MAX_DETAIL - 230) + shows,
+            )
+        else:
+            self.settle(job, "page opens", "passed")
+
+    # Pictures
+
+    async def open_page(
+        self, app: App, path: str, scratch: Path, tree_key: str
+    ) -> tuple[Shot, list[str]]:
+        """Opens one page of the running app in the image's browser. `tree_key` names the pages the project folder holds
+        now: only those can be built again to find source lines."""
+        out = scratch / "page.png"
+        child, before = app.child, app.child.output.total if app.child else 0
+        starts = app.starts
+        argv = [
+            "adb-screenshot",
+            f"http://127.0.0.1:{APP_PORT}{path}",
+            out,
+            "--settle-ms",
+            str(SETTLE_MS),
+        ]
+        result = await self.processes.run(
+            argv, scratch, tool_env(scratch), OPEN_SECONDS
+        )
+        try:
+            found = json.loads(result.text.splitlines()[-1])
+            shot = Shot(
+                out.read_bytes(),
+                found["blank"],
+                found["text"],
+                found["problems"],
+                found["elapsed_ms"],
+            )
+        except (OSError, ValueError, LookupError, TypeError) as error:
+            log(f"no picture of {path}: {tail(result.text, 3)}")
+            raise Refused(
+                ended(result, "Opening the page", OPEN_SECONDS)
+                if result.out_of_memory
+                else f"The page {short(path, 100)} did not finish loading. Look for a loop that never ends in the page, such"
+                " as a component that sets state each time it renders."
+            ) from error
+        stacks = [
+            p["stack"]
+            for p in shot.problems
+            if p["kind"] == "error" and not p["issues"]
+        ]
+        wanted = list(
+            dict.fromkeys(place for stack in stacks for place in positions(stack))
+        )
+        sources = (
+            await self.source_lines(app, wanted, scratch, tree_key) if wanted else {}
+        )
+        printed = child.output.since(before) if child else ""
+        problems = page_problems(shot, sources, printed)
+        if app.starts != starts:
+            problems.insert(
+                0,
+                "The backend process stopped while the page loaded, and was started again.",
+            )
+        return shot, problems
+
+    async def source_lines(
+        self, app: App, wanted: list[Position], scratch: Path, tree_key: str
+    ) -> dict[Position, tuple[str, int]]:
+        """Finds the app's own lines behind places in its built pages. Source maps make a build slower, so the pages are
+        built once more with them only when something went wrong."""
+        key = app.pages_key
+        if key not in self.maps:
+            if key != tree_key:
+                return {}
+            out = PAGES / f"{key}.maps"
+            result = await self.vite(out, scratch, "--sourcemap", "hidden")
+            if result.code != 0:
+                return {}
+            self.maps[key] = out
+        questions = scratch / "positions.json"
+        questions.write_text(
+            json.dumps([{"file": f, "line": li, "column": c} for f, li, c in wanted])
+        )
+        argv = [
+            "sh",
+            "-c",
+            'exec node "$1" "$2" < "$3"',
+            "sh",
+            HELPERS / "source-lines.mjs",
+            self.maps[key],
+            questions,
+        ]
+        result = await self.processes.run(argv, scratch, tool_env(scratch), 20)
+        found: dict[Position, tuple[str, int]] = {}
+        with contextlib.suppress(ValueError, TypeError, KeyError):
+            for position, place in zip(wanted, json.loads(result.text), strict=True):
+                if place and (path := project_file(place["file"], "frontend")):
+                    found[position] = path, place["line"]
+        return found
+
+    async def shot(self, path: str) -> dict:
+        async with self.camera:
+            job, app = self.job, self.app
+            if app is None or job is None:
+                raise LookupError
+            self.jobs += 1
+            scratch = SCRATCH / f"shot-{self.jobs}"
+            scratch.mkdir(parents=True)
+            try:
+                # While a newer commit is worked on, its files may not be the ones the running app was built from.
+                tree_key = job.pages_key if job.finished else ""
+                shot, problems = await self.open_page(app, path, scratch, tree_key)
+                if app is not self.app and self.app is not None:
+                    app = self.app
+                    shot, problems = await self.open_page(app, path, scratch, "")
+            finally:
+                await asyncio.to_thread(shutil.rmtree, scratch, ignore_errors=True)
+        return {
+            "commit": app.commit,
+            "path": path,
+            "png_b64": base64.b64encode(shot.png).decode(),
+            "blank": shot.blank,
+            "page_errors": [fit(problem) for problem in problems],
+            "elapsed_ms": shot.elapsed_ms,
+        }
+
+
+def read_events(path: Path) -> list[dict]:
+    events = []
+    with contextlib.suppress(OSError):
+        for line in path.read_text("utf-8", "replace").splitlines():
+            with contextlib.suppress(ValueError):
+                events.append(json.loads(line))
+    return events
+
+
+# --- the app's port ------------------------------------------------------------------------------------------------
+
+PLAIN_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>Preview</title></head>
+<body style="font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 15vh auto; padding: 0 1rem">
+<h1 style="font-size: 1.3rem">{title}</h1><p>{text}</p></body></html>
+"""
+
+
+class Front:
+    """Passes every connection on to the app that is shown now, byte for byte."""
+
+    def __init__(self, preview: Preview) -> None:
+        self.preview = preview
+
+    async def connected(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            app = self.preview.app
+            if app is not None:
+                try:
+                    upstream = await asyncio.open_connection("127.0.0.1", app.port)
+                except OSError:
+                    upstream = None
+                if upstream is not None:
+                    await self.join((reader, writer), upstream)
+                    return
+            await self.explain(reader, writer)
+        except (
+            OSError,
+            TimeoutError,
+            asyncio.LimitOverrunError,
+            asyncio.IncompleteReadError,
+        ):
+            pass
+        finally:
+            writer.close()
+
+    async def join(self, client: tuple, server: tuple) -> None:
+        async def pump(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            with contextlib.suppress(OSError):
+                while data := await reader.read(256 * 1024):
+                    writer.write(data)
+                    await writer.drain()
+                writer.write_eof()
+
+        up = asyncio.create_task(pump(client[0], server[1]))
+        try:
+            # The answer's end is the connection's end; the request's end is not.
+            await pump(server[0], client[1])
+        finally:
+            up.cancel()
+            server[1].close()
+
+    async def explain(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        async with asyncio.timeout(10):
+            head = await reader.readuntil(b"\r\n\r\n")
+        job = self.preview.job
+        if self.preview.app is not None:
+            title, text = "The app stopped", "It is being started again."
+        elif job is not None and job.state == "failed":
+            title = "There is no working version yet"
+            text = "The newest version of this app does not build or start. The preview's checks say why."
+        else:
+            title, text = (
+                "The preview is on its way",
+                "The first version of this app is being built.",
+            )
+        body = PLAIN_PAGE.format(title=title, text=text).encode()
+        lines = [
+            "HTTP/1.1 503 Service Unavailable",
+            "Content-Type: text/html; charset=utf-8",
+        ]
+        lines += [
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-store",
+            "Connection: close",
+            "",
+            "",
+        ]
+        writer.write(
+            "\r\n".join(lines).encode() + (b"" if head.startswith(b"HEAD ") else body)
+        )
+        await writer.drain()
+
+
+# --- the control port ----------------------------------------------------------------------------------------------
+
+
+def encoded(files: dict[str, bytes]) -> dict:
+    """Files in the form POST /v1/apply takes them."""
+    return {
+        "files": [
+            {
+                "path": path,
+                "executable": False,
+                "content_b64": base64.b64encode(content).decode(),
+            }
+            for path, content in files.items()
+        ]
+    }
+
+
+class Control:
+    def __init__(self, preview: Preview, token_digest: bytes) -> None:
+        self.preview, self.token_digest = preview, token_digest
+
+    async def connected(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            status, body = (
+                500,
+                {"error": "internal", "message": "the preview runner failed"},
+            )
+            try:
+                status, body = await self.answer(reader, writer)
+            except HttpError as error:
+                status, body = error.status, error.body
+            except (OSError, TimeoutError, EOFError):
+                return
+            except Exception:  # noqa: BLE001 (one request must not end the control port)
+                traceback.print_exc()
+            data = json.dumps(body).encode()
+            lines = [
+                f"HTTP/1.1 {status} {http.HTTPStatus(status).phrase}",
+                "Content-Type: application/json",
+            ]
+            lines += [
+                f"Content-Length: {len(data)}",
+                "Cache-Control: no-store",
+                "Connection: close",
+                "",
+                "",
+            ]
+            writer.write("\r\n".join(lines).encode())
+            writer.write(data)
+            async with asyncio.timeout(60):
+                await writer.drain()
+                if status >= 400:
+                    # A client still sending would lose the answer if the connection were closed at once.
+                    writer.write_eof()
+                    async with asyncio.timeout(2):
+                        while await reader.read(1 << 20):
+                            pass
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            writer.close()
+
+    async def answer(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> tuple[int, dict]:
+        try:
+            async with asyncio.timeout(10):
+                head = await reader.readuntil(b"\r\n\r\n")
+        except asyncio.LimitOverrunError as error:
+            raise HttpError(
+                431, "headers_too_large", "the request's headers are too large"
+            ) from error
+        first, *lines = head.decode("latin-1").split("\r\n")
+        try:
+            method, target, _ = first.split(" ")
+            url = urllib.parse.urlsplit(target)
+        except ValueError as error:
+            raise HttpError(400, "bad_request", "not an HTTP request") from error
+        headers = {
+            name.strip().lower(): value.strip()
+            for name, _, value in (line.partition(":") for line in lines)
+        }
+        query = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
+        route = f"{method} {url.path}"
+        if route == "GET /healthz":
+            return 200, {"status": "ok"}
+        scheme, _, token = headers.get("authorization", "").partition(" ")
+        given = hashlib.sha256(token.strip().encode("latin-1")).digest()
+        if (
+            not hmac.compare_digest(given, self.token_digest)
+            or scheme.lower() != "bearer"
+        ):
+            raise HttpError(401, "unauthorized", "this needs the preview's own token")
+        if route == "POST /v1/apply":
+            return 202, {"commit": await self.apply(reader, writer, headers)}
+        if route == "GET /v1/report":
+            return 200, await self.report(query)
+        if route == "GET /v1/pages":
+            files = await self.preview.site(query.get("commit", ""))
+            return 200, await asyncio.to_thread(encoded, files)
+        if route == "GET /v1/shot":
+            return 200, await self.shot(query)
+        raise HttpError(404, "no_such_route", f"there is no {route}")
+
+    async def apply(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+    ) -> str:
+        length = headers.get("content-length", "")
+        if not length.isdecimal():
+            raise HttpError(
+                411, "length_required", "send the body with a Content-Length"
+            )
+        if int(length) > MAX_BODY:
+            raise HttpError(
+                413, "too_large", f"the body may hold {MAX_BODY} bytes at most"
+            )
+        if headers.get("expect", "").lower() == "100-continue":
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        async with asyncio.timeout(60):
+            body = await reader.readexactly(int(length))
+        try:
+            return await self.preview.apply(body)
+        except Refused as error:
+            raise HttpError(400, "refused", str(error)) from error
+
+    async def report(self, query: dict[str, str]) -> dict:
+        try:
+            wait, seen = (
+                min(float(query.get("wait") or 0), MAX_WAIT),
+                int(query.get("seen") or 0),
+            )
+        except ValueError as error:
+            raise HttpError(
+                400, "bad_request", "wait and seen must be numbers"
+            ) from error
+        preview, commit = self.preview, query.get("commit", "")
+        end = asyncio.get_running_loop().time() + wait
+        while True:
+            news = preview.news
+            if preview.job is None or preview.job.commit != commit:
+                raise not_current(preview.job)
+            if preview.seq != seen:
+                return preview.report()
+            try:
+                async with asyncio.timeout_at(end):
+                    await news.wait()
+            except TimeoutError:
+                return preview.report()
+
+    async def shot(self, query: dict[str, str]) -> dict:
+        path = query.get("path") or "/"
+        if not path.startswith("/") or not path.isprintable() or len(path) > 2000:
+            raise HttpError(
+                400,
+                "bad_request",
+                "path must start with / and hold at most 2000 characters",
+            )
+        try:
+            return await self.preview.shot(
+                urllib.parse.quote(path, safe="/?&=%:@!$'()*+,;~-._[]")
+            )
+        except LookupError as error:
+            raise HttpError(
+                409, "no_version", "no version of the app runs yet"
+            ) from error
+        except Refused as error:
+            raise HttpError(502, "no_picture", str(error)) from error
+
+
+# --- start ---------------------------------------------------------------------------------------------------------
+
+
+def read_token_digest() -> bytes:
+    """The SHA-256 of the control token, from either variable. Both are taken out of the environment."""
+    digest_text = os.environ.pop("ADB_PREVIEW_TOKEN_SHA256", None)
+    token_file = os.environ.pop("ADB_PREVIEW_TOKEN_FILE", None)
+    if digest_text is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest_text):
+            raise SystemExit(
+                "adb-preview: ADB_PREVIEW_TOKEN_SHA256 must be 64 lowercase hex digits"
+            )
+        return bytes.fromhex(digest_text)
+    if not token_file:
+        raise SystemExit(
+            "adb-preview: set ADB_PREVIEW_TOKEN_SHA256 or ADB_PREVIEW_TOKEN_FILE"
+        )
+    try:
+        token = Path(token_file).read_text("ascii").strip()
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"adb-preview: cannot read the token: {error}") from error
+    if len(token) < 16:
+        raise SystemExit("adb-preview: the token must have at least 16 characters")
+    return hashlib.sha256(token.encode()).digest()
+
+
+def guard() -> None:
+    """Keeps app code, which runs as the same user, away from this process."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    set_dumpable, set_child_subreaper = 4, 36
+    if libc.prctl(set_dumpable, 0, 0, 0, 0) or libc.prctl(
+        set_child_subreaper, 1, 0, 0, 0
+    ):
+        raise OSError(ctypes.get_errno(), "prctl")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(most, 65536), most))
+    if os.getpid() != 1:
+        log(
+            "not the container's first process, so app code could stop it: run it without an init in front"
+        )
+
+
+def wait_for_stop() -> None:
+    """Returns when someone outside the container asks this program to stop. App code can send the same signals; those
+    come from a process this one can see."""
+    while True:
+        info = signal.sigwaitinfo({signal.SIGTERM, signal.SIGINT})
+        if info.si_code == 0 and (info.si_pid == 0 or os.getpid() != 1):
+            return
+        log(f"ignored signal {info.si_signo} from process {info.si_pid}")
+
+
+def prepare() -> None:
+    os.chdir("/")
+    if REPO.is_dir() and not os.access(REPO, os.W_OK):
+        # The image's working directory. In an empty /work the container runtime makes it, as root.
+        REPO.rmdir()
+    for folder in (PAGES, APPS, SCRATCH):
+        if folder.is_dir() and not folder.is_symlink():
+            remove_folder(folder)
+        folder.mkdir(parents=True)
+    (WORK / ".home").mkdir(exist_ok=True)
+    if SEED_NODE_CACHE.is_dir() and not NODE_CACHE.is_dir():
+        shutil.copytree(SEED_NODE_CACHE, NODE_CACHE)
+    link_packages()
+
+
+async def main() -> None:
+    token_digest = read_token_digest()
+    guard()
+    loop = asyncio.get_running_loop()
+    stopped = asyncio.Event()
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    waiting = threading.Thread(
+        target=lambda: (wait_for_stop(), loop.call_soon_threadsafe(stopped.set)),
+        daemon=True,
+    )
+    waiting.start()
+    prepare()
+    preview = Preview()
+    memory = asyncio.create_task(preview.processes.watch_memory())
+    front, control = Front(preview), Control(preview, token_digest)
+    servers = [
+        await asyncio.start_server(front.connected, "0.0.0.0", APP_PORT, backlog=512),
+        await asyncio.start_server(
+            control.connected, "0.0.0.0", CONTROL_PORT, backlog=128
+        ),
+    ]
+    log(f"the app on port {APP_PORT}, control on port {CONTROL_PORT}")
+    await stopped.wait()
+    for server in servers:
+        server.close()
+    memory.cancel()
+    # Everything else ends with this process: it is the container's first.
+    for pid in list(preview.processes.children):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+    log("stopped")
+    # Not by returning: the thread that waits for signals and the tasks that wait for processes would hold that up.
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+    else:
+        asyncio.run(main())
