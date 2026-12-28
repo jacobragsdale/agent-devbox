@@ -219,7 +219,18 @@ impl ApiClient {
         let status = resp.status();
         let body = resp.text().await.map_err(|e| self.map_reqwest_err(e))?;
         if status.is_success() {
-            Ok(body.trim().to_string())
+            // A proxy's own page is a success too.
+            if matches!(
+                serde_json::from_str(&body),
+                Ok(Envelope::<serde_json::Value>::Ok { .. })
+            ) {
+                return Ok("the service answers".into());
+            }
+            Err(CliError::with_hint(
+                ErrorCode::RuntimeError,
+                format!("something other than Agent Devbox answers at {}", self.base_url),
+                "It may be a sign-in or block page of the proxy. Check AGENT_DEVBOX_URL, and that NO_PROXY names this address if it is an internal one.",
+            ))
         } else {
             Err(CliError::new(
                 status_to_error_code(status),
@@ -443,6 +454,22 @@ async fn a_failed_connection_says_why() {
     let unknown = try_at("http://devbox.invalid".into()).await;
     assert!(unknown.hint.unwrap().starts_with("No such address"));
     assert!(connect_hint("invalid peer certificate: UnknownIssuer").contains("root certificate"));
+}
+
+#[tokio::test]
+async fn a_page_of_the_proxy_is_not_the_service() {
+    use axum::{routing::get, Router};
+    for (body, ours) in [
+        (r#"{"ok":true,"data":{"status":"ok"}}"#, true),
+        ("<html>Please sign in</html>", false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(routes::HEALTHZ, get(move || async move { body }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let api = ApiClient::new(&url, 5, AuthMode::Negotiate).unwrap();
+        assert_eq!(api.healthz().await.is_ok(), ours, "{body}");
+    }
 }
 
 #[test]

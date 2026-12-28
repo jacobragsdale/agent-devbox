@@ -150,6 +150,11 @@ pub fn add_layer(
     }))?;
 
     let mut tar = tar::Builder::new(std::io::BufWriter::new(File::create(out)?));
+    // skopeo gives a folder that is not listed to root, which only root may do.
+    for path in ["blobs/", "blobs/sha256/"] {
+        let mut header = header(0, 0o755, tar::EntryType::Directory, 0);
+        tar.append_data(&mut header, path, std::io::empty())?;
+    }
     let mut add = |path: &str, bytes: &[u8]| {
         let mut header = header(bytes.len() as u64, 0o644, tar::EntryType::Regular, 0);
         tar.append_data(&mut header, path, bytes)
@@ -208,6 +213,10 @@ pub(crate) mod tests {
         for entry in tar::Archive::new(raw).entries().unwrap() {
             let mut entry = entry.unwrap();
             let path = entry.path().unwrap().to_str().unwrap().to_string();
+            // Each folder is listed, and before what is in it.
+            if let Some((folder, _)) = path.trim_end_matches('/').rsplit_once('/') {
+                assert!(files.contains_key(&format!("{folder}/")), "{path}");
+            }
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();
             assert_eq!(entry.header().uid().unwrap(), 0);
@@ -240,7 +249,8 @@ pub(crate) mod tests {
         let image = unpack(&std::fs::read(&out).unwrap());
         let json = |path: &str| serde_json::from_slice::<Value>(&image[path]).unwrap();
         for (path, bytes) in &image {
-            if let Some(name) = path.strip_prefix("blobs/sha256/") {
+            let name = path.strip_prefix("blobs/sha256/");
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
                 assert_eq!(name, sha256(bytes));
             }
         }

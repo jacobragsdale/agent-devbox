@@ -410,7 +410,10 @@ pub async fn start_mock() -> Mock {
     let addr: SocketAddr = listener.local_addr().unwrap();
     let state = Arc::new(MockState::default());
     let app = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/healthz",
+            get(|| async { r#"{"ok":true,"data":{"status":"ok"}}"# }),
+        )
         .route("/api/v1/apps", get(list).post(create))
         .route("/api/v1/apps/{app}", get(status))
         .route("/api/v1/apps/{app}/history", get(history))

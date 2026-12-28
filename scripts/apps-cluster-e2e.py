@@ -1183,7 +1183,7 @@ def p6_links(c, cl):
 
     t0 = time.monotonic()
     code, text, took = cl.builder(BOB, folder, "share", CAROL)
-    expect(code == 0, f"share exited {code}: {text}")
+    expect(code == 0 and "still being prepared" not in text, f"share exited {code} after {took:.0f}s: {text}")
     c.note(f"share: a release built in a pod of its own, pushed and serving in {took:.0f}s")
     review = lab.api(BOB, "GET", f"/api/v1/apps/{slug}")[1]["reviews"][0]["dev"]["url"]
     opens("stranger", CAROL, "review before confirming", review, (403, 404))
