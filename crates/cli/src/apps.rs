@@ -7,6 +7,7 @@ use agent_devbox_protocol::{
     AccessChangeResponse, AccessScope, ConfirmationRequired, ConfirmationView, ExitCode,
     ReleaseView,
 };
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -29,6 +30,10 @@ pub(crate) fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
+pub(crate) fn minute(at: &DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
 pub(crate) fn confirmation_lines(c: &ConfirmationRequired) -> Vec<String> {
     let mut lines = vec![
         format!(
@@ -37,9 +42,9 @@ pub(crate) fn confirmation_lines(c: &ConfirmationRequired) -> Vec<String> {
             c.confirmation.url
         ),
         format!(
-            "  {} (expires {})",
+            "  {} The link works until {}.",
             c.confirmation.summary,
-            c.confirmation.expires_at.to_rfc3339()
+            minute(&c.confirmation.expires_at)
         ),
     ];
     for also in &c.also_required {
@@ -353,7 +358,7 @@ pub async fn cmd_access(ctx: &Ctx<'_>, command: AccessCommand) -> CliResult<Exit
                     wire(&g.principal_kind),
                     scope_words(&g.scope),
                     g.expires_at
-                        .map(|t| format!(", expires {}", t.to_rfc3339()))
+                        .map(|t| format!(", expires {}", minute(&t)))
                         .unwrap_or_default()
                 ));
             }
@@ -418,7 +423,7 @@ fn format_confirmation(c: &ConfirmationView) -> String {
         None => text.push_str(&format!(
             "\nconfirm at {} before {}",
             c.url,
-            c.expires_at.to_rfc3339()
+            minute(&c.expires_at)
         )),
     }
     text

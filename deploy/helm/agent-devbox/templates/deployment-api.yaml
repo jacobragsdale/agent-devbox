@@ -108,6 +108,8 @@ spec:
               value: {{ include "agent-devbox.apps.domain" $apps.domains.prod | quote }}
             - name: ADB_SOURCE
               value: {{ $apps.api.source | quote }}
+            - name: ADB_BUILDS
+              value: {{ default (ternary "deployer" "pipeline" (eq ($apps.deployer.dev.artifactSource | default "") "pod")) $apps.api.builds | quote }}
             {{- if eq $apps.api.source "local" }}
             - name: ADB_SOURCE_LOCAL_DIR
               value: {{ required "apps.api.sourceLocal.dir is required with source local" $apps.api.sourceLocal.dir | quote }}

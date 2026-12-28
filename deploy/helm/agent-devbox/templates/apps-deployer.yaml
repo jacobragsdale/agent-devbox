@@ -21,8 +21,8 @@ inbound port. It polls the API with a bearer token. See docs/apps.md, "Pieces".
 {{- if and (eq $target "prod") $source }}
 {{- fail "apps.deployer.prod.artifactSource must be empty: prod copies images by digest" }}
 {{- end }}
-{{- if not (has $source (list "" "github" "dir")) }}
-{{- fail "apps.deployer.dev.artifactSource must be empty, github or dir" }}
+{{- if not (has $source (list "" "github" "dir" "pod")) }}
+{{- fail "apps.deployer.dev.artifactSource must be empty, github, dir or pod" }}
 {{- end }}
 {{- $replicas := ternary $d.replicas 1 (hasKey $d "replicas") | int }}
 {{- if not (has $replicas (list 0 1)) }}
@@ -169,6 +169,13 @@ spec:
             - {{ ternary $pipeline.workflow (printf ".github/workflows/%s" $pipeline.workflow) (contains "/" $pipeline.workflow) | quote }}
             - --pipeline-ref
             - {{ required "apps.api.pipeline.ref is required" $pipeline.ref | quote }}
+            {{- else if eq $source "pod" }}
+            - --artifact-source
+            - pod
+            {{- range $template, $image := required "apps.deployer.dev.runtimeImages is required with artifactSource pod" $d.runtimeImages }}
+            - --runtime-image
+            - {{ printf "%s=%s" $template $image | quote }}
+            {{- end }}
             {{- else if eq $source "dir" }}
             - --artifact-source
             - dir
@@ -365,14 +372,14 @@ spec:
     {{- end }}
     {{- include "agent-devbox.apps.cidrEgress" $d.registryEgress | nindent 4 }}
     {{- if and (eq $target "dev") $d.preview.images }}
-    # The runner in each preview's pod.
+    # The runner in each preview and build pod.
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ $d.appNamespace }}
           podSelector:
-            matchLabels:
-              agent-devbox.io/target: preview
+            matchExpressions:
+              - {key: agent-devbox.io/target, operator: In, values: [preview, build]}
       ports:
         - protocol: TCP
           port: 9000

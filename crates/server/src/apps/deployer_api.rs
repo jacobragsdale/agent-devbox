@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use agent_devbox_protocol::{
     app_routes, AppState, BuildRef, BuildStatus, BuiltOutcome, DesiredDeployment, DesiredResponse,
-    DesiredState, ObservedAck, ObservedReport, ObservedState, ReleaseView, RequestedState, Target,
+    DesiredState, ObservedAck, ObservedReport, ObservedState, ReleaseView, RequestedState,
+    SourceSnapshot, Target,
 };
 use agent_devbox_source::BuildRunState;
 use axum::extract::{Path, State};
@@ -20,10 +21,12 @@ use chrono::Utc;
 use serde_json::json;
 
 use crate::api_routes::ApiState;
-use crate::apps::app_store_err;
 use crate::apps::release_store::{ObservedOutcome, ObservedUpdate, ReleaseRecord};
 use crate::apps::releases::{publish_live, record_built};
+use crate::apps::routes::snapshot;
+use crate::apps::save::read_commit_files;
 use crate::apps::store::AppRecord;
+use crate::apps::{app_store_err, DEPLOYER_BUILD};
 use crate::auth::extract_bearer_token;
 use crate::error::{ok_json, ApiError, ApiResult};
 
@@ -33,6 +36,10 @@ pub fn routes(router: Router<ApiState>) -> Router<ApiState> {
     crate::apps::preview::deployer_routes(router)
         .route(app_routes::DEPLOYER_DESIRED, get(desired_handler))
         .route(app_routes::DEPLOYER_BUILT, post(built_handler))
+        .route(
+            app_routes::DEPLOYER_RELEASE_SOURCE,
+            get(release_source_handler),
+        )
         .route(app_routes::DEPLOYER_OBSERVED, post(observed_handler))
 }
 
@@ -134,6 +141,7 @@ fn desired_entry(
         release_id: r.release_id.clone(),
         source_commit: r.source_commit.clone(),
         repo_id: app.repo_id,
+        template: app.template.clone(),
         template_version: r.template_version.clone(),
         revision: t.revision,
         state: desired,
@@ -220,6 +228,34 @@ async fn built_handler(
         ));
     }
     ok_json(record_built(&state, outcome).await?)
+}
+
+/// The files of a release the dev deployer still has to build, and of no other commit.
+async fn release_source_handler(
+    State(state): State<ApiState>,
+    Path(release_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<SourceSnapshot> {
+    authorize(&state, &headers, Target::Dev)?;
+    let missing = || ApiError::not_found(format!("release `{release_id}` is not to be built"));
+    let release = state
+        .apps
+        .get_release_by_id(&release_id)
+        .await
+        .map_err(app_store_err)?
+        .filter(|r| {
+            r.build == BuildStatus::Running
+                && r.build_pipeline_commit.as_deref() == Some(DEPLOYER_BUILD)
+        })
+        .ok_or_else(missing)?;
+    let app = state
+        .apps
+        .get_app(&release.app_id)
+        .await
+        .map_err(app_store_err)?
+        .ok_or_else(missing)?;
+    let files = read_commit_files(&state, app.repo_id, &release.source_commit).await?;
+    ok_json(snapshot(release.source_commit, files))
 }
 
 /// Records a deployer's full report. Entries the database does not know are kept in the

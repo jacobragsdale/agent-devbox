@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use agent_devbox_protocol::app_routes::{
     DEPLOYER_BUILT, DEPLOYER_DESIRED, DEPLOYER_OBSERVED, DEPLOYER_PREVIEW, DEPLOYER_PREVIEWS,
-    DEPLOYER_PREVIEW_SOURCE,
+    DEPLOYER_PREVIEW_SOURCE, DEPLOYER_RELEASE_SOURCE,
 };
 use agent_devbox_protocol::{
     BuiltOutcome, DesiredPreviews, DesiredResponse, ObservedAck, ObservedReport, PreviewReport,
@@ -165,6 +165,13 @@ impl ApiClient {
     /// The files a preview must show now.
     pub async fn preview_source(&self, app_id: &str) -> Result<SourceSnapshot> {
         let route = DEPLOYER_PREVIEW_SOURCE.replace("{app_id}", app_id);
+        let request = self.http.get(self.url(&route));
+        decode(&self.send(request, "fetch files").await?).context("fetch files")
+    }
+
+    /// The files of a release this deployer builds itself.
+    pub async fn release_source(&self, release_id: &str) -> Result<SourceSnapshot> {
+        let route = DEPLOYER_RELEASE_SOURCE.replace("{release_id}", release_id);
         let request = self.http.get(self.url(&route));
         decode(&self.send(request, "fetch files").await?).context("fetch files")
     }

@@ -1,6 +1,6 @@
 ---
 name: agent-devbox
-description: Make, change, share, publish and roll back small internal web apps (dashboards, trackers, lookups) with the agent-devbox command line, for people who may never have programmed. Use when the user says "make a tool that...", "change my app", "continue the app I made", "what state is my app in", "share it", "send it to someone to review", "publish it", "make it live", "who can see this", "remove someone's access", "roll back" or "undo the release".
+description: Make, change, share and publish small web pages and apps for work - dashboards, trackers, lists, lookups, calculators, reports - with the agent-devbox command line, for people who may never have programmed. Use whenever someone wants something to look at, click through or send a link to, such as "make me a page that...", "I need a dashboard", "build a tool that...", "a calculator for...", even if they do not say app and have no data yet, and never write a loose HTML file, spreadsheet or script instead. Also use for "change my app", "continue the app I made", "what state is it in", "share it", "send it to someone", "publish it", "make it live", "who can see this", "remove someone's access", "roll back" or "undo".
 ---
 
 # agent-devbox
@@ -28,7 +28,7 @@ Before you change an app, read the `AGENTS.md` in its folder. It says where ever
 
 1. **You never confirm anything.** Sharing, publishing and rolling back wait until a person confirms in their own browser. Give them the link and say you cannot do it for them. Do not open the link, and do not say it is done until `agent-devbox status` says so.
 2. **Say only what you saw.** After a push, look at the picture before you say it works. A failed check means it is not done.
-3. **Only made-up data.** No real names, client data, passwords or keys in an app, even if the user offers them.
+3. **Only made-up data.** No real names, client data, passwords or keys in an app, even if the user offers them. Do not ask for their data or wait for it: make up rows of the right shape, build the app, and say that the data is made up.
 4. **Say no plainly.** These apps show, filter and calculate. They cannot save what people type, take uploads, send email, run on a schedule or connect to other systems. Say so before you build, and offer the nearest thing that works.
 5. **Use plain words.** No commits, builds or components. Ask one question at a time, and only when you cannot decide it yourself.
 6. Do not get around a sign-in, a proxy, or a program that is blocked. If a command fails and its hint does not help, run `agent-devbox doctor` and show the user what it says.

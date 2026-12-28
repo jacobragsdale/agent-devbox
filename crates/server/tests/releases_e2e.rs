@@ -3679,3 +3679,53 @@ async fn a_preview_runs_the_pushed_commit_and_opens_only_for_its_owner() {
     assert_eq!(idle.state, PreviewState::Stopped);
     assert_eq!(start(next).await.state, PreviewState::Waiting);
 }
+
+/// With `--builds deployer` no pipeline is asked: the dev deployer takes the commit's files,
+/// builds in a pod of its own and reports.
+#[tokio::test]
+async fn the_dev_deployer_builds_a_release_from_its_saved_commit() {
+    let lab = Lab::with(|s| s.builds = agent_devbox_server::apps::Builds::Deployer).await;
+    let app = lab.create("Pod Build").await.app;
+    let commit = lab.save(&app.slug, "save-1", "one").await;
+    let release = lab.deploy_ok(&app.slug, "deploy-1").await;
+    assert_eq!(release.build, BuildStatus::Running);
+    assert!(lab.parts.host.dispatches().is_empty());
+
+    let listed = &lab.desired(Target::Dev).await.deployments[0];
+    assert_eq!(listed.template, "mini");
+    let build = listed.build.as_ref().expect("a build to do");
+    assert_eq!((build.run_id, build.run_attempt), (1, 1));
+
+    // It gets the files of that commit, also after the draft has moved on.
+    lab.save(&app.slug, "save-2", "two").await;
+    let uri = format!("/deployer/v1/dev/releases/{}/source", release.release_id);
+    let source = lab.deployer("GET", &uri, DEV_DEPLOYER, None).await;
+    assert_eq!(source.status, StatusCode::OK, "{}", source.text);
+    assert_eq!(source.json()["data"]["commit"], commit.as_str());
+    let other = lab.deployer("GET", &uri, PROD_DEPLOYER, None).await;
+    assert_eq!(other.status, StatusCode::UNAUTHORIZED);
+
+    // Asking for the status does not look for a run, and leaves the build open.
+    assert_eq!(lab.release(&app.slug, 1).await.build, BuildStatus::Running);
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let evidence = |pipeline: &str| {
+        json!({"outcome": "imported", "app_id": app.id, "release_id": release.release_id, "image_digest": digest,
+            "evidence": {
+                "app_id": app.id, "release_id": release.release_id, "repo_id": listed.repo_id,
+                "source_commit": commit, "recipe_version": "dev on runtime", "pipeline_commit": pipeline,
+                "run_id": 1, "run_attempt": 1, "image_tar_sha256": "0".repeat(64),
+                "checks": [{"name": "types", "passed": true}]}})
+    };
+    let built = "/deployer/v1/dev/built";
+    let wrong = lab
+        .deployer("POST", built, DEV_DEPLOYER, Some(evidence("main")))
+        .await;
+    assert!(wrong.status.is_client_error(), "{}", wrong.text);
+    let right = lab
+        .deployer("POST", built, DEV_DEPLOYER, Some(evidence("deployer")))
+        .await;
+    assert_eq!(right.status, StatusCode::OK, "{}", right.text);
+    assert_eq!(lab.release(&app.slug, 1).await.build, BuildStatus::Built);
+    let again = lab.deployer("GET", &uri, DEV_DEPLOYER, None).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "it is built already");
+}

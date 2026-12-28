@@ -33,6 +33,9 @@ pub enum ArtifactSourceKind {
     Github,
     /// `<artifact-dir>/<release_id>/` written by a local build script (home lab).
     Dir,
+    /// This cluster: a new sandboxed pod builds and checks each release
+    /// (`--preview-image`), and its files become one layer on `--runtime-image`.
+    Pod,
 }
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -177,6 +180,16 @@ pub struct Args {
     )]
     pub preview_images: Vec<String>,
 
+    /// Dev only, for `--artifact-source pod`: `template=image`, the runtime image releases of
+    /// that template are one layer on, pinned by digest. Repeatable; the environment form is
+    /// comma-separated.
+    #[arg(
+        long = "runtime-image",
+        env = "ADB_DEPLOYER_RUNTIME_IMAGES",
+        value_delimiter = ','
+    )]
+    pub runtime_images: Vec<String>,
+
     /// Where a preview's runner answers. `{name}` stands for its Service, `{namespace}` for
     /// `--namespace`.
     #[arg(long, env = "ADB_DEPLOYER_PREVIEW_RUNNER_URL", default_value = DEFAULT_RUNNER_URL)]
@@ -264,6 +277,9 @@ pub enum ArtifactSettings {
         dir: PathBuf,
         max_bytes: u64,
     },
+    Pod {
+        runtime_images: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +352,13 @@ impl Args {
                     .context("--artifact-dir is required with --artifact-source dir")?,
                 max_bytes: self.max_artifact_bytes,
             }),
+            (Some(ArtifactSourceKind::Pod), Target::Dev) => {
+                let runtime_images = images_by_template(&self.runtime_images, "--runtime-image")?;
+                if runtime_images.is_empty() || self.preview_images.is_empty() {
+                    bail!("--artifact-source pod needs --preview-image and --runtime-image");
+                }
+                Some(ArtifactSettings::Pod { runtime_images })
+            }
             (Some(ArtifactSourceKind::Github), Target::Dev) => {
                 let pipeline_repo = self
                     .pipeline_repo
@@ -426,7 +449,7 @@ impl Args {
             bail!("--interval-secs must be at least 1");
         }
 
-        let images = preview_images(&self.preview_images)?;
+        let images = images_by_template(&self.preview_images, "--preview-image")?;
         if target == Target::Prod && !images.is_empty() {
             bail!("--preview-image is for the dev target only");
         }
@@ -497,12 +520,12 @@ impl Args {
     }
 }
 
-fn preview_images(raw: &[String]) -> Result<BTreeMap<String, String>> {
+fn images_by_template(raw: &[String], flag: &str) -> Result<BTreeMap<String, String>> {
     let mut images = BTreeMap::new();
     for item in raw {
-        let (template, image) = parse_key_value(item).context("--preview-image")?;
+        let (template, image) = parse_key_value(item).context(flag.to_string())?;
         if !is_dns_label(&template) || image.is_empty() || image.contains(char::is_whitespace) {
-            bail!("--preview-image {item:?} is not template=image");
+            bail!("{flag} {item:?} is not template=image");
         }
         images.insert(template, image);
     }

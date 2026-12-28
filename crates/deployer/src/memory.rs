@@ -349,6 +349,11 @@ impl Registry for MemoryRegistry {
         Ok(digest)
     }
 
+    async fn pull(&self, _reference: &str, dir: &Path) -> Result<()> {
+        drop(self.reach()?);
+        crate::image::tests::write_base(dir)
+    }
+
     async fn copy_by_digest(&self, app_id: &str, digest: &str) -> Result<()> {
         let _transfer = self.transfers.lock().await;
         let mut state = self.reach()?;

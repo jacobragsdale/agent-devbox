@@ -659,6 +659,7 @@ pub(crate) mod tests {
             release_id: format!("rel-{app_id}-{release}"),
             source_commit: "0123456789abcdef0123456789abcdef01234567".into(),
             repo_id: 4242,
+            template: "dashboard".into(),
             template_version: "react-fastapi@1".into(),
             revision,
             state: agent_devbox_protocol::DesiredState::Serve,

@@ -16,9 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_devbox_protocol::{
-    stamps, DesiredPreview, PreviewReport, PreviewState, SourceSnapshot, Target,
+    stamps, DesiredPreview, PreviewReport, PreviewState, SourceFile, SourceSnapshot, Target,
 };
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy};
 use k8s_openapi::api::core::v1::{
@@ -60,6 +61,8 @@ const START_POLL: Duration = Duration::from_millis(100);
 const REPORT_LIMIT: Duration = Duration::from_secs(300);
 /// A screenshot and the checks.
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+/// Built pages in base64. A dashboard's are about 3 MiB.
+const MAX_PAGES_BYTES: usize = 64 * 1024 * 1024;
 const RETRY_BASE: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -77,24 +80,17 @@ pub fn preview_name(app_id: &str) -> String {
     format!("app-{app_id}-preview")
 }
 
-fn selector() -> Labels {
+/// Selects what carries `kind` in place of a target.
+pub(crate) fn kind_selector(kind: &str) -> Labels {
     Labels::from([
         (stamps::LABEL_MANAGED.to_string(), "true".to_string()),
-        (stamps::LABEL_TARGET.to_string(), PREVIEW_TARGET.to_string()),
+        (stamps::LABEL_TARGET.to_string(), kind.to_string()),
     ])
 }
 
-fn labels(app_id: &str) -> Labels {
-    let mut labels = selector();
-    labels.insert(stamps::LABEL_APP_ID.into(), app_id.into());
-    labels.insert(LABEL_MANAGED_BY.into(), FIELD_MANAGER.into());
-    labels.insert(LABEL_INSTANCE.into(), preview_name(app_id));
-    labels
-}
-
-fn pod_selector(app_id: &str) -> Labels {
-    let mut labels = selector();
-    labels.insert(LABEL_INSTANCE.into(), preview_name(app_id));
+fn pod_selector(kind: &str, name: &str) -> Labels {
+    let mut labels = kind_selector(kind);
+    labels.insert(LABEL_INSTANCE.into(), name.into());
     labels
 }
 
@@ -117,8 +113,21 @@ fn mount(name: &str, path: &str) -> VolumeMount {
     }
 }
 
-/// The preview's objects, in the order they are applied. `token_digest` is a SHA-256: the pod
-/// can check the controller's token but holds nothing worth reading.
+/// One pod that runs the preview runner, and the Service in front of it.
+pub(crate) struct Workload<'a> {
+    /// Value of the target label: [`PREVIEW_TARGET`] or a release build's.
+    pub kind: &'a str,
+    pub app_id: &'a str,
+    pub name: &'a str,
+    pub image: &'a str,
+    pub resources: &'a Resources,
+    pub annotations: BTreeMap<String, String>,
+    /// SHA-256 of the runner's token: the pod can check the token and holds nothing worth
+    /// reading.
+    pub token_digest: &'a str,
+}
+
+/// The preview's objects, in the order they are applied.
 pub fn build_objects(
     cfg: &ManifestConfig,
     settings: &PreviewSettings,
@@ -127,109 +136,132 @@ pub fn build_objects(
     token_digest: &str,
 ) -> Vec<Object> {
     let name = preview_name(&p.app_id);
-    let labels = labels(&p.app_id);
-    let annotations = BTreeMap::from([
-        (stamps::ANN_SLUG.to_string(), p.slug.clone()),
-        (stamps::ANN_HOST.to_string(), p.host.clone()),
-    ]);
-    let meta = |name: &str| ObjectMeta {
-        name: Some(name.to_string()),
-        namespace: Some(cfg.namespace.clone()),
-        labels: Some(labels.clone()),
-        annotations: Some(annotations.clone()),
-        ..Default::default()
-    };
-    let port = |name: &str, number: i32| ContainerPort {
-        name: Some(name.into()),
-        container_port: number,
-        protocol: Some("TCP".into()),
-        ..Default::default()
-    };
-    let service_port = |name: &str, number: i32, to: i32| ServicePort {
-        name: Some(name.into()),
-        port: number,
-        target_port: Some(IntOrString::Int(to)),
-        protocol: Some("TCP".into()),
-        ..Default::default()
-    };
-    let container = Container {
-        name: "preview".into(),
-        image: Some(image.to_string()),
-        image_pull_policy: Some("IfNotPresent".into()),
-        command: Some(vec!["adb-preview".into()]),
-        env: Some(vec![EnvVar {
-            name: TOKEN_DIGEST_ENV.into(),
-            value: Some(token_digest.to_string()),
-            ..Default::default()
-        }]),
-        ports: Some(vec![
-            port("http", PREVIEW_APP_PORT),
-            port("control", PREVIEW_CONTROL_PORT),
+    let workload = Workload {
+        kind: PREVIEW_TARGET,
+        app_id: &p.app_id,
+        name: &name,
+        image,
+        resources: &settings.resources,
+        annotations: BTreeMap::from([
+            (stamps::ANN_SLUG.to_string(), p.slug.clone()),
+            (stamps::ANN_HOST.to_string(), p.host.clone()),
         ]),
-        resources: Some(resource_requirements(&settings.resources)),
-        readiness_probe: Some(http_probe(PREVIEW_CONTROL_PORT, 0, 1)),
-        liveness_probe: Some(http_probe(PREVIEW_CONTROL_PORT, 10, 10)),
-        volume_mounts: Some(vec![mount("work", "/work"), mount("tmp", "/tmp")]),
-        security_context: Some(container_security(PREVIEW_UID)),
-        ..Default::default()
+        token_digest,
     };
-    let deployment = Deployment {
-        metadata: meta(&name),
-        spec: Some(DeploymentSpec {
-            replicas: Some(1),
-            revision_history_limit: Some(0),
-            // Two copies of one preview would each hold different files.
-            strategy: Some(DeploymentStrategy {
-                type_: Some("Recreate".into()),
-                ..Default::default()
-            }),
-            selector: LabelSelector {
-                match_labels: Some(pod_selector(&p.app_id)),
-                ..Default::default()
-            },
-            template: PodTemplateSpec {
-                metadata: Some(ObjectMeta {
-                    labels: Some(labels.clone()),
-                    ..Default::default()
-                }),
-                spec: Some(PodSpec {
-                    automount_service_account_token: Some(false),
-                    enable_service_links: Some(false),
-                    image_pull_secrets: cfg.pull_secrets(),
-                    security_context: Some(pod_security(PREVIEW_UID)),
-                    // The runner ends its children itself, and a preview holds nothing to save.
-                    termination_grace_period_seconds: Some(2),
-                    containers: vec![container],
-                    volumes: Some(vec![empty_dir("work", "1Gi"), empty_dir("tmp", "256Mi")]),
-                    ..Default::default()
-                }),
-            },
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let service = Service {
-        metadata: meta(&name),
-        spec: Some(ServiceSpec {
-            type_: Some("ClusterIP".into()),
-            selector: Some(pod_selector(&p.app_id)),
-            ports: Some(vec![
-                service_port("http", SERVICE_PORT, PREVIEW_APP_PORT),
-                service_port("control", PREVIEW_CONTROL_PORT, PREVIEW_CONTROL_PORT),
-            ]),
-            // The runner is reached while the pod is not ready yet.
-            publish_not_ready_addresses: Some(true),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let (app, auth) = ingress_pair(cfg, &p.host, &name, &name, &labels, &annotations);
+    let (labels, annotations) = (workload.labels(), &workload.annotations);
+    let (app, auth) = ingress_pair(cfg, &p.host, &name, &name, &labels, annotations);
+    let [deployment, service] = workload.objects(cfg);
     vec![
-        Object::Deployment(deployment),
-        Object::Service(service),
+        deployment,
+        service,
         Object::Ingress(auth),
         Object::Ingress(app),
     ]
+}
+
+impl Workload<'_> {
+    fn labels(&self) -> Labels {
+        let mut labels = pod_selector(self.kind, self.name);
+        labels.insert(stamps::LABEL_APP_ID.into(), self.app_id.into());
+        labels.insert(LABEL_MANAGED_BY.into(), FIELD_MANAGER.into());
+        labels
+    }
+
+    pub(crate) fn objects(&self, cfg: &ManifestConfig) -> [Object; 2] {
+        let labels = self.labels();
+        let meta = || ObjectMeta {
+            name: Some(self.name.to_string()),
+            namespace: Some(cfg.namespace.clone()),
+            labels: Some(labels.clone()),
+            annotations: Some(self.annotations.clone()),
+            ..Default::default()
+        };
+        let port = |name: &str, number: i32| ContainerPort {
+            name: Some(name.into()),
+            container_port: number,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        };
+        let service_port = |name: &str, number: i32, to: i32| ServicePort {
+            name: Some(name.into()),
+            port: number,
+            target_port: Some(IntOrString::Int(to)),
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        };
+        let container = Container {
+            name: "preview".into(),
+            image: Some(self.image.to_string()),
+            image_pull_policy: Some("IfNotPresent".into()),
+            command: Some(vec!["adb-preview".into()]),
+            env: Some(vec![EnvVar {
+                name: TOKEN_DIGEST_ENV.into(),
+                value: Some(self.token_digest.to_string()),
+                ..Default::default()
+            }]),
+            ports: Some(vec![
+                port("http", PREVIEW_APP_PORT),
+                port("control", PREVIEW_CONTROL_PORT),
+            ]),
+            resources: Some(resource_requirements(self.resources)),
+            readiness_probe: Some(http_probe(PREVIEW_CONTROL_PORT, 0, 1)),
+            liveness_probe: Some(http_probe(PREVIEW_CONTROL_PORT, 10, 10)),
+            volume_mounts: Some(vec![mount("work", "/work"), mount("tmp", "/tmp")]),
+            security_context: Some(container_security(PREVIEW_UID)),
+            ..Default::default()
+        };
+        let deployment = Deployment {
+            metadata: meta(),
+            spec: Some(DeploymentSpec {
+                replicas: Some(1),
+                revision_history_limit: Some(0),
+                // Two copies of one preview would each hold different files.
+                strategy: Some(DeploymentStrategy {
+                    type_: Some("Recreate".into()),
+                    ..Default::default()
+                }),
+                selector: LabelSelector {
+                    match_labels: Some(pod_selector(self.kind, self.name)),
+                    ..Default::default()
+                },
+                template: PodTemplateSpec {
+                    metadata: Some(ObjectMeta {
+                        labels: Some(labels.clone()),
+                        ..Default::default()
+                    }),
+                    spec: Some(PodSpec {
+                        automount_service_account_token: Some(false),
+                        enable_service_links: Some(false),
+                        image_pull_secrets: cfg.pull_secrets(),
+                        security_context: Some(pod_security(PREVIEW_UID)),
+                        // The runner ends its children itself, and a preview holds nothing to save.
+                        termination_grace_period_seconds: Some(2),
+                        containers: vec![container],
+                        volumes: Some(vec![empty_dir("work", "1Gi"), empty_dir("tmp", "256Mi")]),
+                        ..Default::default()
+                    }),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let service = Service {
+            metadata: meta(),
+            spec: Some(ServiceSpec {
+                type_: Some("ClusterIP".into()),
+                selector: Some(pod_selector(self.kind, self.name)),
+                ports: Some(vec![
+                    service_port("http", SERVICE_PORT, PREVIEW_APP_PORT),
+                    service_port("control", PREVIEW_CONTROL_PORT, PREVIEW_CONTROL_PORT),
+                ]),
+                // The runner is reached while the pod is not ready yet.
+                publish_not_ready_addresses: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        [Object::Deployment(deployment), Object::Service(service)]
+    }
 }
 
 /// What is asked for must become safe object names and a host the gateway guards.
@@ -251,32 +283,69 @@ fn problem(cfg: &ManifestConfig, p: &DesiredPreview) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct RunnerReport {
-    seq: u64,
+pub(crate) struct RunnerReport {
+    pub seq: u64,
     #[serde(flatten)]
-    report: PreviewReport,
+    pub report: PreviewReport,
 }
 
-enum Answer {
+pub(crate) enum Answer {
     Report(Box<RunnerReport>),
     /// It has other files, or none since its pod started again.
     OtherCommit,
 }
 
-struct Runner<'a> {
-    http: &'a reqwest::Client,
-    base: String,
-    token: String,
+pub(crate) struct Runner<'a> {
+    pub http: &'a reqwest::Client,
+    pub base: String,
+    pub token: String,
+}
+
+/// Runners are in this cluster, so a proxy set for GitHub or the API is not for them.
+pub(crate) fn runner_http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .build()?)
 }
 
 impl Runner<'_> {
+    /// The digest a pod checks this runner's token against.
+    pub(crate) fn token_digest(&self) -> String {
+        hex::encode(Sha256::digest(self.token.as_bytes()))
+    }
+
+    /// Waits for the pod `name` to answer.
+    pub(crate) async fn wait_until_up(
+        &self,
+        cluster: &dyn Cluster,
+        kind: &str,
+        name: &str,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let mut looked = started;
+        while !self.is_up().await {
+            if started.elapsed() > START_LIMIT {
+                bail!("its pod did not start in {} seconds", START_LIMIT.as_secs());
+            }
+            if looked.elapsed() > Duration::from_secs(3) {
+                looked = Instant::now();
+                if let Some(why) = start_problem(cluster, kind, name).await? {
+                    bail!("its pod does not start: {why}");
+                }
+            }
+            tokio::time::sleep(START_POLL).await;
+        }
+        Ok(())
+    }
+
     async fn is_up(&self) -> bool {
         let get = self.http.get(format!("{}/healthz", self.base));
         let answer = get.timeout(Duration::from_secs(2)).send().await;
         answer.is_ok_and(|r| r.status().is_success())
     }
 
-    async fn apply(&self, source: &SourceSnapshot) -> Result<()> {
+    pub(crate) async fn apply(&self, source: &SourceSnapshot) -> Result<()> {
         let answer = self
             .http
             .post(format!("{}/v1/apply", self.base))
@@ -297,7 +366,7 @@ impl Runner<'_> {
         Ok(())
     }
 
-    async fn report(&self, commit: &str, seen: u64, wait: u64) -> Result<Answer> {
+    pub(crate) async fn report(&self, commit: &str, seen: u64, wait: u64) -> Result<Answer> {
         let (wait_text, seen_text) = (wait.to_string(), seen.to_string());
         let answer = self
             .http
@@ -325,6 +394,34 @@ impl Runner<'_> {
             bail!("the preview reported on another commit");
         }
         Ok(Answer::Report(Box::new(report)))
+    }
+
+    /// The pages built from `commit`, by path under the site's root.
+    pub(crate) async fn pages(&self, commit: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+        #[derive(Deserialize)]
+        struct Pages {
+            files: Vec<SourceFile>,
+        }
+        let answer = self
+            .http
+            .get(format!("{}/v1/pages", self.base))
+            .query(&[("commit", commit)])
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| anyhow!("fetch the built pages: {}", e.without_url()))?;
+        let status = answer.status();
+        let body = read_bounded(answer, MAX_PAGES_BYTES).await?;
+        if !status.is_success() {
+            bail!("the pod answered {status} for the built pages");
+        }
+        let pages: Pages = serde_json::from_slice(&body).context("read the built pages")?;
+        let decode = |f: SourceFile| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(&f.content_b64)?;
+            Ok((f.path, bytes))
+        };
+        pages.files.into_iter().map(decode).collect()
     }
 }
 
@@ -371,11 +468,7 @@ impl Previewer {
         if cfg.target != Target::Dev {
             bail!("previews run on the dev target only");
         }
-        // Runners are in this cluster, so a proxy set for GitHub or the API is not for them.
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(2))
-            .build()?;
+        let http = runner_http()?;
         Ok(Self {
             api,
             cluster,
@@ -470,7 +563,11 @@ impl Previewer {
 
     async fn remove_unwanted(&self, wanted: &HashSet<&str>) -> Result<()> {
         // The Deployment goes last, so that a removal cut short is found again.
-        for object in self.cluster.list(Kind::Deployment, &selector()).await? {
+        for object in self
+            .cluster
+            .list(Kind::Deployment, &kind_selector(PREVIEW_TARGET))
+            .await?
+        {
             let Some(app_id) = object.label(stamps::LABEL_APP_ID) else {
                 continue;
             };
@@ -517,14 +614,13 @@ impl Previewer {
 
     async fn try_show(&self, p: &DesiredPreview) -> Result<()> {
         let secret = read_token(&self.token_file).await?;
+        let name = preview_name(&p.app_id);
         let runner = Runner {
             http: &self.http,
-            base: self
-                .settings
-                .runner_url
-                .replace("{name}", &preview_name(&p.app_id)),
-            token: runner_token(&secret, &p.app_id)?,
+            base: self.settings.runner_url.replace("{name}", &name),
+            token: runner_token(&secret, &name)?,
         };
+        let up = || runner.wait_until_up(self.cluster.as_ref(), PREVIEW_TARGET, &name);
         if !p.needs_report {
             // Settled earlier. All there is to see to is a pod that lost its files.
             if let Ok(Answer::Report(_)) = runner.report(&p.commit, 0, 0).await {
@@ -535,11 +631,11 @@ impl Previewer {
             self.settings.images.get(&p.template).with_context(|| {
                 format!("previews of the template `{}` are not set up", p.template)
             })?;
-        let digest = hex::encode(Sha256::digest(runner.token.as_bytes()));
+        let digest = runner.token_digest();
         for object in build_objects(&self.cfg, &self.settings, p, image, &digest) {
             self.cluster.apply(&object).await?;
         }
-        self.wait_until_up(&runner, &p.app_id).await?;
+        up().await?;
 
         let (started, mut seen, mut sent) = (Instant::now(), 0, 0);
         while started.elapsed() < REPORT_LIMIT {
@@ -564,7 +660,7 @@ impl Previewer {
                 // The pod may have been stopped or moved; its next life starts without files.
                 Err(e) => {
                     tracing::warn!(app = %p.app_id, detail = %format!("{e:#}"), "no report");
-                    self.wait_until_up(&runner, &p.app_id).await?;
+                    up().await?;
                     seen = 0;
                 }
             }
@@ -574,41 +670,22 @@ impl Previewer {
             REPORT_LIMIT.as_secs()
         )
     }
-
-    async fn wait_until_up(&self, runner: &Runner<'_>, app_id: &str) -> Result<()> {
-        let started = Instant::now();
-        let mut looked = started;
-        while !runner.is_up().await {
-            if started.elapsed() > START_LIMIT {
-                bail!("its pod did not start in {} seconds", START_LIMIT.as_secs());
-            }
-            if looked.elapsed() > Duration::from_secs(3) {
-                looked = Instant::now();
-                if let Some(why) = self.start_problem(app_id).await? {
-                    bail!("its pod does not start: {why}");
-                }
-            }
-            tokio::time::sleep(START_POLL).await;
-        }
-        Ok(())
-    }
-
-    async fn start_problem(&self, app_id: &str) -> Result<Option<String>> {
-        let name = preview_name(app_id);
-        let Some(Object::Deployment(d)) = self.cluster.get(Kind::Deployment, &name).await? else {
-            return Ok(None);
-        };
-        let pods = self.cluster.pods(&pod_selector(app_id)).await?;
-        Ok(failure_reason(&d, &pods.iter().collect::<Vec<_>>()))
-    }
 }
 
-/// A token for one preview's runner only. Nothing about the deployer's own follows from it.
-fn runner_token(secret: &str, app_id: &str) -> Result<String> {
+async fn start_problem(cluster: &dyn Cluster, kind: &str, name: &str) -> Result<Option<String>> {
+    let Some(Object::Deployment(d)) = cluster.get(Kind::Deployment, name).await? else {
+        return Ok(None);
+    };
+    let pods = cluster.pods(&pod_selector(kind, name)).await?;
+    Ok(failure_reason(&d, &pods.iter().collect::<Vec<_>>()))
+}
+
+/// A token for one pod's runner only. Nothing about the deployer's own follows from it.
+pub(crate) fn runner_token(secret: &str, name: &str) -> Result<String> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
         .map_err(|_| anyhow!("the deployer's token cannot be used as a key"))?;
     mac.update(b"preview-runner:");
-    mac.update(app_id.as_bytes());
+    mac.update(name.as_bytes());
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
@@ -807,7 +884,7 @@ mod tests {
         let of_releases = managed_selector(Target::Dev);
         assert_ne!(
             of_releases[stamps::LABEL_TARGET],
-            selector()[stamps::LABEL_TARGET]
+            kind_selector(PREVIEW_TARGET)[stamps::LABEL_TARGET]
         );
         // `/` goes through the gateway's own rules, `/_adb/` to the API without them.
         let by_name = |name: &str| objects.iter().rfind(|o| o.name() == name).unwrap();
@@ -841,8 +918,11 @@ mod tests {
                 [(PreviewState::Building, false), (PreviewState::Ready, true)]
             );
             // Its own token, not the deployer's.
-            let own = runner_token("deployer-token", "a1b2").unwrap();
-            assert_ne!(own, runner_token("deployer-token", "a1b3").unwrap());
+            let own = runner_token("deployer-token", "app-a1b2-preview").unwrap();
+            assert_ne!(
+                own,
+                runner_token("deployer-token", "app-a1b3-preview").unwrap()
+            );
             assert!(w.tokens.iter().all(|t| *t == format!("Bearer {own}")));
         }
         assert_eq!(cluster.names(Kind::Deployment), ["app-a1b2-preview"]);

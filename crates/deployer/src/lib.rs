@@ -9,9 +9,11 @@ pub mod artifacts;
 pub mod cluster;
 pub mod config;
 pub mod converge;
+pub mod image;
 pub mod manifests;
 #[cfg(test)]
 mod memory;
+pub mod pod_build;
 pub mod preview;
 pub mod registry;
 pub mod runner;

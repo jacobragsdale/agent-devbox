@@ -28,7 +28,8 @@ use crate::apps::store::{op_kinds, AppRecord, NewOperation, OperationRecord};
 use crate::apps::web::{random_hex, random_lower_alnum, short_commit, short_digest};
 use crate::apps::{
     app_store_err, decode_json, ensure_active, ensure_no_restore_pending, ensure_owner_env_access,
-    error_from_json, refused, validate_request_id, OperationState, REASON_REQUEST_ID_REUSED,
+    error_from_json, refused, validate_request_id, Builds, OperationState, DEPLOYER_BUILD,
+    REASON_REQUEST_ID_REUSED,
 };
 use crate::auth::CallerIdentity;
 use crate::error::{ok_json, ApiError, ApiResult};
@@ -278,6 +279,20 @@ async fn start_build(state: &ApiState, repo_id: u64, record: ReleaseRecord) -> R
     if record.build != BuildStatus::Pending {
         return record;
     }
+    if state.app_settings.builds == Builds::Deployer {
+        // Nothing to dispatch: the dev deployer finds the release in its desired list.
+        let update = BuildUpdate {
+            status: Some(BuildStatus::Running),
+            run_id: Some(u64::from(record.number)),
+            run_attempt: Some(1),
+            artifact_name: Some(String::new()),
+            run_state: Some(BuildRunState::Succeeded),
+            pipeline_commit: Some(DEPLOYER_BUILD.into()),
+            message: Some(None),
+            ..BuildUpdate::default()
+        };
+        return record_build(state, record, update).await;
+    }
     let dispatch = BuildDispatch {
         release_id: record.release_id.clone(),
         app_id: record.app_id.clone(),
@@ -301,10 +316,18 @@ async fn start_build(state: &ApiState, repo_id: u64, record: ReleaseRecord) -> R
             }
         }
     };
+    record_build(state, record, update).await
+}
+
+async fn record_build(
+    state: &ApiState,
+    record: ReleaseRecord,
+    update: BuildUpdate,
+) -> ReleaseRecord {
     match state.apps.update_build(&record.release_id, update).await {
         Ok(updated) => updated,
         Err(err) => {
-            tracing::warn!(release_id = %record.release_id, error = %err, "could not record a build start");
+            tracing::warn!(release_id = %record.release_id, error = %err, "could not record a build");
             record
         }
     }
@@ -354,6 +377,9 @@ pub async fn track_build(state: &ApiState, repo_id: u64, record: ReleaseRecord) 
         BuildStatus::Dispatched | BuildStatus::Running => {}
         BuildStatus::Built | BuildStatus::Failed => return record,
     }
+    if record.build_pipeline_commit.as_deref() == Some(DEPLOYER_BUILD) {
+        return record; // The deployer reports it; there is no run to ask about.
+    }
     let run = match state.source.find_build(&record.release_id).await {
         Ok(Some(run)) => run,
         Ok(None) => return record,
@@ -386,13 +412,7 @@ pub async fn track_build(state: &ApiState, repo_id: u64, record: ReleaseRecord) 
         pipeline_commit: Some(run.pipeline_commit.clone()),
         message,
     };
-    match state.apps.update_build(&record.release_id, update).await {
-        Ok(updated) => updated,
-        Err(err) => {
-            tracing::warn!(release_id = %record.release_id, error = %err, "could not record a build run");
-            record
-        }
-    }
+    record_build(state, record, update).await
 }
 
 async fn tracked_releases(

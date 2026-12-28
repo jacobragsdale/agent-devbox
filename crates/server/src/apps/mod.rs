@@ -64,7 +64,22 @@ pub struct AppSettings {
     /// Secret the gateway proxy sends on every authorization request. `None`: refused
     /// unless `--dev-auth`.
     pub gateway_secret: Option<secrets::SecretSource>,
+    /// Who builds a release.
+    pub builds: Builds,
 }
+
+/// Who turns a release's commit into checked output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Builds {
+    /// The source host's pipeline: one GitHub Actions run, or the lab's build command.
+    #[default]
+    Pipeline,
+    /// The dev deployer, in a new sandboxed pod for each release.
+    Deployer,
+}
+
+/// Stands in for the pipeline commit in the evidence of a release the deployer built.
+pub const DEPLOYER_BUILD: &str = "deployer";
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -78,6 +93,7 @@ impl Default for AppSettings {
             deployer_token_dev: None,
             deployer_token_prod: None,
             gateway_secret: None,
+            builds: Builds::default(),
         }
     }
 }

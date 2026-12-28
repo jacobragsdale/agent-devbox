@@ -78,7 +78,12 @@ pub struct Fetched {
 pub trait ArtifactSource: Send + Sync {
     /// Makes `image.tar` and `evidence.json` of `build` available. `scratch` is an empty
     /// directory that the caller deletes afterwards.
-    async fn fetch(&self, build: &BuildRef, scratch: &Path) -> Result<Fetched, ImportError>;
+    async fn fetch(
+        &self,
+        desired: &DesiredDeployment,
+        build: &BuildRef,
+        scratch: &Path,
+    ) -> Result<Fetched, ImportError>;
 }
 
 /// Quoted, single-line and bounded, for messages that echo untrusted values.
@@ -225,7 +230,12 @@ impl GitHubArtifacts {
 
 #[async_trait]
 impl ArtifactSource for GitHubArtifacts {
-    async fn fetch(&self, build: &BuildRef, scratch: &Path) -> Result<Fetched, ImportError> {
+    async fn fetch(
+        &self,
+        _desired: &DesiredDeployment,
+        build: &BuildRef,
+        scratch: &Path,
+    ) -> Result<Fetched, ImportError> {
         let token = crate::api::read_token(&self.token_file)
             .await
             .context("--github-token-file")?;
@@ -383,7 +393,12 @@ fn regular_file(path: &Path, max: u64) -> Result<(), ImportError> {
 
 #[async_trait]
 impl ArtifactSource for DirArtifacts {
-    async fn fetch(&self, build: &BuildRef, _scratch: &Path) -> Result<Fetched, ImportError> {
+    async fn fetch(
+        &self,
+        _desired: &DesiredDeployment,
+        build: &BuildRef,
+        _scratch: &Path,
+    ) -> Result<Fetched, ImportError> {
         if !is_release_id(&build.release_id) {
             return Err(rejected("release_id cannot name an artifact directory"));
         }
@@ -522,7 +537,7 @@ async fn verify_and_push(
         .prefix("import-")
         .tempdir_in(work_dir)
         .context("create import scratch directory")?;
-    let fetched = source.fetch(build, scratch.path()).await?;
+    let fetched = source.fetch(desired, build, scratch.path()).await?;
 
     let raw = std::fs::read(&fetched.evidence_json).context("read evidence.json")?;
     let evidence: BuildEvidence = serde_json::from_slice(&raw)

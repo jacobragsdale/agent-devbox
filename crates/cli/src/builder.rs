@@ -17,7 +17,7 @@ use agent_devbox_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::apps::{confirmation_lines, scope_words, short};
+use crate::apps::{confirmation_lines, minute, scope_words, short};
 use crate::args::AppArg;
 use crate::commands::Ctx;
 use crate::error::{CliError, CliResult};
@@ -188,13 +188,18 @@ async fn only_env(ctx: &Ctx<'_>) -> CliResult<String> {
     let envs = ctx.client.env_list().await?.envs;
     let mut allowed = Vec::new();
     let mut denied = Vec::new();
+    let mut unknown = None;
     for env in &envs {
-        let check = ctx.client.env_check(&env.id).await?;
-        if check.allowed {
-            allowed.push(env);
-        } else {
-            denied.push(check);
+        // One that cannot be checked, such as one whose directory is not connected, must not
+        // keep a person out of the others.
+        match ctx.client.env_check(&env.id).await {
+            Ok(check) if check.allowed => allowed.push(env),
+            Ok(check) => denied.push(check),
+            Err(e) => unknown = Some(e),
         }
+    }
+    if let (true, Some(e)) = (allowed.is_empty(), unknown) {
+        return Err(e);
     }
     match (allowed.as_slice(), denied.as_slice()) {
         ([one], _) => Ok(one.id.clone()),
@@ -615,7 +620,9 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
         .map(|s| s.rejected.clone())
         .unwrap_or_default();
     let mut lines = vec![match saved.as_ref().map(|s| s.status) {
-        None | Some(SaveStatus::Unchanged) => "Nothing changed since the last push.".to_string(),
+        None | Some(SaveStatus::Unchanged) => {
+            "No file changed, so nothing new was saved.".to_string()
+        }
         Some(_) => format!("Saved. {}", say_paths(&changes)),
     }];
     for r in &rejected {
@@ -1120,7 +1127,7 @@ pub async fn viewers(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
     for g in &l.grants {
         let until = g
             .expires_at
-            .map(|at| format!(" until {}", at.format("%Y-%m-%d %H:%M UTC")))
+            .map(|at| format!(" until {}", minute(&at)))
             .unwrap_or_default();
         lines.push(format!(
             "{} can open {}{until}",

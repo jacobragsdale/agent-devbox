@@ -85,6 +85,7 @@ pub async fn build_router_and_tasks(
             deployer_token_dev: secret_file(&apps_args.deployer_token_dev_file),
             deployer_token_prod: secret_file(&apps_args.deployer_token_prod_file),
             gateway_secret: secret_file(&apps_args.gateway_secret_file),
+            builds: apps_args.builds,
         },
     };
     let maintenance = apps::maintenance::spawn(

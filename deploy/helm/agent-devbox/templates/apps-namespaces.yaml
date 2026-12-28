@@ -77,8 +77,8 @@ spec:
 {{- if and (eq $target "dev") $d.preview.images }}
 {{- $gatewayLabel := splitn "=" 2 (required "apps.gateway.podLabel must be key=value selecting only the proxy pods: without it every pod in the gateway namespace could reach app pods directly" $.Values.apps.gateway.podLabel) }}
 ---
-# Previews (docs/apps.md, "Preview"): the gateway reaches the app, the deployer reaches the
-# runner that takes its files, and nothing goes out.
+# Previews and build pods (docs/apps.md, "Preview"): the deployer reaches the runner that
+# takes the files, the gateway reaches the app, and nothing goes out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -89,8 +89,8 @@ metadata:
     app.kubernetes.io/component: apps
 spec:
   podSelector:
-    matchLabels:
-      agent-devbox.io/target: preview
+    matchExpressions:
+      - {key: agent-devbox.io/target, operator: In, values: [preview, build]}
   policyTypes:
     - Ingress
     - Egress

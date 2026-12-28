@@ -363,7 +363,7 @@ async fn create_change_and_push() {
     assert_eq!(lab.saved("backend/data.py"), "A = 9\n");
     assert_eq!(lab.read("tracker/.adb/screenshot.png"), "PNG");
     let again = lab.done("tracker", &["push"]).await;
-    assert!(again.contains("Nothing changed"), "{again}");
+    assert!(again.contains("No file changed"), "{again}");
     assert_eq!(lab.versions(), 2);
 
     let inside = lab

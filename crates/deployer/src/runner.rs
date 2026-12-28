@@ -21,6 +21,7 @@ use crate::cluster::KubeCluster;
 use crate::config::{ArtifactSettings, Settings};
 use crate::converge::{ConvergeReport, Converger};
 use crate::manifests::release_name;
+use crate::pod_build::PodBuilds;
 use crate::preview::Previewer;
 use crate::registry::{tail, SkopeoRegistry};
 
@@ -255,6 +256,10 @@ async fn shutdown_signal() {
 }
 
 async fn build_deployer(settings: Settings) -> Result<Deployer> {
+    let (api_url, token_file) = (&settings.api_url, &settings.token_file);
+    let api = || ApiClient::new(api_url, token_file.clone(), settings.target);
+    let cluster = Arc::new(KubeCluster::try_default(&settings.namespace).await?);
+    let registry = Arc::new(SkopeoRegistry::new(settings.registry));
     let artifacts: Option<Arc<dyn ArtifactSource>> = match settings.artifacts {
         None => None,
         Some(ArtifactSettings::Dir { dir, max_bytes }) => {
@@ -268,25 +273,30 @@ async fn build_deployer(settings: Settings) -> Result<Deployer> {
         }) => Some(Arc::new(GitHubArtifacts::new(
             &api_url, token_file, pipeline, max_bytes,
         )?)),
-    };
-    let cluster = Arc::new(KubeCluster::try_default(&settings.namespace).await?);
-    let api = || {
-        ApiClient::new(
-            &settings.api_url,
-            settings.token_file.clone(),
-            settings.target,
-        )
+        Some(ArtifactSettings::Pod { runtime_images }) => Some(Arc::new(PodBuilds {
+            api: api()?,
+            cluster: cluster.clone(),
+            registry: registry.clone(),
+            cfg: settings.manifests.clone(),
+            settings: settings
+                .previews
+                .clone()
+                .context("--artifact-source pod needs --preview-image")?,
+            runtime_images,
+            token_file: token_file.clone(),
+            work_dir: settings.work_dir.clone(),
+        })),
     };
     let previews = settings.previews.map(|previews| {
-        let (cfg, token_file) = (settings.manifests.clone(), settings.token_file.clone());
-        Previewer::new(api()?, cluster.clone(), cfg, previews, token_file).map(Arc::new)
+        let cfg = settings.manifests.clone();
+        Previewer::new(api()?, cluster.clone(), cfg, previews, token_file.clone()).map(Arc::new)
     });
     Ok(Deployer {
         api: api()?,
         previews: previews.transpose()?,
         converger: Converger {
             cluster,
-            registry: Arc::new(SkopeoRegistry::new(settings.registry)),
+            registry,
             cfg: settings.manifests,
             max_removals: settings.max_removals_per_pass,
         },

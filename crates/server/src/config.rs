@@ -6,6 +6,7 @@ use agent_devbox_source::{GitHubConfig, SourceConfig};
 use clap::{Parser, ValueEnum};
 
 use crate::apps::web::normalize_host;
+use crate::apps::Builds;
 
 /// Where managed application source is stored and built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -65,6 +66,10 @@ pub struct AppArgs {
     pub github_content_app_id: Option<String>,
     #[arg(long, env = "ADB_GITHUB_CONTENT_KEY_PATH")]
     pub github_content_key_path: Option<PathBuf>,
+    /// Who builds releases: the source host's pipeline, or the dev deployer in a sandboxed
+    /// pod (`--artifact-source pod` there).
+    #[arg(long, env = "ADB_BUILDS", value_enum, default_value_t = Builds::Pipeline)]
+    pub builds: Builds,
     /// PORT: `owner/name` of the platform repository holding the one build workflow.
     #[arg(long, env = "ADB_PIPELINE_REPO")]
     pub pipeline_repo: Option<String>,

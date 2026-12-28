@@ -24,6 +24,9 @@ pub trait Registry: Send + Sync {
         release_number: u32,
     ) -> Result<String>;
 
+    /// Downloads the image `reference` into the new OCI layout directory `dir`.
+    async fn pull(&self, reference: &str, dir: &Path) -> Result<()>;
+
     /// Copies `<source>/<app_id>@<digest>` to `<registry>/<app_id>@<digest>` unchanged.
     async fn copy_by_digest(&self, app_id: &str, digest: &str) -> Result<()>;
 
@@ -74,6 +77,19 @@ impl SkopeoRegistry {
         args.push(format!("oci-archive:{archive}").into());
         let repository = image_repository(&self.settings.registry, app_id);
         args.push(format!("docker://{repository}:r{release_number}").into());
+        Ok(args)
+    }
+
+    /// The runtime image is read with the target registry's own credentials.
+    pub fn pull_args(&self, reference: &str, dir: &Path) -> Result<Vec<OsString>> {
+        let dir = dir
+            .to_str()
+            .filter(|p| !p.contains(':'))
+            .ok_or_else(|| anyhow!("image directory must be UTF-8 without ':'"))?;
+        let mut args = ["copy", "--retry-times", "2"].map(OsString::from).to_vec();
+        self.target_flags("--src-", &mut args);
+        args.push(format!("docker://{reference}").into());
+        args.push(format!("oci:{dir}").into());
         Ok(args)
     }
 
@@ -202,6 +218,14 @@ impl Registry for SkopeoRegistry {
             );
         }
         Ok(digest)
+    }
+
+    async fn pull(&self, reference: &str, dir: &Path) -> Result<()> {
+        let out = self.run(self.pull_args(reference, dir)?).await?;
+        if !out.success {
+            bail!("skopeo could not fetch {reference}: {}", out.stderr);
+        }
+        Ok(())
     }
 
     async fn copy_by_digest(&self, app_id: &str, digest: &str) -> Result<()> {

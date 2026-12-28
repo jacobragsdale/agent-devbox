@@ -41,6 +41,7 @@ pub mod app_routes {
     // Previews run on the dev target only, so these take the dev deployer's token.
     pub const DEPLOYER_PREVIEWS: &str = "/deployer/v1/dev/previews";
     pub const DEPLOYER_PREVIEW: &str = "/deployer/v1/dev/previews/{app_id}";
+    pub const DEPLOYER_RELEASE_SOURCE: &str = "/deployer/v1/dev/releases/{release_id}/source";
     pub const DEPLOYER_PREVIEW_SOURCE: &str = "/deployer/v1/dev/previews/{app_id}/source";
 
     // Forward-auth proxy. The proxy calls AUTHZ for every request to an app origin and
@@ -97,7 +98,9 @@ pub mod limits {
     pub const MAX_SAVE_FILE_BYTES: usize = 512 * 1024;
     pub const MAX_SAVE_TOTAL_BYTES: usize = 12 * 1024 * 1024;
     pub const REVIEW_TTL_HOURS: i64 = 72;
-    pub const CONFIRMATION_TTL_MINUTES: i64 = 15;
+    /// A day: the approver is another person, who gets the link by chat. A confirmation names
+    /// one release or one person, and a newer request replaces it.
+    pub const CONFIRMATION_TTL_MINUTES: i64 = 24 * 60;
     /// A preview nobody pushed to for this long stops. The next push starts it again.
     pub const PREVIEW_IDLE_HOURS: i64 = 4;
     /// Longest a preview request may wait for news before it answers with what is known.
@@ -850,7 +853,8 @@ pub struct BuildRef {
     pub release_id: String,
     pub run_id: u64,
     pub run_attempt: u32,
-    /// Workflow artifact holding `image.tar` (OCI archive) and `evidence.json`.
+    /// Workflow artifact holding `image.tar` (OCI archive) and `evidence.json`. Empty when
+    /// the dev deployer builds the release itself.
     pub artifact_name: String,
 }
 
@@ -862,6 +866,9 @@ pub struct DesiredDeployment {
     pub release_id: String,
     pub source_commit: String,
     pub repo_id: u64,
+    /// Names the images a release of this app is built with.
+    #[serde(default)]
+    pub template: String,
     pub template_version: String,
     /// Per-app, per-target revision. The deployer refuses to apply a revision lower than
     /// the one stamped on the live Deployment.

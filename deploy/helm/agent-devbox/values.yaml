@@ -107,6 +107,9 @@ apps:
       # PORT: GitHub App IDs. Their private keys come from apps.api.existingSecret.
       provisioningAppId: ""
       contentAppId: ""
+    # Who builds releases: pipeline (the source host's) or deployer. Empty follows
+    # apps.deployer.dev.artifactSource, which is right when both are in this release.
+    builds: ""
     pipeline:
       # PORT: owner/name of the platform repository with the one build workflow.
       repo: ""
@@ -262,8 +265,15 @@ apps:
       registryEgress:
         cidrs: ["10.40.10.0/24"]
         ports: [443]
-      # "", github (work: workflow artifacts) or dir (home lab: <dir>/<release_id>/).
+      # Who builds releases:
+      #   pod     this deployer, in a new sandboxed pod per release (needs preview.images)
+      #   github  a workflow in the platform repository; its artifacts are imported
+      #   dir     an outside program that writes <dir>/<release_id>/
+      # The API is told to wait for the deployer with pod, and starts the build otherwise.
       artifactSource: ""
+      # Runtime image of each template, for pod. A release is one small layer on it. Such as
+      #   dashboard: registry.contoso.internal/apps-dev/dashboard-runtime@sha256:...
+      runtimeImages: {}
       artifactDir:
         path: /var/lib/agent-devbox/artifacts
         # PersistentVolumeClaim holding the build outputs, mounted read-only. Required for dir.
