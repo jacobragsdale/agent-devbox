@@ -151,14 +151,14 @@ pub fn parse_env_id(id: &str) -> CliResult<(&str, &str)> {
         CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid environment id `{id}` (expected `<sbu>/<name>`)"),
-            "Run `agent-devbox env list` to see available environment IDs.",
+            "Leave out --env: `create` says which ones there are when it needs to know.",
         )
     })?;
     if !agent_devbox_protocol::is_valid_slug(sbu) || !agent_devbox_protocol::is_valid_slug(name) {
         return Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid environment id `{id}` (components must be lowercase slugs)"),
-            "Run `agent-devbox env list` to see available environment IDs.",
+            "Leave out --env: `create` says which ones there are when it needs to know.",
         ));
     }
     Ok((sbu, name))

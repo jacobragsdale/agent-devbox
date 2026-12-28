@@ -9,25 +9,6 @@ pub fn new_request_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
-fn is_token(s: &str, min: usize, max: usize, extra: &[u8]) -> bool {
-    (min..=max).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
-}
-
-/// Uses the caller's key when given (so a retry repeats the same operation), otherwise a new one.
-pub fn request_id_or_new(given: Option<String>) -> CliResult<String> {
-    match given {
-        None => Ok(new_request_id()),
-        Some(id) if is_token(&id, 8, 128, b"-_") => Ok(id),
-        Some(id) => Err(CliError::with_hint(
-            ErrorCode::InvalidInput,
-            format!("invalid request id `{id}`"),
-            "Use 8-128 letters, digits, `-` or `_`, or leave it out to generate one.",
-        )),
-    }
-}
-
 /// App IDs are 12 lowercase alphanumerics and slugs are lowercase words joined by `-`.
 /// Both end up as one URL path segment, so nothing else is accepted.
 pub fn validate_app_ref(app: &str) -> CliResult<()> {
@@ -43,7 +24,7 @@ pub fn validate_app_ref(app: &str) -> CliResult<()> {
         Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid app `{app}` (expected an app ID or slug)"),
-            "Run `agent-devbox app list` to see app IDs and slugs.",
+            "Run `agent-devbox list` to see the apps.",
         ))
     }
 }
@@ -55,19 +36,8 @@ pub fn validate_commit(commit: &str) -> CliResult<()> {
     } else {
         Err(CliError::with_hint(
             ErrorCode::InvalidInput,
-            format!("invalid commit `{commit}`"),
-            "Use a commit ID from `agent-devbox app history <app>`.",
-        ))
-    }
-}
-
-pub fn validate_confirmation_id(id: &str) -> CliResult<()> {
-    if is_token(id, 1, 128, b"-_") {
-        Ok(())
-    } else {
-        Err(CliError::new(
-            ErrorCode::InvalidInput,
-            format!("invalid confirmation id `{id}`"),
+            format!("invalid version `{commit}`"),
+            "Use a version from `agent-devbox history`.",
         ))
     }
 }
@@ -85,9 +55,4 @@ fn identifiers_reject_path_injection() {
     assert!(validate_commit("zzzzzzzz").is_err());
     assert_eq!(new_request_id().len(), 32);
     assert_ne!(new_request_id(), new_request_id());
-    assert!(request_id_or_new(Some("short".into())).is_err());
-    assert_eq!(
-        request_id_or_new(Some("retry-0001".into())).unwrap(),
-        "retry-0001"
-    );
 }

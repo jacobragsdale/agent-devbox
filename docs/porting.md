@@ -20,7 +20,7 @@ The design is in [apps.md](apps.md). Operator steps are in [apps-operations.md](
 | 8 | Management ingress | Does it accept large Kerberos `Negotiate` headers (16–32 KB)? | Tickets for people in many AD groups exceed default header limits. |
 | 9 | Network policy | Which CNI is deployed, and does it enforce `NetworkPolicy` for egress, the metadata address (`169.254.169.254`) included? | App pods get no egress. That rests on the CNI. |
 | 10 | Audience directory | Is the audience for app viewers resolved in AD or in Entra? | One directory decides who can view. The catalog can mix both for builders; grants cannot. |
-| 11 | Desktop | May builders run the signed `agent-devbox.exe` from their own agent (Cursor, GitHub Copilot, pi or OpenCode)? Which path may it run from, and does that path persist across logoff? | The CLI is the builder's only tool. It acts with the builder's own sign-in. |
+| 11 | Desktop | May builders run the signed `agent-devbox.exe` from their own agent (Cursor, GitHub Copilot, pi or OpenCode)? Which path may it run from, and does that path persist across logoff? Does Defender block programs that are new or rare (attack surface rule `01443614-cd74-433a-b99e-2ecdc07bfc25`)? | The CLI is the builder's only tool. It acts with the builder's own sign-in. That rule flagged the CLI in the lab, in audit mode. Where it blocks, each new version needs an exclusion or a wait, and a signature alone may not be enough. |
 | 12 | Backup | Where does the nightly control-plane dump go, who can read it and what are the recovery objectives? | PostgreSQL is the only record of grants and approvals. |
 
 ## 2. Values to replace
@@ -48,7 +48,7 @@ The design is in [apps.md](apps.md). Operator steps are in [apps-operations.md](
 
 ## 3. Try it on `winbox` first
 
-`winbox` (`ssh winbox`) shows how a tool behaves under Defender's attack surface rules and behind a TLS-inspecting HTTP/1.1 proxy. Check that `agent-devbox doctor` passes there. Tools behind that proxy need:
+`winbox` (`ssh winbox`) shows how a tool behaves under Defender's attack surface rules and behind a TLS-inspecting HTTP/1.1 proxy. Check that `agent-devbox doctor` passes there. The CLI needs no setting of its own: it reads the Windows certificate store, `HTTPS_PROXY` and `NO_PROXY`. `NO_PROXY` must name the API's address if the proxy does not pass it on. Other tools behind that proxy need:
 
 - `git` on Windows: `http.sslBackend=schannel`
 - `uv`: `UV_SYSTEM_CERTS=1`
@@ -58,7 +58,7 @@ Check trust in both directions. The desktop must trust the inspection CA, and th
 
 ## 4. Verify on the real services
 
-The [test report](apps-report.md) lists what ran in the lab. None of these ran against real GitHub, AKS, ACR, AD or Entra through this code. Each is marked `PORT: verify` in the code where it applies.
+The [test report](apps-report.md) lists what ran in the lab. None of these ran against real GitHub, AKS, ACR, Entra or a corporate AD through this code. Each is marked `PORT: verify` in the code where it applies.
 
 - **GitHub REST.** The `/repositories/{id}/...` alias, the `organization_custom_properties` permission key, the repository-creation permission for an App, the property search syntax, nested paths in one create-tree call, the workflow dispatch body, and that a commit created with explicit author and committer is unsigned and reproducible. Also: the property search works with `organization_custom_properties: read` alone, `metadata: read` alone reads a private repository and its property values, the format of a run's `path` (with or without an `@ref` suffix), and what `head_branch` holds for a run dispatched on a tag.
 - **GitHub plan.** Custom properties and disabling Actions per repository on the plan in use. No branch ruleset, required reviewer, environment approval or attestation is needed.
@@ -68,5 +68,5 @@ The [test report](apps-report.md) lists what ran in the lab. None of these ran a
 - **Previews and pod builds.** The admission policy accepts the preview pod and refuses anything else on work's Kubernetes version. The dev deployer reaches a runner's port and nobody else does: from another app's pod and from the gateway, a request to port 9000 must time out. The `dev` image starts under work's pod security, runtime class and image policy, Chromium included. Measure the first preview on a node that has not pulled the image, and set the dev quota for the number of people who edit at once.
 - **Waiting requests.** The CLI and the dev deployer each hold a request to the API open for up to 20 seconds. Confirm that no proxy or ingress between them cuts it sooner or buffers the answer.
 - **Gateway.** The forward-auth contract on work's Traefik, including the 60-second cut, and across clusters that `X-Forwarded-Host` reaches the API.
-- **Directory.** AD over LDAPS with the Kerberos service principal and a disabled account, and Entra group resolution.
-- **Desktop.** The signed CLI on the corporate VDI: AppLocker or WDAC, EDR, Windows sign-in through the proxy, and whether its state folder persists across logoff.
+- **Directory.** Sign-in from Windows, nested groups and a disabled account work against a Samba domain over LDAP with the Kerberos service principal. Repeat them against the corporate AD over LDAPS, with someone who is in several hundred groups. Entra group resolution never ran.
+- **Desktop.** One whole app, made by a builder's own agent (the lab stopped at the agent finding the skill, because its model needs a sign-in). The signed CLI on the corporate VDI: AppLocker or WDAC, EDR, Windows sign-in through the proxy, and whether its state folder persists across logoff.

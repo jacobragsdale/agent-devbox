@@ -868,7 +868,7 @@ S = {}
 
 
 def release_view(lab, number):
-    return lab.cli_ok(BOB, "deploy", "status", SLUG, "--release", str(number))
+    return lab.ask(BOB, "GET", f"apps/{SLUG}/releases/{number}")
 
 
 def wait_view(lab, number, pred, what, timeout=900):
@@ -886,7 +886,7 @@ def build_release(cl, c, number, text):
     lab = cl.lab
     saved = E.save_change(lab, SLUG, text, f"release {number}")
     t0 = time.monotonic()
-    requested = lab.cli_ok(BOB, "deploy", "dev", SLUG)
+    requested = lab.ask(BOB, "POST", f"apps/{SLUG}/releases")
     expect(requested.get("number") == number, f"deploy dev returned {requested}")
     view = wait_view(lab, number, lambda v: v["build"] == "built" and v["dev"]["observed"] == "serving",
                      f"release {number} built, imported and serving on dev")
@@ -1210,7 +1210,7 @@ def p6_links(c, cl):
 
 def c4a_promote(c, cl):
     lab, app, r1 = cl.lab, S["app"], S["r1"]
-    asked = lab.cli_ok(BOB, "release", "request", SLUG, "1")
+    asked = lab.ask(BOB, "POST", f"apps/{SLUG}/releases/1/promote")
     t0 = time.monotonic()
     lab.decide_all(asked)
     view = wait_view(lab, 1, lambda v: v["prod"]["observed"] == "serving", "release 1 serving on prod", timeout=600)
@@ -1365,12 +1365,12 @@ def c3_containment(c, cl):
 def c5_revocation(c, cl):
     lab = cl.lab
     host = f"{SLUG}.{PROD_DOMAIN}"
-    change = lab.cli_ok(BOB, "access", "grant", SLUG, CAROL)
+    change = lab.access(SLUG, add=[CAROL])
     lab.decide_all(change["pending"])
     session, _ = cl.proxy_sign_in(CAROL, host)
     st, _, _, b = cl.proxy(host, "/api/e2e-headers", cookie=session)
     expect(st == 200 and json.loads(b).get("x_adb_user") == CAROL, f"Carol could not view after the grant: {st}")
-    lab.cli_ok(BOB, "access", "revoke", SLUG, CAROL)
+    lab.access(SLUG, remove=[CAROL])
     t0 = time.monotonic()
     statuses = []
     while time.monotonic() - t0 < 60:
@@ -1420,7 +1420,7 @@ def c4c_rollback(c, cl):
     lab, app = cl.lab, S["app"]
     host = f"{SLUG}.{PROD_DOMAIN}"
     r2 = build_release(cl, c, 2, "\nCluster release two.\n")
-    lab.decide_all(lab.cli_ok(BOB, "release", "request", SLUG, "2"))
+    lab.decide_all(lab.ask(BOB, "POST", f"apps/{SLUG}/releases/2/promote"))
     wait_view(lab, 2, lambda v: v["prod"]["observed"] == "serving", "release 2 serving on prod", timeout=600)
 
     def backend():
@@ -1433,7 +1433,7 @@ def c4c_rollback(c, cl):
     c.note(f"release 2 live on prod: Ingress -> {backend()}; release 1 Deployment removed; main {main2[:12]} "
            f"(release 2 {r2['source_commit'][:12]}); prod objects {cl.managed('prod')}")
     expect(main2 == r2["source_commit"], "main did not move to release 2")
-    asked = lab.cli_ok(BOB, "release", "rollback", SLUG, "--to", "1")
+    asked = lab.ask(BOB, "POST", f"apps/{SLUG}/rollback", {"to": 1})
     t0 = time.monotonic()
     lab.decide_all(asked)
     view = wait_view(lab, 1, lambda v: v["prod"]["observed"] == "serving", "release 1 serving after the rollback", timeout=600)

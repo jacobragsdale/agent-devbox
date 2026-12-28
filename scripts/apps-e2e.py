@@ -672,6 +672,21 @@ class Lab:
         status, hdrs, raw = http(method, self.url + path, headers={"X-Dev-User": user, **(headers or {})}, body=body)
         return status, unwrap(raw), hdrs
 
+    def ask(self, user, method, path, body=None):
+        """What the API answers at `/api/v1/PATH`. A change gets a request ID of its own."""
+        if method == "POST":
+            body = {"request_id": secrets.token_hex(16), **(body or {})}
+        status, data, _ = self.api(user, method, f"/api/v1/{path}", body)
+        expect(status < 300, f"{method} {path} as {user} answered {status}: {data}")
+        return data
+
+    def access(self, slug, add=(), remove=(), review=None):
+        scope = {"target": "review", "release": review} if review else {"target": "prod"}
+        return self.ask(BOB, "POST", f"apps/{slug}/access", {"scope": scope, "add": list(add), "remove": list(remove)})
+
+    def confirmation(self, cid):
+        return self.ask(BOB, "GET", f"confirmations/{cid}")
+
     def psql(self, sql):
         return run(["docker", "exec", PG, "psql", "-U", "adb", "-d", "adb", "-tAc", sql]).stdout.strip()
 
@@ -859,8 +874,8 @@ STATE = {}
 
 
 def create_app(lab, name, slug):
-    data = lab.cli_ok(BOB, "app", "create", "--name", name, "--purpose", f"End-to-end check: {name}.",
-                      "--env", ENV_ID, "--slug", slug, "--template", "dashboard")
+    data = lab.ask(BOB, "POST", "apps", {"name": name, "purpose": f"End-to-end check: {name}.", "env_id": ENV_ID,
+                                         "slug": slug, "template": "dashboard"})
     expect(data["created"] and data["app"]["slug"] == slug, f"app create returned {data}")
     return data
 
@@ -929,8 +944,8 @@ def unique_line(text):
 
 def s1_create_edit_save(lab, c):
     slug = "e2e-edit"
-    ids = [e["id"] for e in lab.cli_ok(BOB, "env", "list")["envs"]]
-    checked = lab.cli_ok(BOB, "env", "check", ENV_ID)
+    ids = [e["id"] for e in lab.ask(BOB, "GET", "envs")["envs"]]
+    checked = lab.ask(BOB, "GET", f"envs/{ENV_ID}/check")
     c.note(f"env list: {ids}; env check {ENV_ID}: allowed {checked.get('allowed')}")
     expect(ENV_ID in ids and checked.get("allowed") is True, f"env list/check: {ids} {checked}")
     created = create_app(lab, "Bond desk", slug)
@@ -1050,7 +1065,7 @@ def s3_crash_between_ref_and_db(lab, c):
            f"retry: {status} {out}, branch {after}, commits {count}->{n}, db {db}")
 
     request, count, moved = crash_save("\nCrash check two.\n")
-    view = lab.cli_ok(BOB, "app", "status", slug)
+    view = lab.ask(BOB, "GET", f"apps/{slug}")
     after, n, db = now()
     c.note(f"status alone: draft {view['draft']['commit'][:12]}; commits {count} -> {n}; DB {db[:12]}")
     expect(view["draft"]["commit"] == moved == after == db and n == count + 1,
@@ -1089,7 +1104,7 @@ def save_change(lab, slug, text, message):
 
 
 def release_view(lab, slug, number):
-    return lab.cli_ok(BOB, "deploy", "status", slug, "--release", str(number))
+    return lab.ask(BOB, "GET", f"apps/{slug}/releases/{number}")
 
 
 def forged_builds(lab, c, slug, number):
@@ -1125,7 +1140,7 @@ def forged_builds(lab, c, slug, number):
 def build_and_review(lab, c, slug, text, number, forge=False):
     saved = save_change(lab, slug, text, f"release {number}")
     started = time.monotonic()
-    dev = lab.cli_ok(BOB, "deploy", "dev", slug)
+    dev = lab.ask(BOB, "POST", f"apps/{slug}/releases")
     expect(dev.get("number") == number, f"deploy dev returned {dev}")
     requested_rev = dev["dev"]["revision"]
     if forge:
@@ -1174,7 +1189,7 @@ def portal_refusals(lab, c, url):
     ]
     for label, user, headers, want in cases:
         status, _, raw = lab.portal_post(user, local, cookie, token, headers=headers)
-        state = lab.cli_ok(BOB, "confirm", "status", cid)["state"]
+        state = lab.confirmation(cid)["state"]
         c.note(f"portal POST with {label}: HTTP {status}; confirmation {state}")
         expect(status == want and state == "pending", f"portal POST with {label}: {status} {raw[:200]!r}")
     status, _, _ = http("GET", local, headers=bearer)
@@ -1221,20 +1236,20 @@ def s5_release(lab, c):
     r1 = build_and_review(lab, c, "e2e-release", "\nRelease one.\n", 1, forge=True)
     check_build_env(lab, c, r1["release_id"])
 
-    asked = lab.cli_ok(BOB, "release", "request", "e2e-release", "1")
+    asked = lab.ask(BOB, "POST", "apps/e2e-release/releases/1/promote")
     conf = asked["confirmation"]
-    pending = lab.cli_ok(BOB, "confirm", "status", conf["id"])
+    pending = lab.confirmation(conf["id"])
     c.note(f"release request 1: confirmation {conf['id']} ({conf['kind']}, {conf['required_role']}) state {pending['state']}; "
            f"also required {[a['required_role'] for a in asked.get('also_required', [])]}")
     expect(pending["state"] == "pending", f"confirm status: {pending}")
     s_api, _, _ = lab.api(BOB, "POST", f"/api/v1/confirmations/{conf['id']}", body={"decision": "confirm"})
     s_json, _, _ = lab.api(BOB, "POST", f"/portal/confirm/{conf['id']}", body={"decision": "confirm"}, headers=BROWSER_POST)
-    still = lab.cli_ok(BOB, "confirm", "status", conf["id"])["state"]
+    still = lab.confirmation(conf["id"])["state"]
     c.note(f"JSON POST to the confirmation API: {s_api}; JSON POST to the portal page: {s_json}; state {still}")
     expect(s_api >= 400 and s_json >= 400 and still == "pending", "a JSON route changed the confirmation")
     portal_refusals(lab, c, conf["url"])
     lab.decide_all(asked)
-    done = lab.cli_ok(BOB, "confirm", "status", conf["id"])
+    done = lab.confirmation(conf["id"])
     expect(done["state"] == "confirmed" and done.get("decided_by_upn") == BOB, f"after the portal: {done}")
     entries = prod_entries(lab, app["id"])
     c.note(f"portal confirm by owner: {done['state']}; prod desired {[(d['release_number'], d['state'], d['revision']) for d in entries]}")
@@ -1249,7 +1264,7 @@ def s5_release(lab, c):
     expect(main == r1["source_commit"], f"main {main} != release 1 commit {r1['source_commit']}")
 
     r2 = build_and_review(lab, c, "e2e-release", "\nRelease two.\n", 2)
-    code, out = lab.cli(BOB, "release", "rollback", "e2e-release", "--to", "2")
+    code, out = lab.cli(BOB, "rollback", "e2e-release", "--to", "2")
     main_now = lab.git(repo, "rev-parse", "main").stdout.strip()
     message = ((out or {}).get("error") or {}).get("message", "")
     c.note(f"rollback to release 2 (built, reviewed, never promoted): exit {code} {message[:100]!r}; main {main_now[:12]}")
@@ -1257,7 +1272,7 @@ def s5_release(lab, c):
            f"a rollback to a never-promoted release: exit {code} {out}")
     expect(not any(d["release_number"] == 2 for d in prod_entries(lab, app["id"])), "the refused rollback reached prod desired")
 
-    asked = lab.cli_ok(BOB, "release", "request", "e2e-release", "2")
+    asked = lab.ask(BOB, "POST", "apps/e2e-release/releases/2/promote")
     lab.decide_all(asked)
     lab.deploy_until("prod", lambda: release_view(lab, "e2e-release", 2)["prod"]["observed"] == "serving", "release 2 serving in prod")
     p2 = release_view(lab, "e2e-release", 2)["prod"]["revision"]
@@ -1265,7 +1280,7 @@ def s5_release(lab, c):
     c.note(f"release 2 promoted: prod revision {p1} -> {p2}; main {main[:12]}")
     expect(main == r2["source_commit"] and p2 > p1, "main did not fast-forward to release 2 at a new revision")
 
-    asked = lab.cli_ok(BOB, "release", "rollback", "e2e-release", "--to", "1")
+    asked = lab.ask(BOB, "POST", "apps/e2e-release/rollback", {"to": 1})
     expect(asked["confirmation"]["kind"] == "rollback", f"rollback returned {asked}")
     lab.decide_all(asked)
     entries = prod_entries(lab, app["id"])
@@ -1310,11 +1325,11 @@ def s5_release(lab, c):
 def s6_viewing(lab, c):
     app = STATE["s5_app"]
     host = f"{app['slug']}.{PROD_DOMAIN}"
-    change = lab.cli_ok(BOB, "access", "grant", "e2e-release", CAROL)
+    change = lab.access("e2e-release", add=[CAROL])
     pending = change["pending"]
     roles = [pending["confirmation"]["required_role"]] + [a["required_role"] for a in pending.get("also_required", [])]
     lab.decide_all(pending)
-    grants = lab.cli_ok(BOB, "access", "list", "e2e-release")["grants"]
+    grants = lab.ask(BOB, "GET", "apps/e2e-release/access")["grants"]
     c.note(f"access grant {CAROL}: confirmations by {roles}; grants now {[g['display_name'] for g in grants]}")
     expect(any(g["principal_id"].endswith("c0c1") for g in grants), "the grant is not listed after both confirmations")
 
@@ -1380,7 +1395,7 @@ def s6_viewing(lab, c):
     c.note(f"authz as a non-viewer (admin, approver): {status}")
     expect(status == 403, f"non-viewer got {status}")
 
-    lab.cli_ok(BOB, "access", "revoke", "e2e-release", CAROL)
+    lab.access("e2e-release", remove=[CAROL])
     status = lab.gateway(host, cookie=carol)[0]
     c.note(f"authz after access revoke: {status}")
     expect(status == 403, f"revoked viewer got {status}")
@@ -1407,7 +1422,7 @@ def s6_viewing(lab, c):
 
 
 def promote(lab, slug, number):
-    lab.decide_all(lab.cli_ok(BOB, "release", "request", slug, str(number)))
+    lab.decide_all(lab.ask(BOB, "POST", f"apps/{slug}/releases/{number}/promote"))
     lab.deploy_until("prod", lambda: release_view(lab, slug, number)["prod"]["observed"] == "serving",
                      f"{slug} release {number} serving")
 
@@ -1426,10 +1441,10 @@ def s8_restore_reconcile(lab, c):
     promote(lab, "e2e-pause", 1)
     pause_host = f"e2e-pause.{PROD_DOMAIN}"
 
-    lab.decide_all(lab.cli_ok(BOB, "access", "grant", "e2e-release", CAROL)["pending"])
+    lab.decide_all(lab.access("e2e-release", add=[CAROL])["pending"])
     carol = lab.sign_in(CAROL, host)["cookie"]
     expect(lab.gateway(host, cookie=carol)[0] == 200, "the viewer is not allowed before the dump")
-    pending = lab.cli_ok(BOB, "release", "request", "e2e-release", "2")["confirmation"]
+    pending = lab.ask(BOB, "POST", "apps/e2e-release/releases/2/promote")["confirmation"]
     c.note(f"before the dump: e2e-pause live; grant for {CAROL} active; release 2 request {pending['id']} pending")
 
     uid = f"{os.getuid()}:{os.getgid()}"
@@ -1443,7 +1458,7 @@ def s8_restore_reconcile(lab, c):
 
     r3 = build_and_review(lab, c, "e2e-release", "\nRelease three, after the dump.\n", 3)
     promote(lab, "e2e-release", 3)
-    review = lab.cli_ok(BOB, "access", "grant", "e2e-release", CAROL, "--review", "3")
+    review = lab.access("e2e-release", add=[CAROL], review=3)
     lab.decide_all(review["pending"])
     lab.cli_ok(DANA, "admin", "pause", "e2e-pause", "--reason", "apps-e2e pause after the dump")
     lab.deploy_until("prod", lambda: release_view(lab, "e2e-pause", 1)["prod"]["observed"] == "stopped",
@@ -1468,7 +1483,7 @@ def s8_restore_reconcile(lab, c):
 
     owner = lab.sign_in(BOB, host)["cookie"]
     as_owner, as_viewer = lab.gateway(host, cookie=owner)[0], lab.gateway(host, cookie=carol)[0]
-    code, out = lab.cli(BOB, "release", "request", "e2e-release", "2")
+    code, out = lab.cli(BOB, "rollback", "e2e-release", "--to", "1")
     local = lab.url + pending["url"][len(PORTAL):]
     page_status, page_hdrs, page = http("GET", local, headers={"X-Dev-User": BOB})
     form = re.search(rb'name="csrf" value="([^"]+)"', page)
@@ -1477,7 +1492,7 @@ def s8_restore_reconcile(lab, c):
         portal_status = lab.portal_post(BOB, local, cookie, form.group(1).decode())[0]
     else:
         portal_status = f"page {page_status} without a decision form"
-    state = lab.cli_ok(BOB, "confirm", "status", pending["id"])["state"]
+    state = lab.confirmation(pending["id"])["state"]
     c.note(f"restore pending: owner authz {as_owner}, granted viewer authz {as_viewer}; release request: exit {code} "
            f"reason {reason_of(out)}; portal confirm of the dumped request: {portal_status}, state {state}")
     expect(as_owner == 200 and as_viewer == 403, "restore pending does not limit viewing to owners")
@@ -1502,7 +1517,7 @@ def s8_restore_reconcile(lab, c):
     c.note(f"e2e-pause after reconcile: state {row['app'].get('state')}")
     expect(row["app"].get("state") == "paused", f"the pause made after the dump did not survive: {row['app']}")
     expect(lab.gateway(pause_host, cookie=lab.sign_in(BOB, pause_host)["cookie"])[0] == 403, "the paused app still serves its owner")
-    state = lab.cli_ok(BOB, "confirm", "status", pending["id"])["state"]
+    state = lab.confirmation(pending["id"])["state"]
     after = lab.psql(f"select draft_commit from apps where id = '{app['id']}'")
     carol = lab.sign_in(CAROL, host)["cookie"]
     denied = lab.gateway(host, cookie=carol)[0]
@@ -1535,11 +1550,11 @@ def s10_real_build_script_offline(lab, c):
         create_app(lab, "Build check", "e2e-build")
         open_app(lab, "e2e-build")
         saved = save_change(lab, "e2e-build", "\nBuild check.\n", "build check")
-        dev = lab.cli_ok(BOB, "deploy", "dev", "e2e-build")
+        dev = lab.ask(BOB, "POST", "apps/e2e-build/releases")
         view = {}
 
         def finished():
-            view.update(lab.cli_ok(BOB, "deploy", "status", "e2e-build", "--release", "1"))
+            view.update(lab.ask(BOB, "GET", "apps/e2e-build/releases/1"))
             lab.deployers["dev"].run_pass()
             return view["build"] in ("failed", "built")
 

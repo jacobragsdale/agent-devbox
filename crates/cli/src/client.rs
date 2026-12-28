@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use agent_devbox_protocol::{
-    app_routes, routes, AccessCheckResponse, AccessListResponse, AccessScope, AdminAppListResponse,
-    AppHistoryResponse, AppListResponse, AppStatus, ConfirmationView, EnvCheckResponse,
-    EnvListResponse, Envelope, ErrorCode, PreviewRequest, PreviewScreenshot, PreviewView,
-    ReleaseListResponse, ReleaseView, SaveRequest, SaveResponse, SourceSnapshot, WhoamiResponse,
+    app_routes, routes, AccessListResponse, AdminAppListResponse, AppHistoryResponse,
+    AppListResponse, AppStatus, EnvCheckResponse, EnvListResponse, Envelope, ErrorCode,
+    PreviewRequest, PreviewScreenshot, PreviewView, ReleaseListResponse, ReleaseView, SaveRequest,
+    SaveResponse, SourceSnapshot, WhoamiResponse,
 };
 use base64::Engine as _;
 use reqwest::{header, Client, Method, RequestBuilder, StatusCode};
@@ -14,7 +14,7 @@ use url::{form_urlencoded, Url};
 
 use crate::config::{parse_base_url, parse_env_id, AuthMode};
 use crate::error::{CliError, CliResult};
-use crate::ids::{validate_app_ref, validate_confirmation_id};
+use crate::ids::validate_app_ref;
 
 const NO_BODY: Option<&()> = None;
 
@@ -268,19 +268,8 @@ impl ApiClient {
         self.get(&app_path(app_routes::APP, app)?).await
     }
 
-    pub async fn app_history(
-        &self,
-        app: &str,
-        limit: Option<u32>,
-    ) -> CliResult<AppHistoryResponse> {
-        let path = app_path(app_routes::APP_HISTORY, app)?;
-        match limit {
-            Some(n) => {
-                self.get(&with_query(&path, &[("limit", &n.to_string())]))
-                    .await
-            }
-            None => self.get(&path).await,
-        }
+    pub async fn app_history(&self, app: &str) -> CliResult<AppHistoryResponse> {
+        self.get(&app_path(app_routes::APP_HISTORY, app)?).await
     }
 
     /// What a builder's folder holds of a saved version (default: the newest).
@@ -335,56 +324,14 @@ impl ApiClient {
         self.get(&app_path(app_routes::APP_RELEASES, app)?).await
     }
 
-    /// Release `number`, or the newest one.
-    pub async fn release(&self, app: &str, number: Option<u32>) -> CliResult<ReleaseView> {
-        if let Some(n) = number {
-            let path = app_path(app_routes::APP_RELEASE, app)?;
-            return self.get(&fill(&path, &[("number", &n.to_string())])).await;
-        }
-        self.release_list(app)
-            .await?
-            .releases
-            .into_iter()
-            .max_by_key(|r| r.number)
-            .ok_or_else(|| {
-                CliError::with_hint(
-                    ErrorCode::NotFound,
-                    format!("`{app}` has no releases yet"),
-                    format!("Build the saved version for review: agent-devbox deploy dev {app}"),
-                )
-            })
+    pub async fn release(&self, app: &str, number: u32) -> CliResult<ReleaseView> {
+        let path = app_path(app_routes::APP_RELEASE, app)?;
+        self.get(&fill(&path, &[("number", &number.to_string())]))
+            .await
     }
 
     pub async fn access_list(&self, app: &str) -> CliResult<AccessListResponse> {
         self.get(&app_path(app_routes::APP_ACCESS, app)?).await
-    }
-
-    /// Whether `principal` can open production, or review release `review`.
-    pub async fn access_check(
-        &self,
-        app: &str,
-        principal: &str,
-        scope: AccessScope,
-    ) -> CliResult<AccessCheckResponse> {
-        let path = app_path(app_routes::APP_ACCESS_CHECK, app)?;
-        let path = match scope {
-            AccessScope::Prod => with_query(&path, &[("principal", principal), ("target", "prod")]),
-            AccessScope::Review { release } => with_query(
-                &path,
-                &[
-                    ("principal", principal),
-                    ("target", "review"),
-                    ("release", &release.to_string()),
-                ],
-            ),
-        };
-        self.get(&path).await
-    }
-
-    pub async fn confirmation(&self, id: &str) -> CliResult<ConfirmationView> {
-        validate_confirmation_id(id)?;
-        self.get(&fill(app_routes::CONFIRMATION, &[("id", id)]))
-            .await
     }
 
     pub async fn admin_apps(&self) -> CliResult<AdminAppListResponse> {

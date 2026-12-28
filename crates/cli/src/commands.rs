@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::args::{Cli, Command, EnvCommand};
+use crate::args::{Cli, Command};
 use crate::builder;
 use crate::client::ApiClient;
 use crate::config::{resolve_state_dir, AuthMode};
@@ -157,12 +157,6 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         Command::Restore { version, app } => builder::restore(&ctx, version, &app.into()).await,
         Command::Doctor => cmd_doctor(&ctx).await,
         Command::Whoami => cmd_whoami(&ctx).await,
-        Command::Env { command } => cmd_env(&ctx, command).await,
-        Command::App { command } => crate::apps::cmd_app(&ctx, command).await,
-        Command::Deploy { command } => crate::apps::cmd_deploy(&ctx, command).await,
-        Command::Release { command } => crate::apps::cmd_release(&ctx, command).await,
-        Command::Access { command } => crate::apps::cmd_access(&ctx, command).await,
-        Command::Confirm { command } => crate::apps::cmd_confirm(&ctx, command).await,
         Command::Admin { command } => crate::apps::cmd_admin(&ctx, command).await,
     };
     match result {
@@ -195,11 +189,6 @@ fn format_plain_error(err: &CliError) -> String {
     };
     if let Some(hint) = &err.hint {
         text.push_str(&format!("\nhint: {hint}"));
-    }
-    if let Some(id) = err.detail("request_id") {
-        text.push_str(&format!(
-            "\nrequest_id: {id} (add --request-id {id} to retry this same change)"
-        ));
     }
     text
 }
@@ -251,46 +240,6 @@ async fn cmd_whoami(ctx: &Ctx<'_>) -> CliResult<ExitCode> {
             if groups.is_empty() { "none" } else { &groups },
         )
     })
-}
-
-async fn cmd_env(ctx: &Ctx<'_>, command: EnvCommand) -> CliResult<ExitCode> {
-    match command {
-        EnvCommand::List => ctx.show(&ctx.client.env_list().await?, |l| {
-            if l.envs.is_empty() {
-                return "no environments available".to_string();
-            }
-            l.envs
-                .iter()
-                .map(|e| format!("{}  {}: {}", e.id, e.name, e.description))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }),
-        EnvCommand::Check { id } => {
-            let resp = ctx.client.env_check(&id).await?;
-            ctx.emit(&resp, |r| {
-                if r.allowed {
-                    format!("{}: allowed", r.env_id)
-                } else {
-                    let missing = r
-                        .missing_groups
-                        .iter()
-                        .map(|g| g.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!(
-                        "{}: denied\nmissing_groups: {}\nrequest_url: {}\ninstructions: {}",
-                        r.env_id, missing, r.request_url, r.request_instructions
-                    )
-                }
-            })?;
-            // Exit 3 (SetupOrAccess) on denial while still printing full JSON/text details.
-            Ok(if resp.allowed {
-                ExitCode::Ok
-            } else {
-                ExitCode::SetupOrAccess
-            })
-        }
-    }
 }
 
 #[test]

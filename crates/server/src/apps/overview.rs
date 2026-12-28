@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use agent_devbox_protocol::{
     AccessScope, AppState, AppStatus, AppSummary, ConfirmationState, ConfirmationView, DraftView,
-    ReleaseView, RequestedState, PROJECT_BRIEF_PATH,
+    ObservedState, ReleaseView, RequestedState, TargetState, PROJECT_BRIEF_PATH,
 };
 use chrono::{DateTime, Utc};
 
@@ -158,6 +158,28 @@ fn when(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
+/// Where a release that was asked for can be opened. What the deployer saw decides which
+/// words fit: an address that is asked for but not served yet answers 404.
+fn whereabouts(number: u32, at: &TargetState, up: &str, starting: &str, failed: &str) -> String {
+    let words = match at.observed {
+        ObservedState::Serving => up,
+        ObservedState::Failed => failed,
+        _ => starting,
+    };
+    let url = at.url.as_ref().map(|u| format!(" at {u}"));
+    let until = at.expires_at.map(|t| format!(" until {}", when(t)));
+    let why = (at.observed == ObservedState::Failed)
+        .then_some(at.message.as_ref())
+        .flatten()
+        .map(|m| format!(" ({m})"));
+    format!(
+        "Release {number} {words}{}{}{}.",
+        url.unwrap_or_default(),
+        until.unwrap_or_default(),
+        why.unwrap_or_default()
+    )
+}
+
 /// One plain summary and the single most useful next step.
 pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String) {
     let mut summary = vec![format!(
@@ -171,24 +193,26 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
             None => "An administrator paused it.".to_string(),
         });
     }
-    summary.push(match (&overview.live, &overview.prod_url) {
-        (Some(live), Some(url)) => format!("Release {} is live at {url}.", live.number),
-        (Some(live), None) => format!("Release {} is live.", live.number),
-        (None, _) => "It has not been released yet.".to_string(),
+    summary.push(match &overview.live {
+        Some(live) => {
+            let [up, starting, failed] = ["is live", "goes live in a moment", "could not go live"];
+            whereabouts(live.number, &live.prod, up, starting, failed)
+        }
+        None => "It has not been released yet.".to_string(),
     });
     for review in &overview.reviews {
-        let until = review
-            .dev
-            .expires_at
-            .map(|t| format!(" until {}", when(t)))
-            .unwrap_or_default();
-        summary.push(match &review.dev.url {
-            Some(url) => format!(
-                "Release {} is up for review at {url}{until}.",
-                review.number
-            ),
-            None => format!("Release {} is up for review{until}.", review.number),
-        });
+        let [up, starting, failed] = [
+            "is up for review",
+            "is being prepared for review",
+            "could not be put up for review",
+        ];
+        summary.push(whereabouts(
+            review.number,
+            &review.dev,
+            up,
+            starting,
+            failed,
+        ));
     }
     if overview.prod_viewers > 0 {
         summary.push(format!(
@@ -226,6 +250,8 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
             "Ask the person who must confirm to open {} and decide: {}",
             pending.url, pending.summary
         )
+    } else if is_starting(overview) {
+        "Run `agent-devbox status` again in a few seconds, and give out the link once it says that the release is up.".to_string()
     } else if overview.draft_ahead_of_latest_release {
         format!(
             "Ask what to change next. When the person is happy with it: `agent-devbox share <email> --app {slug}` shows it to someone, `agent-devbox publish {slug}` makes it live.",
@@ -235,6 +261,18 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
         "Ask what to change next.".to_string()
     };
     (summary.join(" "), next)
+}
+
+/// A confirmed release that nobody can open yet.
+fn is_starting(overview: &ReleaseOverview) -> bool {
+    let live = overview.live.iter().map(|r| &r.prod);
+    live.chain(overview.reviews.iter().map(|r| &r.dev))
+        .any(|t| {
+            matches!(
+                t.observed,
+                ObservedState::Unknown | ObservedState::Progressing
+            )
+        })
 }
 
 /// The status a fresh chat needs to resume an app. Finishes any save that a crash left
@@ -261,6 +299,33 @@ pub async fn build_app_status(state: &ApiState, app: AppRecord) -> Result<AppSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_live_only_once_it_was_seen_serving() {
+        let mut at = TargetState {
+            requested: RequestedState::Serve,
+            observed: ObservedState::Unknown,
+            revision: 1,
+            url: Some("https://x.apps.example.com/".into()),
+            expires_at: None,
+            observed_at: None,
+            message: None,
+        };
+        let say =
+            |at: &TargetState| whereabouts(2, at, "is live", "goes live", "could not go live");
+        assert_eq!(
+            say(&at),
+            "Release 2 goes live at https://x.apps.example.com/."
+        );
+        at.observed = ObservedState::Serving;
+        assert_eq!(
+            say(&at),
+            "Release 2 is live at https://x.apps.example.com/."
+        );
+        at.observed = ObservedState::Failed;
+        at.message = Some("no memory".into());
+        assert!(say(&at).ends_with(".com/ (no memory)."), "{}", say(&at));
+    }
 
     #[test]
     fn truncation_keeps_whole_characters() {

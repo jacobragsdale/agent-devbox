@@ -7,10 +7,10 @@
 use std::marker::PhantomData;
 
 use agent_devbox_protocol::{
-    app_routes, is_valid_app_slug, AccessChangeRequest, AccessChangeResponse, AccessScope,
-    AdminPauseRequest, AppCreateRequest, AppCreateResponse, AppRestoreRequest, AppRestoreResponse,
+    app_routes, AccessChangeRequest, AccessChangeResponse, AccessScope, AdminPauseRequest,
+    AppCreateRequest, AppCreateResponse, AppRestoreRequest, AppRestoreResponse,
     ConfirmationRequired, ErrorCode, ReconcileReport, ReleaseCreateRequest, ReleasePromoteRequest,
-    RollbackRequest, MAX_APP_SLUG_LEN,
+    ReleaseView, RollbackRequest,
 };
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::client::{app_path, fill, ApiClient};
 use crate::config::parse_env_id;
 use crate::error::{CliError, CliResult};
-use crate::ids::{request_id_or_new, validate_commit};
+use crate::ids::{new_request_id, validate_commit};
 
 /// One validated request that changes something, answered with a `T`.
 pub struct Change<T> {
@@ -87,67 +87,46 @@ pub fn app_create(
     name: String,
     purpose: String,
     env_id: String,
-    slug: Option<String>,
-    template: Option<String>,
-    request_id: Option<String>,
+    request_id: String,
 ) -> CliResult<Change<AppCreateResponse>> {
     non_empty("name", &name)?;
     non_empty("purpose", &purpose)?;
     parse_env_id(&env_id)?;
-    if let Some(slug) = slug.as_deref().filter(|s| !is_valid_app_slug(s)) {
-        return Err(invalid(format!(
-            "invalid slug `{slug}`: use up to {MAX_APP_SLUG_LEN} lowercase letters, digits and `-`"
-        )));
-    }
     let body = AppCreateRequest {
-        request_id: request_id_or_new(request_id)?,
+        request_id,
         name,
         purpose,
         env_id,
-        template,
-        slug,
+        template: None,
+        slug: None,
     };
     Ok(Change::post("app_create", app_routes::APPS.into(), body))
 }
 
-pub fn app_restore(
-    app: &str,
-    commit: String,
-    request_id: Option<String>,
-) -> CliResult<Change<AppRestoreResponse>> {
+pub fn app_restore(app: &str, commit: String) -> CliResult<Change<AppRestoreResponse>> {
     validate_commit(&commit)?;
     let body = AppRestoreRequest {
-        request_id: request_id_or_new(request_id)?,
+        request_id: new_request_id(),
         commit,
     };
     let path = app_path(app_routes::APP_RESTORE, app)?;
     Ok(Change::post("app_restore", path, body))
 }
 
-pub fn deploy_dev(
-    app: &str,
-    commit: Option<String>,
-    request_id: Option<String>,
-) -> CliResult<Change<Value>> {
-    if let Some(commit) = &commit {
-        validate_commit(commit)?;
-    }
+pub fn release_create(app: &str, commit: String) -> CliResult<Change<ReleaseView>> {
+    validate_commit(&commit)?;
     let body = ReleaseCreateRequest {
-        request_id: request_id_or_new(request_id)?,
-        commit,
+        request_id: new_request_id(),
+        commit: Some(commit),
     };
     let path = app_path(app_routes::APP_RELEASES, app)?;
-    Ok(Change::post("deploy_dev", path, body))
+    Ok(Change::post("release_create", path, body))
 }
 
 /// Never promotes by itself: the answer names the browser page where the owner confirms.
-pub fn release_request(
-    app: &str,
-    number: u32,
-    request_id: Option<String>,
-) -> CliResult<Change<ConfirmationRequired>> {
+pub fn release_request(app: &str, number: u32) -> CliResult<Change<ConfirmationRequired>> {
     let body = ReleasePromoteRequest {
-        request_id: request_id_or_new(request_id)?,
+        request_id: new_request_id(),
     };
     let path = app_path(app_routes::APP_RELEASE_PROMOTE, app)?;
     let path = fill(&path, &[("number", &number.to_string())]);
@@ -155,34 +134,22 @@ pub fn release_request(
 }
 
 /// Like [`release_request`], only a browser confirmation changes production.
-pub fn release_rollback(
-    app: &str,
-    to: Option<u32>,
-    request_id: Option<String>,
-) -> CliResult<Change<ConfirmationRequired>> {
+pub fn release_rollback(app: &str, to: Option<u32>) -> CliResult<Change<ConfirmationRequired>> {
     let body = RollbackRequest {
-        request_id: request_id_or_new(request_id)?,
+        request_id: new_request_id(),
         to,
     };
     let path = app_path(app_routes::APP_ROLLBACK, app)?;
     Ok(Change::post("release_rollback", path, body))
 }
 
-/// Production, or review release `review`.
-pub fn scope(review: Option<u32>) -> AccessScope {
-    match review {
-        Some(release) => AccessScope::Review { release },
-        None => AccessScope::Prod,
-    }
-}
-
-/// Grants (`grant`) or revokes viewers. Whoever is added gets in only after confirmation.
+/// Grants (`grant`) or revokes viewers of production, or of review release `review`.
+/// Whoever is added gets in only after confirmation.
 pub fn access_change(
     app: &str,
     grant: bool,
     principals: Vec<String>,
     review: Option<u32>,
-    request_id: Option<String>,
 ) -> CliResult<Change<AccessChangeResponse>> {
     for p in &principals {
         if p.trim().is_empty() || p.len() > 256 || p.chars().any(char::is_control) {
@@ -195,8 +162,11 @@ pub fn access_change(
         ("access_revoke", Vec::new(), principals)
     };
     let body = AccessChangeRequest {
-        request_id: request_id_or_new(request_id)?,
-        scope: scope(review),
+        request_id: new_request_id(),
+        scope: match review {
+            Some(release) => AccessScope::Review { release },
+            None => AccessScope::Prod,
+        },
         add,
         remove,
     };

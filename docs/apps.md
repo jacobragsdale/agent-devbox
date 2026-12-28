@@ -81,7 +81,7 @@ Each template version lists its frozen files (both lockfiles and both manifests)
 
 ## Preview
 
-The builder's agent has no Node, Python or server on its computer, so the service runs the app while it is being changed. `agent-devbox push` saves, then waits for the result: the link, a picture of the page and five checks (page build, types, page tests, API tests, page opens). A small change takes about four seconds.
+The builder's agent has no Node, Python or server on its computer, so the service runs the app while it is being changed. `agent-devbox push` saves, then waits for the result: the link, a picture of the page and five checks (page build, types, page tests, API tests, page opens). On the lab's cluster a small change takes about ten seconds and an app's first push about 45, most of that to start its pod.
 
 1. A save marks the app's preview as wanted. The API starts nothing itself.
 2. The dev deployer holds a long poll on the API and learns of it at once. It keeps **one pod per app**, from the template's development image, and sends the runner in it the files of the newest commit. The packages are already in the image, so a push builds only the app.

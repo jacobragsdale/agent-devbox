@@ -313,7 +313,7 @@ pub async fn create(ctx: &Ctx<'_>, req: Create) -> CliResult<ExitCode> {
         );
     }
     let request_id = create_request_id(ctx.state_dir, &key)?;
-    let change = ops::app_create(req.name, req.purpose, env, None, None, Some(request_id))?;
+    let change = ops::app_create(req.name, req.purpose, env, request_id)?;
     let made = change.send(ctx.client).await?;
     let _ = std::fs::remove_file(ctx.state_dir.join(PENDING_CREATE_FILE));
     let app = made.app;
@@ -877,7 +877,7 @@ pub async fn status(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
 
 pub async fn history(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
     let t = target(ctx, app).await?;
-    let h = ctx.client.app_history(&t.app, None).await?;
+    let h = ctx.client.app_history(&t.app).await?;
     let mut lines = vec!["Saved versions, newest first:".to_string()];
     for c in &h.checkpoints {
         let releases = match c.releases.as_slice() {
@@ -926,7 +926,7 @@ pub async fn restore(ctx: &Ctx<'_>, version: String, app: &AppArg) -> CliResult<
     let t = target(ctx, app).await?;
     let s = ctx.client.app_status(&t.app).await?;
     all_pushed(&s, t.folder.as_ref(), "restore")?;
-    let change = ops::app_restore(&t.app, version, None)?;
+    let change = ops::app_restore(&t.app, version)?;
     let Some(done) = ctx.send(&change).await? else {
         return Ok(ExitCode::Ok);
     };
@@ -996,17 +996,8 @@ async fn release_of_draft(ctx: &Ctx<'_>, s: &AppStatus) -> CliResult<ReleaseView
     if let Some(r) = same {
         return Ok(r.clone());
     }
-    let change = ops::deploy_dev(&s.app.id, Some(s.draft.commit.clone()), None)?;
-    let made = change.send(ctx.client).await?;
-    let number = crate::apps::release_number(&made)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| {
-            CliError::new(
-                ErrorCode::Internal,
-                "the server did not say which release it made",
-            )
-        })?;
-    ctx.client.release(&s.app.id, Some(number)).await
+    let change = ops::release_create(&s.app.id, s.draft.commit.clone())?;
+    change.send(ctx.client).await
 }
 
 /// Waits until people can open the review address of `r`, or it failed, or time is up.
@@ -1021,7 +1012,7 @@ async fn wait_until_up(ctx: &Ctx<'_>, r: ReleaseView) -> CliResult<ReleaseView> 
             return Ok(r);
         }
         tokio::time::sleep(RELEASE_POLL).await;
-        r = ctx.client.release(&r.app_id, Some(r.number)).await?;
+        r = ctx.client.release(&r.app_id, r.number).await?;
     }
 }
 
@@ -1059,7 +1050,7 @@ pub async fn share(ctx: &Ctx<'_>, req: Share) -> CliResult<ExitCode> {
             (Some(r.number), r.dev.url.clone())
         }
     };
-    let change = ops::access_change(&t.app, true, req.people.clone(), release, None)?;
+    let change = ops::access_change(&t.app, true, req.people.clone(), release)?;
     let answer = change.send(ctx.client).await?;
     let url = url.unwrap_or_default();
     let what = match release {
@@ -1082,7 +1073,7 @@ pub async fn share(ctx: &Ctx<'_>, req: Share) -> CliResult<ExitCode> {
     };
     let mut up = None;
     if let Some(number) = release {
-        let r = ctx.client.release(&t.app, Some(number)).await?;
+        let r = ctx.client.release(&t.app, number).await?;
         let r = wait_until_up(ctx, r).await?;
         lines.push(if is_up(&r) {
             format!("The copy is ready at {url}")
@@ -1120,7 +1111,7 @@ pub async fn unshare(ctx: &Ctx<'_>, people: Vec<String>, app: &AppArg) -> CliRes
     let mut answers = Vec::new();
     let mut removed = 0;
     for scope in scopes {
-        let change = ops::access_change(&t.app, false, people.clone(), scope, None)?;
+        let change = ops::access_change(&t.app, false, people.clone(), scope)?;
         let answer = change.send(ctx.client).await?;
         for g in &answer.removed {
             lines.push(format!(
@@ -1258,7 +1249,7 @@ pub async fn publish(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
         )?;
         return Ok(ExitCode::Timeout);
     }
-    let asked = ops::release_request(&t.app, r.number, None)?
+    let asked = ops::release_request(&t.app, r.number)?
         .send(ctx.client)
         .await?;
     let mut lines = vec![format!(
@@ -1289,7 +1280,7 @@ pub async fn publish(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
 
 pub async fn rollback(ctx: &Ctx<'_>, app: &AppArg, to: Option<u32>) -> CliResult<ExitCode> {
     let t = target(ctx, app).await?;
-    let change = ops::release_rollback(&t.app, to, None)?;
+    let change = ops::release_rollback(&t.app, to)?;
     let Some(asked) = ctx.send(&change).await? else {
         return Ok(ExitCode::Ok);
     };
