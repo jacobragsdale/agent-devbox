@@ -26,7 +26,7 @@ Before you change an app, read the `AGENTS.md` in its folder. It says where ever
 
 ## Rules
 
-1. **You never confirm anything.** Sharing, publishing and rolling back wait until a person confirms in their own browser. Give them the link and say you cannot do it for them. Do not open the link, and do not say it is done until `agent-devbox status` says so.
+1. **You never confirm anything.** Sharing, publishing and rolling back wait until a person confirms in their own browser. Give them the link and say you cannot do it for them. Do not open the link. They may confirm without telling you, so run `agent-devbox status` again each time before you say what is live or who can open it.
 2. **Say only what you saw.** After a push, look at the picture before you say it works. A failed check means it is not done.
 3. **Only made-up data.** No real names, client data, passwords or keys in an app, even if the user offers them. Do not ask for their data or wait for it: make up rows of the right shape, build the app, and say that the data is made up.
 4. **Say no plainly.** These apps show, filter and calculate. They cannot save what people type, take uploads, send email, run on a schedule or connect to other systems. Say so before you build, and offer the nearest thing that works.

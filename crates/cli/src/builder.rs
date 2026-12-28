@@ -1300,12 +1300,12 @@ pub async fn publish(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
         ));
     }
     lines.extend(confirmation_lines(&asked));
-    let mut next = "give the person the link and say you cannot confirm it for them. When they say it is done, run `agent-devbox status`".to_string();
+    let mut next = "give the person the link and say you cannot confirm it for them. They may do it without telling you, so run `agent-devbox status` before you next say what is live".to_string();
     // Whoever could open a review copy does not follow the app when it goes live.
     let list = ctx.client.access_list(&t.app).await?;
     if !someone_sees_the_live_app(&list) {
         lines.push("Once it is live, only the owner can open it. The review copy is a separate link, and the people it was shared with are not let into the live app by it.".into());
-        next.push_str(", then `agent-devbox share <email>` for each person who should use the live app: it asks for one more confirmation, and an approver's");
+        next.push_str(". Once it is live, run `agent-devbox share <email>` for each person who should use the live app: it asks for one more confirmation, and an approver's");
     }
     finish(
         ctx,
@@ -1325,7 +1325,7 @@ pub async fn rollback(ctx: &Ctx<'_>, app: &AppArg, to: Option<u32>) -> CliResult
     let mut lines =
         vec!["The published app has NOT changed yet. A person has to confirm it.".to_string()];
     lines.extend(confirmation_lines(&asked));
-    let next = "give the person the link and say you cannot confirm it for them. The newer version stays saved. When they say it is done, run `agent-devbox status`".to_string();
+    let next = "give the person the link and say you cannot confirm it for them. The newer version stays saved. They may do it without telling you, so run `agent-devbox status` before you next say what is live".to_string();
     finish(ctx, json!({ "confirm": asked }), lines, next)?;
     Ok(ExitCode::Ok)
 }
