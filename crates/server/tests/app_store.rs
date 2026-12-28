@@ -445,6 +445,65 @@ async fn release_store_conformance(apps: AppStore) {
         .await
         .is_err());
 
+    // --- builds -----------------------------------------------------------------------
+    let updated = apps
+        .update_build(
+            &rid1,
+            BuildUpdate {
+                status: Some(BuildStatus::Running),
+                run_id: Some(9001),
+                run_attempt: Some(1),
+                artifact_name: Some("image-x".into()),
+                url: Some("https://source.example.com/run/9001".into()),
+                run_state: Some(BuildRunState::Succeeded),
+                pipeline_commit: Some("e".repeat(40)),
+                message: Some(Some("running".into())),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.build_pipeline_commit, Some("e".repeat(40)));
+    assert_eq!(updated.build, BuildStatus::Running);
+    assert_eq!(updated.build_run_id, Some(9001));
+    assert_eq!(updated.build_run_attempt, Some(1));
+    assert_eq!(updated.build_artifact_name.as_deref(), Some("image-x"));
+    assert_eq!(updated.build_run_state, Some(BuildRunState::Succeeded));
+    assert_eq!(updated.build_message.as_deref(), Some("running"));
+    let cleared = apps
+        .update_build(
+            &rid1,
+            BuildUpdate {
+                message: Some(None),
+                ..BuildUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.build_message, None);
+    assert_eq!(cleared.build_run_id, Some(9001));
+    let built = apps
+        .record_built(&rid1, &digest(1), json!({ "run_id": 9001 }))
+        .await
+        .unwrap();
+    assert_eq!(built.build, BuildStatus::Built);
+    assert_eq!(built.image_digest.as_deref(), Some(digest(1).as_str()));
+    // A review becomes servable when its build lands, at a revision of its own.
+    assert!(built.dev.revision > r1.dev.revision, "{built:?}");
+    assert_eq!(
+        get_app(&apps, &app_id).await.dev_revision,
+        built.dev.revision
+    );
+    let r1_rev = built.dev.revision;
+    assert_eq!(
+        apps.record_built(&rid1, &digest(1), json!({}))
+            .await
+            .unwrap()
+            .dev
+            .revision,
+        r1_rev,
+        "recording the same build again takes no new revision"
+    );
+
     // Concurrent creates get distinct numbers.
     let mut ops = Vec::new();
     for i in 0..4 {
@@ -500,67 +559,6 @@ async fn release_store_conformance(apps: AppStore) {
     let all = apps.list_all_releases().await.unwrap();
     assert_eq!(all.iter().filter(|r| r.app_id == app_id).count(), 5);
 
-    // --- builds -----------------------------------------------------------------------
-    let updated = apps
-        .update_build(
-            &rid1,
-            BuildUpdate {
-                status: Some(BuildStatus::Running),
-                run_id: Some(9001),
-                run_attempt: Some(1),
-                artifact_name: Some("image-x".into()),
-                url: Some("https://source.example.com/run/9001".into()),
-                run_state: Some(BuildRunState::Succeeded),
-                pipeline_commit: Some("e".repeat(40)),
-                message: Some(Some("running".into())),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(updated.build_pipeline_commit, Some("e".repeat(40)));
-    assert_eq!(updated.build, BuildStatus::Running);
-    assert_eq!(updated.build_run_id, Some(9001));
-    assert_eq!(updated.build_run_attempt, Some(1));
-    assert_eq!(updated.build_artifact_name.as_deref(), Some("image-x"));
-    assert_eq!(updated.build_run_state, Some(BuildRunState::Succeeded));
-    assert_eq!(updated.build_message.as_deref(), Some("running"));
-    let cleared = apps
-        .update_build(
-            &rid1,
-            BuildUpdate {
-                message: Some(None),
-                ..BuildUpdate::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(cleared.build_message, None);
-    assert_eq!(cleared.build_run_id, Some(9001));
-    let r5 = release(&apps, &app_id, 5).await;
-    assert!(release(&apps, &app_id, 1).await.dev.revision < r5.dev.revision);
-    let built = apps
-        .record_built(&rid1, &digest(1), json!({ "run_id": 9001 }))
-        .await
-        .unwrap();
-    assert_eq!(built.build, BuildStatus::Built);
-    assert_eq!(built.image_digest.as_deref(), Some(digest(1).as_str()));
-    // A review whose build lands after later reviews were requested gets a revision above
-    // theirs: the deployer refuses a first stamp below the app's highest.
-    assert!(built.dev.revision > r5.dev.revision, "{built:?}");
-    assert_eq!(
-        get_app(&apps, &app_id).await.dev_revision,
-        built.dev.revision
-    );
-    let r1_rev = built.dev.revision;
-    assert_eq!(
-        apps.record_built(&rid1, &digest(1), json!({}))
-            .await
-            .unwrap()
-            .dev
-            .revision,
-        r1_rev,
-        "recording the same build again takes no new revision"
-    );
     assert!(matches!(
         apps.record_built(&rid1, &digest(2), json!({})).await,
         Err(StoreError::Conflict(_))
@@ -1005,7 +1003,7 @@ async fn release_store_conformance(apps: AppStore) {
         &[],
         ConfirmEffect::Grants(vec![grant(
             &app_id,
-            AccessScope::Review { release: 2 },
+            AccessScope::Review { release: 5 },
             &viewer,
             &rg,
         )]),
@@ -1019,14 +1017,16 @@ async fn release_store_conformance(apps: AppStore) {
         .await
         .unwrap();
     let mine: Vec<&ReleaseRecord> = expired.iter().filter(|r| r.app_id == app_id).collect();
-    assert!(mine.len() >= 5);
+    assert!(mine.iter().any(|r| r.number == 5));
+    // These never served: release 5 replaced them before they were built.
+    assert!(!mine.iter().any(|r| (2..5).contains(&r.number)));
     // Expiry is a change of request, so it takes one new revision for the app.
     let dev_after = get_app(&apps, &app_id).await.dev_revision;
     assert_eq!(dev_after, dev_before + 1);
     assert!(mine.iter().all(|r| r.dev.revision == dev_after), "{mine:?}");
     assert!(apps.list_grants(&app_id).await.unwrap().is_empty());
     assert_eq!(
-        release(&apps, &app_id, 2).await.dev.requested,
+        release(&apps, &app_id, 5).await.dev.requested,
         RequestedState::Stopped
     );
 

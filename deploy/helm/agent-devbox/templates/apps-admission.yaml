@@ -23,7 +23,8 @@ Needs admissionregistration.k8s.io/v1 (Kubernetes 1.30+). docs/apps-operations.m
 {{- $authAnnotations := include "agent-devbox.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
 {{- /* Previews and build pods carry target labels of their own, so that release logic never sees them. */}}
 {{- $targets := list (include "agent-devbox.cel.string" $target) }}
-{{- if and (eq $target "dev") $apps.deployer.dev.preview.images }}
+{{- /* Also without preview images: what an earlier setting left must be removable. */}}
+{{- if eq $target "dev" }}
 {{- $targets = concat $targets (list (include "agent-devbox.cel.string" "preview") (include "agent-devbox.cel.string" "build")) }}
 {{- end }}
 {{- $managed := printf "'agent-devbox.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/managed-app'] == 'true' && 'agent-devbox.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/target'] in [%s]" (join ", " $targets) }}

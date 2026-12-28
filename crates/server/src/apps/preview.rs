@@ -8,8 +8,9 @@
 use std::time::{Duration, Instant};
 
 use agent_devbox_protocol::{
-    app_routes, limits, AppState, DesiredPreview, DesiredPreviews, ErrorCode, PreviewReport,
-    PreviewRequest, PreviewScreenshot, PreviewState, PreviewView, SourceSnapshot, Target,
+    app_routes, limits, reasons, AppState, DesiredPreview, DesiredPreviews, ErrorCode,
+    PreviewReport, PreviewRequest, PreviewScreenshot, PreviewState, PreviewView, SourceSnapshot,
+    Target,
 };
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 use crate::api_routes::ApiState;
 use crate::apps::deployer_api::authorize;
 use crate::apps::routes::{load_owned_app, snapshot};
-use crate::apps::save::{find_in_draft_history, read_commit_files};
+use crate::apps::save::read_commit_files;
 use crate::apps::store::{AppRecord, AppStore};
 use crate::apps::{app_store_err, ensure_active, ensure_owner_env_access};
 use crate::auth::CallerIdentity;
@@ -97,29 +98,52 @@ fn record(
 }
 
 impl AppStore {
-    /// Asks for `commit`. What was reported stays when the same commit is still running,
-    /// and is forgotten when the runner has to start on it.
+    /// Asks for `commit`, the newest saved version. `false` when a newer one was saved.
+    /// What was reported stays when the same commit is still running, and is forgotten when
+    /// the runner has to start on it or the platform had failed.
     pub async fn request_preview(
         &self,
         app_id: &str,
         commit: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO previews AS p (app_id, source_commit, requested_at) VALUES ($1, $2, $3) \
+    ) -> Result<bool, StoreError> {
+        let kept = "p.source_commit = $2 AND p.requested_at > $4 \
+                    AND NOT COALESCE((p.report->>'platform_failure')::boolean, FALSE)";
+        let asked = sqlx::query(&format!(
+            "INSERT INTO previews AS p (app_id, source_commit, requested_at) \
+             SELECT id, $2, $3 FROM apps WHERE id = $1 AND draft_commit = $2 \
              ON CONFLICT (app_id) DO UPDATE SET source_commit = EXCLUDED.source_commit, \
                 requested_at = EXCLUDED.requested_at, \
-                report = CASE WHEN p.source_commit = $2 AND p.requested_at > $4 THEN p.report END, \
-                screenshot = CASE WHEN p.source_commit = $2 AND p.requested_at > $4 THEN p.screenshot END, \
-                reported_at = CASE WHEN p.source_commit = $2 AND p.requested_at > $4 THEN p.reported_at END",
-        )
+                report = CASE WHEN {kept} THEN p.report END, \
+                screenshot = CASE WHEN {kept} THEN p.screenshot END, \
+                reported_at = CASE WHEN {kept} THEN p.reported_at END"
+        ))
         .bind(app_id)
         .bind(commit)
         .bind(now)
         .bind(idle_cutoff(now))
         .execute(&self.pool)
         .await?;
-        Ok(())
+        if asked.rows_affected() == 0 {
+            return Ok(false);
+        }
+        // One person, or everyone together, must not take what others need to work.
+        sqlx::query(
+            "UPDATE previews SET requested_at = $2 WHERE app_id IN ( \
+                SELECT app_id FROM ( \
+                    SELECT p.app_id, a.owner_id, \
+                        ROW_NUMBER() OVER (PARTITION BY a.owner_id ORDER BY p.requested_at DESC) AS own, \
+                        ROW_NUMBER() OVER (ORDER BY p.requested_at DESC) AS any_one \
+                    FROM previews p JOIN apps a ON a.id = p.app_id WHERE p.requested_at > $2 \
+                ) AS running WHERE (own > $3 OR any_one > $4) AND app_id <> $1)",
+        )
+        .bind(app_id)
+        .bind(idle_cutoff(now))
+        .bind(limits::PREVIEWS_PER_OWNER)
+        .bind(limits::PREVIEWS_IN_ALL)
+        .execute(&self.pool)
+        .await?;
+        Ok(true)
     }
 
     pub async fn get_preview(&self, app_id: &str) -> Result<Option<PreviewRecord>, StoreError> {
@@ -216,6 +240,7 @@ fn view(state: &ApiState, app: &AppRecord, p: &PreviewRecord) -> Result<PreviewV
         message,
         checks,
         finished,
+        platform_failure: !idle && p.report.as_ref().is_some_and(|r| r.platform_failure),
         has_screenshot: p.has_screenshot,
         requested_at: p.requested_at,
     })
@@ -257,16 +282,18 @@ async fn post_handler(
     ensure_active(&app)?;
     preview_host(&state, &app)?;
     let wanted = req.commit.as_deref().unwrap_or(&app.draft.commit);
-    let Some(commit) = find_in_draft_history(&state, &app, wanted).await? else {
-        return Err(ApiError::not_found(format!(
-            "commit `{wanted}` is not in this app's saved history"
-        )));
-    };
-    state
+    let asked = state
         .apps
-        .request_preview(&app.id, &commit, Utc::now())
+        .request_preview(&app.id, wanted, Utc::now())
         .await
         .map_err(app_store_err)?;
+    if !asked {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!("`{wanted}` is not the newest saved version of this app, and the preview shows only that"),
+        )
+        .with_details(json!({ "reason": reasons::SAVE_PARENT_MISMATCH })));
+    }
     ok_json(view(&state, &app, &load_preview(&state, &app).await?)?)
 }
 
@@ -339,7 +366,7 @@ async fn desired_previews(state: &ApiState) -> Result<DesiredPreviews, ApiError>
             host: preview_host(state, &app)?,
             app_id: app.id,
             slug: app.slug,
-            needs_report: !p.report.is_some_and(|r| r.finished),
+            needs_report: !p.report.is_some_and(|r| r.finished && !r.platform_failure),
             commit: p.commit,
             template: app.template,
             template_version: app.template_version,

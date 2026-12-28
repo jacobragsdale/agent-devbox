@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{BuiltOutcome, DesiredDeployment, ObservedReport};
+use agent_devbox_protocol::{BuiltOutcome, DesiredDeployment, ObservedReport, Target};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use tokio::sync::{watch, Notify};
@@ -23,8 +23,8 @@ use crate::cluster::KubeCluster;
 use crate::config::{ArtifactSettings, Settings};
 use crate::converge::{ConvergeReport, Converger};
 use crate::manifests::release_name;
-use crate::pod_build::PodBuilds;
-use crate::preview::Previewer;
+use crate::pod_build::{remove_builds, PodBuilds};
+use crate::preview::{remove_previews, Previewer};
 use crate::registry::{tail, SkopeoRegistry};
 
 const RETRY_BASE: Duration = Duration::from_secs(30);
@@ -217,8 +217,25 @@ impl Deployer {
         std::future::pending().await
     }
 
+    /// Removes what an earlier start left and this one does not look after. It would hold its
+    /// share of the quota for ever.
+    async fn remove_leftovers(&self) {
+        if self.converger.cfg.target != Target::Dev {
+            return;
+        }
+        let cluster = self.converger.cluster.as_ref();
+        let mut removed = remove_builds(cluster).await;
+        if self.previews.is_none() {
+            removed = removed.and(remove_previews(cluster, &HashSet::new()).await);
+        }
+        if let Err(e) = removed {
+            tracing::error!(detail = %format!("{e:#}"), "leftovers of an earlier start remain");
+        }
+    }
+
     /// Every loop, until the process stops.
     pub async fn run_loops(&self, interval: Duration) {
+        self.remove_leftovers().await;
         let (waiting, mut images) = watch::channel(Vec::new());
         let in_place = Notify::new();
         let passes = async {

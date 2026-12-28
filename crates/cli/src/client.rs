@@ -6,7 +6,6 @@ use agent_devbox_protocol::{
     PreviewRequest, PreviewScreenshot, PreviewView, ReleaseListResponse, ReleaseView, SaveRequest,
     SaveResponse, SourceSnapshot, WhoamiResponse,
 };
-use base64::Engine as _;
 use reqwest::{header, Client, Method, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -312,12 +311,9 @@ impl ApiClient {
         self.get(&with_query(&path, &query)).await
     }
 
-    pub async fn preview_screenshot(&self, app: &str) -> CliResult<Vec<u8>> {
-        let path = app_path(app_routes::APP_PREVIEW_SCREENSHOT, app)?;
-        let shot: PreviewScreenshot = self.get(&path).await?;
-        base64::engine::general_purpose::STANDARD
-            .decode(shot.png_b64)
-            .map_err(|e| CliError::new(ErrorCode::Internal, format!("bad screenshot: {e}")))
+    pub async fn preview_screenshot(&self, app: &str) -> CliResult<PreviewScreenshot> {
+        self.get(&app_path(app_routes::APP_PREVIEW_SCREENSHOT, app)?)
+            .await
     }
 
     pub async fn release_list(&self, app: &str) -> CliResult<ReleaseListResponse> {

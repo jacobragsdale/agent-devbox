@@ -299,7 +299,7 @@ apps:
         # Empty: no previews. PORT: the image work builds from examples/apps-dashboard.
         images: {}
         # Each preview is one pod that stops after four hours without a push. PORT: raise
-        # the quota below to the number of people who edit at the same time.
+        # the quota below, and PREVIEWS_IN_ALL in crates/protocol, for more than 30 at once.
         resources:
           cpuRequest: 250m
           memoryRequest: 512Mi

@@ -103,6 +103,13 @@ pub mod limits {
     pub const CONFIRMATION_TTL_MINUTES: i64 = 24 * 60;
     /// A preview nobody pushed to for this long stops. The next push starts it again.
     pub const PREVIEW_IDLE_HOURS: i64 = 4;
+    /// Previews that run at once, of one owner and of everybody. One more stops the one
+    /// that was pushed to longest ago. Reviews and release builds need the rest of the
+    /// dev quota. PORT: raise `PREVIEWS_IN_ALL` together with that quota.
+    pub const PREVIEWS_PER_OWNER: i64 = 5;
+    pub const PREVIEWS_IN_ALL: i64 = 30;
+    /// Releases of one owner that may wait for their build. Builds run one after another.
+    pub const UNBUILT_PER_OWNER: i64 = 4;
     /// Longest a preview request may wait for news before it answers with what is known.
     pub const PREVIEW_MAX_WAIT_SECS: u64 = 25;
     pub const MAX_SCREENSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -453,6 +460,9 @@ pub struct PreviewReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<PreviewCheck>,
     pub finished: bool,
+    /// The platform failed, not the app. It is tried again, and a later report replaces this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub platform_failure: bool,
     /// PNG of the first page. Left out while there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_b64: Option<String>,
@@ -470,6 +480,9 @@ pub struct PreviewView {
     pub checks: Vec<PreviewCheck>,
     /// True when nothing about this commit will change by itself any more.
     pub finished: bool,
+    /// The platform failed, not the app. It is tried again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub platform_failure: bool,
     pub has_screenshot: bool,
     pub requested_at: DateTime<Utc>,
 }

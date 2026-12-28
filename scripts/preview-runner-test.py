@@ -750,6 +750,28 @@ class Suite:
         )
         return "the runner, its port and the app stayed up; no process was left"
 
+    def odd_names_and_text(self) -> str:
+        """Names the API saves, half a character in a message, and a process whose name is not text."""
+        code = (
+            "\n\ndef test_leaves_a_nameless_process() -> None:\n"
+            "    import subprocess, sys\n"
+            "    name = \"import ctypes, time; ctypes.CDLL(None).prctl(15, b'\\\\xff\\\\xfe'); time.sleep(987)\"\n"
+            "    subprocess.Popen([sys.executable, '-c', name], start_new_session=True)\n"
+            "    import time; time.sleep(1)\n"
+        )
+        tree = self.added(API_TEST, code)
+        page = '\ntest("half a character", () => {\n  expect("\\ud83d").toBe("whole");\n});\n'
+        tree = self.added(PAGE_TEST, page, tree)
+        tree["docs/a\u00a0\u200bnote.md"] = b"hello\n"
+        last, checks = self.shown("odd names and text", tree)
+        expect(last["state"] == "ready", "ready")
+        self.states(checks, page_tests="failed")
+        self.says(checks["page tests"]["detail"], "half a character", f"{PAGE_TEST}:")
+        json.dumps(last, ensure_ascii=False).encode()
+        left = [row for row in self.box.processes() if "987" in row]
+        expect(not left, f"nothing is left running: {left}")
+        return "saved names run, the report is plain JSON, and the process was found"
+
     def page_with_api_errors(self) -> None:
         tree = self.edited(
             MAIN, '"overdue" for m in rows)', '"overdue" for m in rows if m.state)'
@@ -1091,6 +1113,7 @@ def main() -> int:
             suite.page_with_api_errors,
             suite.hanging_tests,
             suite.greedy_and_hostile_tests,
+            suite.odd_names_and_text,
             suite.built_pages,
             suite.test_rewrites_the_pages,
             suite.very_large_pages,

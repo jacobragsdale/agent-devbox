@@ -235,7 +235,7 @@ Per target (`dev`, `prod`):
 | `workDirSize` | `5Gi` / `1Gi` | emptyDir `sizeLimit` and ephemeral-storage request. |
 | `tlsSecret` | `apps-<t>-wildcard-tls` | PORT: wildcard certificate Secret in the app namespace. |
 | `appImagePullSecrets` | `[]` | `--image-pull-secret`. |
-| `quota.*` | 60 pods dev, 40 prod | ResourceQuota of the app namespace. On dev it is also the number of people who can edit at once: each has one preview pod for four hours after a push. |
+| `quota.*` | 60 pods dev, 40 prod | ResourceQuota of the app namespace. On dev, `limits.cpu` is what runs out first: 80 is room for 40 pods of 2 CPUs. Previews take at most 30 of them, five for one owner (`PREVIEWS_IN_ALL` and `PREVIEWS_PER_OWNER` in `crates/protocol/src/apps.rs`), so that reviews and builds always find room. PORT: raise the quota and those two together. |
 | `limits.*` | 500m/384Mi default, 1/1Gi max (dev 2/1536Mi) | LimitRange of the app namespace. |
 
 What each deployer gets:
@@ -313,7 +313,8 @@ The rules below are in `crates/deployer/src/converge.rs`, `runner.rs` and `artif
   removes the pod, whatever the outcome. The built pages come from the runner's record of the
   build, made before any of the app's code ran, and the backend's files from the API. A
   check that fails is reported with its reason and no image is pushed. Releases are built one
-  at a time.
+  at a time. A newer release of an app replaces one that still waits for its build, and one
+  owner has at most four apps waiting.
 - **Dev imports** (artifact source `github`). Before it imports a build, the dev deployer
   checks the workflow run:
   - its workflow is `--pipeline-workflow` in `--pipeline-repo`;

@@ -14,6 +14,8 @@ use agent_devbox_protocol::{
     ErrorCode, ExitCode, ObservedState, PreviewCheckState, PreviewState, PreviewView, ReleaseView,
     RequestedState, SaveResponse, SaveStatus,
 };
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -376,6 +378,7 @@ async fn fetch_new(ctx: &Ctx<'_>, app: &str, root: &Path) -> CliResult<FolderSta
         files: BTreeMap::new(),
         executable: BTreeSet::new(),
         managed: BTreeSet::new(),
+        reference: BTreeSet::new(),
         conflicts: BTreeSet::new(),
         pending: None,
     };
@@ -435,7 +438,6 @@ pub async fn pull(ctx: &Ctx<'_>, app: &AppArg, folder: Option<PathBuf>) -> CliRe
 async fn pull_here(ctx: &Ctx<'_>, (root, mut state): Here) -> CliResult<ExitCode> {
     let newest = ctx.client.folder_source(&state.app_id, None).await?;
     let merged = if newest.commit == state.commit {
-        // Also brings a newer guide, and files an interrupted pull left out.
         Merged::default()
     } else {
         let base = ctx
@@ -510,6 +512,12 @@ fn settle_first(conflicts: &[String]) -> CliError {
     )
 }
 
+/// True when the server decided against a save. Only a lost answer keeps the save's ID.
+fn is_refusal(e: &CliError) -> bool {
+    e.detail("reason") != Some(reasons::APP_BUSY)
+        && (e.details.is_some() || e.code.exit_code() == ExitCode::Usage)
+}
+
 /// Saves what the folder holds now. A save whose answer was lost is asked for again with its
 /// own ID first, so nothing is ever saved twice.
 async fn save(
@@ -538,7 +546,7 @@ async fn save(
                 state.rebase_on(&saved)?;
             }
             // The earlier one never finished, and never will.
-            Err(e) if e.code == ErrorCode::Conflict => state.pending = None,
+            Err(e) if is_refusal(&e) => state.pending = None,
             Err(e) => return Err(e),
         }
         state.save(root)?;
@@ -566,8 +574,7 @@ async fn save(
             Ok(done)
         }
         Err(mut e) => {
-            // A refusal is an answer. Only a lost one keeps its ID.
-            if e.details.is_some() || e.code.exit_code() == ExitCode::Usage {
+            if is_refusal(&e) {
                 state.pending = None;
                 state.save(root)?;
             }
@@ -631,12 +638,11 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
     }
     lines.extend(left_out_lines(&now.left_out));
 
-    let (preview, screenshot) = run_and_show(ctx, &root, &state, &mut lines).await?;
-    let failed = preview.as_ref().is_some_and(is_failed);
+    let shown = run_and_show(ctx, &root, &state, &mut lines).await?;
     let next = if !rejected.is_empty() {
         "fix the files marked NOT SAVED and push again".into()
     } else {
-        after_push(preview.as_ref(), screenshot.is_some())
+        after_push(&shown)
     };
     let data = json!({
         "app": state.slug,
@@ -645,15 +651,35 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
         "changes": changes,
         "rejected": rejected,
         "left_out": now.left_out,
-        "preview": preview,
-        "screenshot": screenshot,
+        "preview": shown.preview,
+        "screenshot": shown.screenshot,
     });
     finish(ctx, data, lines, next)?;
-    Ok(if failed || !rejected.is_empty() {
-        ExitCode::CheckFailed
+    Ok(if rejected.is_empty() {
+        shown.exit_code()
     } else {
-        ExitCode::Ok
+        ExitCode::CheckFailed
     })
+}
+
+/// What became of the version a folder holds.
+#[derive(Default)]
+struct Shown {
+    preview: Option<PreviewView>,
+    screenshot: Option<PathBuf>,
+    /// The preview shows newer work, so nothing was learned about this version.
+    overtaken: bool,
+}
+
+impl Shown {
+    fn exit_code(&self) -> ExitCode {
+        match &self.preview {
+            _ if self.overtaken => ExitCode::Conflict,
+            Some(p) if p.platform_failure => ExitCode::Internal,
+            Some(p) if is_failed(p) => ExitCode::CheckFailed,
+            _ => ExitCode::Ok,
+        }
+    }
 }
 
 /// Runs the version the folder holds, and says what became of it.
@@ -662,32 +688,44 @@ async fn run_and_show(
     root: &Path,
     state: &FolderState,
     lines: &mut Vec<String>,
-) -> CliResult<(Option<PreviewView>, Option<PathBuf>)> {
-    let preview = match ctx.client.preview_start(&state.app_id, &state.commit).await {
-        Ok(_) => Some(wait_for_preview(ctx, state).await?),
+) -> CliResult<Shown> {
+    let mut shown = Shown::default();
+    match ctx.client.preview_start(&state.app_id, &state.commit).await {
+        Ok(_) => {
+            let p = wait_for_preview(ctx, state).await?;
+            shown.overtaken = p.commit != state.commit;
+            shown.preview = (!shown.overtaken).then_some(p);
+        }
+        Err(e) if e.detail("reason") == Some(reasons::SAVE_PARENT_MISMATCH) => {
+            shown.overtaken = true;
+        }
         Err(e) if e.code == ErrorCode::SetupRequired => {
             lines.push(format!("There is no preview: {}", e.message));
-            None
         }
-        Err(e) => {
-            lines.push(format!(
-                "Your changes are saved, but the preview could not start: {}",
-                e.message
-            ));
-            None
-        }
-    };
-    let mut screenshot = None;
-    if let Some(p) = &preview {
+        Err(e) => lines.push(format!(
+            "Your changes are saved, but the preview could not start: {}",
+            e.message
+        )),
+    }
+    if shown.overtaken {
+        lines.push("Newer work was pushed from another computer or chat. The preview shows that, and this folder's version was NOT checked.".into());
+    }
+    if let Some(p) = &shown.preview {
         lines.extend(preview_lines(p));
         if p.has_screenshot {
-            let png = ctx.client.preview_screenshot(&state.app_id).await?;
-            let path = folder::write_screenshot(root, &png)?;
-            lines.push(format!("picture of the page: {}", path.display()));
-            screenshot = Some(path);
+            let shot = ctx.client.preview_screenshot(&state.app_id).await?;
+            // Not a picture of work pushed since.
+            if shot.commit == p.commit {
+                let png = STANDARD
+                    .decode(&shot.png_b64)
+                    .map_err(|e| CliError::new(ErrorCode::Internal, format!("bad picture: {e}")))?;
+                let path = folder::write_screenshot(root, &png)?;
+                lines.push(format!("picture of the page: {}", path.display()));
+                shown.screenshot = Some(path);
+            }
         }
     }
-    Ok((preview, screenshot))
+    Ok(shown)
 }
 
 fn left_out_lines(left_out: &[LeftOut]) -> Vec<String> {
@@ -704,15 +742,17 @@ fn is_failed(p: &PreviewView) -> bool {
             .any(|c| c.state == PreviewCheckState::Failed)
 }
 
-fn after_push(preview: Option<&PreviewView>, picture: bool) -> String {
-    match preview {
+fn after_push(shown: &Shown) -> String {
+    match &shown.preview {
+        _ if shown.overtaken => "run `agent-devbox pull` to bring the newer work in, then push again".into(),
         None => "tell the person what changed, in plain words".into(),
+        Some(p) if p.platform_failure => "wait a minute and run `agent-devbox push` again. If it fails the same way, tell the person that their work is saved and that whoever runs Agent Devbox must look at it".into(),
         Some(p) if is_failed(p) => "fix what failed, then run `agent-devbox push` again. Do not tell the person it works yet".into(),
         Some(p) if p.state == PreviewState::Waiting => "run `agent-devbox status` in a minute. If it still says that the preview has not started, tell the person that their work is saved and that whoever runs Agent Devbox must look at it".into(),
         Some(p) if !p.finished => "run `agent-devbox status` in a few seconds to see the rest".into(),
         Some(p) => format!(
             "{}then tell the person what changed and give them {}. When they are happy with it, offer to share or publish it",
-            if picture { "look at the picture to see that it is right, " } else { "" },
+            if shown.screenshot.is_some() { "look at the picture to see that it is right, " } else { "" },
             p.url
         ),
     }
@@ -948,18 +988,15 @@ pub async fn restore(ctx: &Ctx<'_>, version: String, app: &AppArg) -> CliResult<
         .folder_source(&state.app_id, Some(&state.commit))
         .await?;
     let newest = ctx.client.folder_source(&state.app_id, None).await?;
-    folder::merge(&root, &mut state, &base, &newest)?;
+    let merged = folder::merge(&root, &mut state, &base, &newest)?;
     lines.push("The files in this folder are that version too.".into());
-    let (preview, screenshot) = run_and_show(ctx, &root, &state, &mut lines).await?;
-    let next = after_push(preview.as_ref(), screenshot.is_some());
-    let failed = preview.as_ref().is_some_and(is_failed);
-    let data = json!({ "restored": done, "preview": preview, "screenshot": screenshot });
-    finish(ctx, data, lines, next)?;
-    Ok(if failed {
-        ExitCode::CheckFailed
-    } else {
-        ExitCode::Ok
-    })
+    lines.extend(merged.notes);
+    let shown = run_and_show(ctx, &root, &state, &mut lines).await?;
+    let data = json!({
+        "restored": done, "preview": shown.preview, "screenshot": shown.screenshot,
+    });
+    finish(ctx, data, lines, after_push(&shown))?;
+    Ok(shown.exit_code())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1299,9 +1336,15 @@ fn a_preview_nothing_picks_up_is_not_called_nearly_ready() {
         "finished": false, "has_screenshot": false, "requested_at": "2026-12-20T09:00:00Z",
     }))
     .unwrap();
+    let next = |p: &PreviewView| {
+        after_push(&Shown {
+            preview: Some(p.clone()),
+            ..Shown::default()
+        })
+    };
     assert!(preview_lines(&p)[0].contains("not started yet"));
-    assert!(after_push(Some(&p), false).contains("their work is saved"));
+    assert!(next(&p).contains("their work is saved"));
     p.state = PreviewState::Building;
     assert!(preview_lines(&p)[0].ends_with("is still being prepared"));
-    assert!(after_push(Some(&p), false).contains("in a few seconds"));
+    assert!(next(&p).contains("in a few seconds"));
 }

@@ -3,7 +3,8 @@
 //! the same app.
 
 use agent_devbox_protocol::{
-    AccessScope, AppState, BuildStatus, ConfirmationState, ObservedReport, RequestedState, Target,
+    limits, AccessScope, AppState, BuildStatus, ConfirmationState, ObservedReport, RequestedState,
+    Target,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -434,6 +435,34 @@ impl AppStore {
             .as_ref()
             .map(row_to_release)
             .transpose()?;
+        if reuse.is_none() {
+            // Builds run one after another, for everybody. An older version of this app that
+            // is not built yet is not worth the wait of others.
+            sqlx::query(
+                "UPDATE releases SET build_status = 'failed', build_message = $2, \
+                    dev_requested = 'stopped', updated_at = $3 \
+                 WHERE app_id = $1 AND build_status IN ('pending', 'dispatched', 'running')",
+            )
+            .bind(&new.app_id)
+            .bind(format!(
+                "a newer version, release {number}, replaced it before it was built"
+            ))
+            .bind(new.now)
+            .execute(&mut *tx)
+            .await?;
+            let (waiting,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM releases r JOIN apps a ON a.id = r.app_id \
+                 WHERE a.owner_id = $1 AND r.build_status IN ('pending', 'dispatched', 'running')",
+            )
+            .bind(&app.owner_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if waiting >= limits::UNBUILT_PER_OWNER {
+                return Err(StoreError::Conflict(format!(
+                    "{waiting} of your other apps are still being prepared; try again when one is done"
+                )));
+            }
+        }
         let revision = app.dev_revision + 1;
         let record = new_release_record(&new, &app.slug, number, revision, reuse.as_ref());
         insert_release_row(&mut tx, &record).await?;

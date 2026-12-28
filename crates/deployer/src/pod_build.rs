@@ -30,7 +30,8 @@ use crate::cluster::{Cluster, Kind};
 use crate::image::{add_layer, is_plain_path, layer};
 use crate::manifests::{release_name, ManifestConfig};
 use crate::preview::{
-    kind_selector, runner_http, runner_token, Answer, PreviewSettings, Runner, Workload,
+    kind_selector, runner_http, runner_token, Answer, PreviewSettings, Runner, Workload, POD_LOST,
+    REPORT_PAUSE,
 };
 use crate::registry::Registry;
 
@@ -111,22 +112,17 @@ impl PodBuilds {
         Ok(dir)
     }
 
-    /// Removes every build pod. Builds run one at a time, so any other is a leftover.
     async fn clear(&self) -> Result<()> {
-        let selector = kind_selector(BUILD_TARGET);
-        for object in self.cluster.list(Kind::Deployment, &selector).await? {
-            self.cluster.delete(Kind::Service, object.name()).await?;
-            self.cluster.delete(Kind::Deployment, object.name()).await?;
-        }
-        Ok(())
+        remove_builds(self.cluster.as_ref()).await
     }
 
-    /// Runs the commit in its own pod: the last report, and the built pages.
+    /// Runs the commit in its own pod: the last report, and the built pages. `None` when the
+    /// pod had the files and was started again, which the app's own work can cause.
     async fn run(
         &self,
         d: &DesiredDeployment,
         source: &SourceSnapshot,
-    ) -> Result<(PreviewReport, BTreeMap<String, Vec<u8>>), ImportError> {
+    ) -> Result<Option<(PreviewReport, BTreeMap<String, Vec<u8>>)>, ImportError> {
         let image = self
             .settings
             .images
@@ -154,14 +150,21 @@ impl PodBuilds {
         for object in workload.objects(&self.cfg) {
             self.cluster.apply(&object).await?;
         }
-        runner
-            .wait_until_up(self.cluster.as_ref(), BUILD_TARGET, &name)
-            .await?;
+        let up = || runner.wait_until_up(self.cluster.as_ref(), BUILD_TARGET, &name);
+        up().await?;
         runner.apply(source).await?;
         let (started, mut seen) = (Instant::now(), 0);
         while started.elapsed() < BUILD_LIMIT {
-            let Answer::Report(news) = runner.report(&source.commit, seen, 25).await? else {
-                return Err(anyhow!("the build pod lost the release's files").into());
+            let news = match runner.report(&source.commit, seen, 25).await {
+                Ok(Answer::Report(news)) => news,
+                Ok(Answer::OtherCommit) => return Ok(None),
+                Err(e) => {
+                    tracing::warn!(pod = %name, detail = %format!("{e:#}"), "no report");
+                    tokio::time::sleep(REPORT_PAUSE).await;
+                    up().await?;
+                    seen = 0;
+                    continue;
+                }
             };
             seen = news.seq;
             if news.report.finished {
@@ -171,12 +174,22 @@ impl PodBuilds {
                 } else {
                     BTreeMap::new()
                 };
-                return Ok((news.report, pages));
+                return Ok(Some((news.report, pages)));
             }
         }
         let limit = BUILD_LIMIT.as_secs();
         Err(anyhow!("the checks did not end in {limit} seconds").into())
     }
+}
+
+/// Removes every build pod. Builds run one at a time, so any other is a leftover.
+pub async fn remove_builds(cluster: &dyn Cluster) -> Result<()> {
+    let selector = kind_selector(BUILD_TARGET);
+    for object in cluster.list(Kind::Deployment, &selector).await? {
+        cluster.delete(Kind::Service, object.name()).await?;
+        cluster.delete(Kind::Deployment, object.name()).await?;
+    }
+    Ok(())
 }
 
 /// The app's files where the runtime image expects them.
@@ -222,11 +235,15 @@ impl ArtifactSource for PodBuilds {
         }
         let base = self.runtime_image(&d.template).await?;
         self.clear().await?;
-        let ran = self.run(d, &source).await;
+        let mut ran = self.run(d, &source).await;
+        if matches!(ran, Ok(None)) {
+            self.clear().await?;
+            ran = self.run(d, &source).await;
+        }
         if let Err(e) = self.clear().await {
             tracing::error!(detail = %format!("{e:#}"), "a build pod was left behind");
         }
-        let (report, pages) = ran?;
+        let (report, pages) = ran?.ok_or_else(|| ImportError::Rejected(format!("{POD_LOST}.")))?;
         let checks = check_results(&report);
         if let Some(why) = failure(&checks) {
             return Err(ImportError::Rejected(why));
@@ -345,7 +362,14 @@ mod tests {
             )
             .route(
                 "/runner/{name}/v1/report",
-                get(|State(w): State<Shared>| async move { Json(w.lock().unwrap().report.clone()) }),
+                get(|State(w): State<Shared>| async move {
+                    let report = w.lock().unwrap().report.clone();
+                    let status = match report["lost"].as_bool() {
+                        Some(true) => StatusCode::NOT_FOUND,
+                        _ => StatusCode::OK,
+                    };
+                    (status, Json(report))
+                }),
             )
             .route(
                 "/runner/{name}/v1/pages",
@@ -473,6 +497,20 @@ mod tests {
             assert!(registry.pushes().is_empty());
             assert!(w.lock().unwrap().cluster.names(Kind::Deployment).is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_ends_its_build_pod_is_tried_once_more_and_told() {
+        let (w, builds, registry, dir) = builds(json!({"lost": true}), pages()).await;
+        let d = importing("a1b2", 3);
+        let outcome = import_build(&d, &builds, registry.as_ref(), dir.path()).await;
+        let Ok(BuiltOutcome::Failed(failed)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(failed.message.contains("too much memory"));
+        let w = w.lock().unwrap();
+        assert_eq!(w.applied.len(), 2);
+        assert!(w.cluster.names(Kind::Deployment).is_empty());
     }
 
     #[tokio::test]

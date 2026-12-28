@@ -120,13 +120,11 @@ fn path_denial(path: &str) -> Option<(&'static str, String)> {
             ));
         }
     }
-    if let Some(dir) = segments[..segments.len() - 1]
-        .iter()
-        .find(|s| DENIED_DIRS.contains(s))
-    {
+    // The file name too: a preview keeps folders of these names for itself.
+    if let Some(dir) = segments.iter().find(|s| DENIED_DIRS.contains(s)) {
         return Some((
             reasons::FILE_PATH_NOT_ALLOWED,
-            format!("`{dir}/` holds generated output or local state and is never saved"),
+            format!("`{dir}` is a name for generated output or local state and is never saved"),
         ));
     }
     let name = segments.last().copied().unwrap_or_default();
@@ -726,6 +724,7 @@ mod tests {
                 file(".github/workflows/x.yml", "on: push"),
                 file("backend/.env", "A=1"),
                 file("node_modules/a/index.js", "x"),
+                file("backend/dist", "x"),
             ],
             &policy(),
         );
@@ -747,6 +746,7 @@ mod tests {
                             reasons::FILE_PATH_NOT_ALLOWED,
                             None
                         ),
+                        ("backend/dist", reasons::FILE_PATH_NOT_ALLOWED, None),
                     ]
                 );
             }

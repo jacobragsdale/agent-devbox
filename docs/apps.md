@@ -88,7 +88,9 @@ The builder's agent has no Node, Python or server on its computer, so the servic
 3. The runner builds the pages, starts the backend and reports `ready`, then runs the checks and takes the picture. The deployer passes each report on. A newer push replaces the work on an older one.
 4. A build that fails keeps the last good page up, and the report says so with the file, the line and the reason.
 
-The preview's address, `<slug>-preview.<dev domain>`, opens for **the owner only**. It can never be shared: it changes with every push. Sharing makes a release, which does not. The pod stops four hours after the last push and comes back with the next one.
+The preview's address, `<slug>-preview.<dev domain>`, opens for **the owner only**. It can never be shared: it changes with every push. Sharing makes a release, which does not. The pod stops four hours after the last push and comes back with the next one. One owner has at most five previews running, and everybody together 30: one more stops the one pushed to longest ago. The preview only ever shows the newest saved version, so a push that another computer overtook says that it was not checked.
+
+A pod that is lost twice while it runs an app's work is reported as the app's own problem (too much memory or disk). Any other failure of the pod is reported as the platform's, and is tried again.
 
 The pod runs code nobody has reviewed. It has no egress, no service account token and a read-only root. Only the gateway reaches the app's port and only the deployer reaches the runner's. The runner's token is derived from the deployer's own and the pod's name, and the pod holds only its hash.
 

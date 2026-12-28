@@ -49,6 +49,9 @@ pub struct FolderState {
     /// Files the platform keeps and this folder does not hold.
     #[serde(default)]
     pub managed: BTreeSet<String>,
+    /// What the platform put below `reference/`. Any other file there is the builder's own.
+    #[serde(default)]
+    pub reference: BTreeSet<String>,
     /// Files a pull could not combine by itself.
     #[serde(default)]
     pub conflicts: BTreeSet<String>,
@@ -168,8 +171,7 @@ impl FolderState {
                 .join("/");
             let kind = entry.file_type();
             if kind.is_dir() {
-                let own = lower == STATE_DIR || rel == REFERENCE_DIR;
-                if own || SAVE_IGNORED_DIRS.contains(&lower.as_str()) {
+                if lower == STATE_DIR || SAVE_IGNORED_DIRS.contains(&lower.as_str()) {
                     walker.skip_current_dir();
                 }
                 match lower.as_str() {
@@ -196,7 +198,17 @@ impl FolderState {
                     line: None,
                 });
             };
-            if self.managed.contains(&rel) {
+            if let Some(guide) = rel
+                .strip_prefix(REFERENCE_DIR)
+                .and_then(|r| r.strip_prefix('/'))
+            {
+                if !self.reference.contains(guide) {
+                    out.left_out.push(LeftOut {
+                        path: rel,
+                        why: "this folder is for the platform's guides and is not saved; move the file elsewhere if the app needs it".into(),
+                    });
+                }
+            } else if self.managed.contains(&rel) {
                 out.left_out.push(LeftOut {
                     path: rel,
                     why: "the platform keeps this file and changes to it do nothing; you can delete it".into(),
@@ -393,18 +405,22 @@ pub fn write_screenshot(root: &Path, png: &[u8]) -> CliResult<PathBuf> {
     Ok(path)
 }
 
-/// Replaces `reference/` with what the platform sent. Nothing of the builder's is there.
-fn write_reference(root: &Path, files: &[SourceFile]) -> CliResult<()> {
+/// Replaces the platform's guides in `reference/` with those it sent now.
+fn write_reference(root: &Path, state: &mut FolderState, files: &[SourceFile]) -> CliResult<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let dir = place(root, REFERENCE_DIR)?;
-    if dir.is_dir() {
-        fs::remove_dir_all(&dir).map_err(|e| io("replace", &dir, e))?;
+    let files = decode(files)?;
+    for old in state.reference.iter().filter(|p| !files.contains_key(*p)) {
+        let path = format!("{REFERENCE_DIR}/{old}");
+        if place(root, &path)?.is_file() {
+            remove(root, &path)?;
+        }
     }
-    for (path, bytes) in decode(files)? {
-        write(root, &format!("{REFERENCE_DIR}/{path}"), &bytes)?;
+    for (path, bytes) in &files {
+        write(root, &format!("{REFERENCE_DIR}/{path}"), bytes)?;
     }
+    state.reference = files.into_keys().collect();
     Ok(())
 }
 
@@ -414,7 +430,7 @@ pub fn write_new(root: &Path, state: &mut FolderState, snapshot: &SourceSnapshot
     for (path, bytes) in &files {
         write(root, path, bytes)?;
     }
-    write_reference(root, &snapshot.reference)?;
+    write_reference(root, state, &snapshot.reference)?;
     rebase(state, snapshot, &files);
     state.save(root)
 }
@@ -473,6 +489,15 @@ pub fn merge(
         if here == there || there == was {
             continue;
         }
+        // It is on this computer in a form no save takes, such as too large. No saved
+        // version has it, so nothing may be written over it.
+        if let Some(s) = now.skipped.iter().find(|s| is_at_or_below(path, &s.path)) {
+            out.notes.push(format!(
+                "{path}: changed in the saved version, but yours was never saved ({}) and was kept",
+                s.detail
+            ));
+            continue;
+        }
         if here == was {
             match &there {
                 Some(bytes) => write(root, path, bytes)?,
@@ -518,7 +543,7 @@ pub fn merge(
             (None, None) => {}
         }
     }
-    write_reference(root, &theirs.reference)?;
+    write_reference(root, state, &theirs.reference)?;
     rebase(state, theirs, &new);
     state.conflicts = conflicts;
     state.pending = None;
@@ -557,6 +582,7 @@ mod tests {
             files: BTreeMap::new(),
             executable: BTreeSet::new(),
             managed: BTreeSet::new(),
+            reference: BTreeSet::new(),
             conflicts: BTreeSet::new(),
             pending: None,
         }
@@ -575,6 +601,43 @@ mod tests {
 
     fn read(dir: &tempfile::TempDir, path: &str) -> String {
         fs::read_to_string(dir.path().join(path)).unwrap()
+    }
+
+    #[test]
+    fn a_pull_never_writes_over_a_file_that_was_never_saved() {
+        let base = snap("one", &[("data.csv", "a"), ("page.tsx", "1")]);
+        let (dir, mut st) = folder(&base);
+        let big = "x".repeat(limits::MAX_SAVE_FILE_BYTES + 1);
+        put(&dir, "data.csv", &big);
+        let theirs = snap("two", &[("data.csv", "b"), ("page.tsx", "2")]);
+        let merged = merge(dir.path(), &mut st, &base, &theirs).unwrap();
+        assert_eq!(read(&dir, "data.csv"), big);
+        assert_eq!(read(&dir, "page.tsx"), "2");
+        assert!(merged.notes[0].contains("yours was never saved"));
+    }
+
+    #[test]
+    fn only_the_platforms_own_guides_are_replaced() {
+        let guide = |name: &str| SourceFile {
+            path: name.into(),
+            executable: false,
+            content_b64: STANDARD.encode("guide"),
+        };
+        let mut base = snap("one", &[("page.tsx", "1")]);
+        base.reference = vec![guide("old.md"), guide("ui/kept.md")];
+        let (dir, mut st) = folder(&base);
+        put(&dir, "reference/notes.md", "mine");
+        let now = st.collect(dir.path()).unwrap();
+        let left: Vec<_> = now.left_out.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(left, ["reference/notes.md"]);
+        assert!(!now.files.keys().any(|p| p.starts_with("reference")));
+
+        let mut theirs = snap("two", &[("page.tsx", "2")]);
+        theirs.reference = vec![guide("ui/kept.md"), guide("new.md")];
+        merge(dir.path(), &mut st, &base, &theirs).unwrap();
+        assert_eq!(read(&dir, "reference/notes.md"), "mine");
+        assert_eq!(read(&dir, "reference/new.md"), "guide");
+        assert!(!dir.path().join("reference/old.md").exists());
     }
 
     #[test]
@@ -638,7 +701,12 @@ mod tests {
         let left: Vec<&str> = now.left_out.iter().map(|l| l.path.as_str()).collect();
         assert_eq!(
             left,
-            ["frontend/package.json", "node_modules/", "requirements.txt"]
+            [
+                "frontend/package.json",
+                "node_modules/",
+                "reference/r.md",
+                "requirements.txt"
+            ]
         );
         assert_eq!(now.skipped[0].path, "big.csv");
     }
@@ -726,13 +794,9 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         fs::remove_dir_all(dir.path().join("a")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("a")).unwrap();
-        assert!(merge(
-            dir.path(),
-            &mut st,
-            &base,
-            &snap("c2", &[("a/b.txt", "two\n")])
-        )
-        .is_err());
+        let theirs = snap("c2", &[("a/b.txt", "two\n")]);
+        let merged = merge(dir.path(), &mut st, &base, &theirs).unwrap();
+        assert!(merged.notes[0].starts_with("a/b.txt: "));
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
     }
 }

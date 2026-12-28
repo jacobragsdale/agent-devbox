@@ -83,6 +83,7 @@ import threading
 import time
 import tomllib
 import traceback
+import unicodedata
 import urllib.parse
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -332,7 +333,8 @@ class Processes:
         for name in os.listdir("/proc"):
             if name.isdigit():
                 with contextlib.suppress(OSError, ValueError, IndexError):
-                    text = Path("/proc", name, "stat").read_text()
+                    # A process may give itself a name that is not text.
+                    text = Path("/proc", name, "stat").read_text(errors="replace")
                     fields = text[text.rindex(")") + 2 :].split()
                     found[int(name)] = (int(fields[1]), fields[0], int(fields[21]))
         return found
@@ -463,11 +465,10 @@ def check_path(path: object) -> None:
     ):
         raise Refused("a path must be text of 1 to 1024 bytes")
     parts = path.split("/")
-    if path.startswith("/") or any(
-        part in ("", ".", "..") or len(part) > 200 for part in parts
-    ):
+    if path.startswith("/") or any(part in ("", ".", "..") for part in parts):
         raise Refused(f"{path!r} is not a plain path inside the project")
-    if not path.isprintable() or "\\" in path:
+    # The API's own rule: a name it saved must run here.
+    if "\\" in path or any(unicodedata.category(c) in ("Cc", "Cs") for c in path):
         raise Refused(f"{path!r} holds a character a path may not have")
     # frontend/node_modules is a folder of links into the image: writing below it would follow one out of the project.
     if kept := KEPT_DIRS.intersection(parts):
@@ -2217,7 +2218,8 @@ class Control:
                 return
             except Exception:  # noqa: BLE001 (one request must not end the control port)
                 traceback.print_exc()
-            data = json.dumps(body).encode()
+            # What the app printed can hold half a character, which no JSON reader takes.
+            data = json.dumps(body, ensure_ascii=False).encode(errors="replace")
             lines = [
                 f"HTTP/1.1 {status} {http.HTTPStatus(status).phrase}",
                 "Content-Type: application/json",

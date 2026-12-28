@@ -29,6 +29,11 @@ struct Server {
     saves: HashMap<String, SaveResponse>,
     /// The next save is stored, and its answer is lost.
     lose_next_answer: bool,
+    /// The next save is begun and not stored: the server stopped half-way.
+    stop_next_save: bool,
+    begun: HashMap<String, BTreeMap<String, String>>,
+    /// Another computer's push reached the preview first.
+    overtaken: bool,
     checks: Value,
     creates: Vec<String>,
     asked: Vec<String>,
@@ -132,7 +137,16 @@ async fn save(State(s): S, Json(req): Json<SaveRequest>) -> Response {
         let text = STANDARD.decode(&f.content_b64).unwrap();
         (f.path.clone(), String::from_utf8(text).unwrap())
     });
-    let files = files.collect();
+    let files: BTreeMap<_, _> = files.collect();
+    if s.begun.get(&req.request_id).is_some_and(|b| *b != files) {
+        let details = json!({ "reason": "request_id_reused" });
+        let (status, code) = (StatusCode::BAD_REQUEST, ErrorCode::InvalidInput);
+        return error(status, code, "another project tree", Some(details));
+    }
+    if std::mem::take(&mut s.stop_next_save) {
+        s.begun.insert(req.request_id, files);
+        return (StatusCode::BAD_GATEWAY, "upstream closed").into_response();
+    }
     s.versions.push(files);
     let done = SaveResponse {
         status: SaveStatus::Saved,
@@ -151,8 +165,9 @@ async fn save(State(s): S, Json(req): Json<SaveRequest>) -> Response {
 
 async fn preview(State(s): S) -> Response {
     let s = s.lock().unwrap();
+    let shown = s.versions.len() + usize::from(s.overtaken);
     ok(json!({
-        "commit": commit(s.versions.len()), "state": "ready", "finished": true, "has_screenshot": true,
+        "commit": commit(shown), "state": "ready", "finished": true, "has_screenshot": true,
         "url": "https://tracker-preview.review.example.com/", "checks": s.checks, "requested_at": AT,
     }))
 }
@@ -273,8 +288,9 @@ impl Lab {
             .route(&format!("{base}/preview"), get(preview).post(preview))
             .route(
                 &format!("{base}/preview/screenshot"),
-                get(|| async {
-                    ok(json!({ "commit": commit(1), "png_b64": STANDARD.encode(b"PNG") }))
+                get(|State(s): S| async move {
+                    let shown = commit(s.lock().unwrap().versions.len());
+                    ok(json!({ "commit": shown, "png_b64": STANDARD.encode(b"PNG") }))
                 }),
             )
             .route(&format!("{base}/access"), get(viewers).post(access))
@@ -436,6 +452,28 @@ async fn a_lost_answer_never_saves_or_creates_twice() {
     lab.done("tracker", &["push"]).await;
     assert_eq!(lab.versions(), 4);
     assert_eq!(lab.saved("backend/data.py"), "A = 4\n");
+
+    // The server stopped before it stored anything, and the files changed since.
+    lab.write("tracker/backend/data.py", "A = 5\n");
+    lab.server.lock().unwrap().stop_next_save = true;
+    assert_ne!(lab.run("tracker", &["push"]).await.code, 0);
+    lab.write("tracker/backend/data.py", "A = 6\n");
+    lab.done("tracker", &["push"]).await;
+    assert_eq!(lab.versions(), 5);
+    assert_eq!(lab.saved("backend/data.py"), "A = 6\n");
+}
+
+#[tokio::test]
+async fn the_result_of_another_push_is_never_shown_as_this_one() {
+    let lab = Lab::new().await;
+    lab.done("", &["pull", "tracker"]).await;
+    lab.server.lock().unwrap().overtaken = true;
+    lab.write("tracker/backend/data.py", "A = 9\n");
+    let out = lab.run("tracker", &["push"]).await;
+    assert_eq!(out.code, ExitCode::Conflict.as_i32());
+    assert!(out.text.contains("was NOT checked"), "{}", out.text);
+    assert!(out.text.contains("next: run `agent-devbox pull`"));
+    assert!(!out.text.contains("types ok") && !out.text.contains("picture"));
 }
 
 #[tokio::test]

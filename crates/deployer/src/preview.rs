@@ -60,6 +60,8 @@ const START_LIMIT: Duration = Duration::from_secs(120);
 const START_POLL: Duration = Duration::from_millis(100);
 /// Two suites, a type check and a picture end well before this, or the runner is stuck.
 const REPORT_LIMIT: Duration = Duration::from_secs(300);
+/// Before a runner that gave no report is asked again.
+pub(crate) const REPORT_PAUSE: Duration = Duration::from_secs(1);
 /// A screenshot and the checks.
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
 /// The runner hands out at most 64 MiB of built pages, which base64 makes a third larger.
@@ -291,6 +293,16 @@ pub(crate) struct RunnerReport {
     pub report: PreviewReport,
 }
 
+#[derive(Default, Deserialize)]
+struct Refusal {
+    error: String,
+    message: String,
+}
+
+/// What the owner hears when the app's own work ended its pod.
+pub(crate) const POD_LOST: &str = "The app was stopped twice while it was checked. It \
+    probably uses too much memory or disk space: make it load or write less";
+
 pub(crate) enum Answer {
     Report(Box<RunnerReport>),
     /// It has other files, or none since its pod started again.
@@ -347,7 +359,9 @@ impl Runner<'_> {
         answer.is_ok_and(|r| r.status().is_success())
     }
 
-    pub(crate) async fn apply(&self, source: &SourceSnapshot) -> Result<()> {
+    /// Sends the pod its files. Rejected when it says that the files themselves are wrong:
+    /// they would be so every time.
+    pub(crate) async fn apply(&self, source: &SourceSnapshot) -> Result<(), ImportError> {
         let answer = self
             .http
             .post(format!("{}/v1/apply", self.base))
@@ -360,10 +374,14 @@ impl Runner<'_> {
         let status = answer.status();
         if !status.is_success() {
             let body = read_bounded(answer, 64 * 1024).await.unwrap_or_default();
-            bail!(
-                "the preview refused the files ({status}): {}",
-                tail(&String::from_utf8_lossy(&body), 300)
-            );
+            let why: Refusal = serde_json::from_slice(&body).unwrap_or_default();
+            let words = tail(&why.message, 300);
+            return Err(match status {
+                reqwest::StatusCode::BAD_REQUEST => {
+                    ImportError::Rejected(format!("The app's files cannot run: {words}."))
+                }
+                _ => anyhow!("the preview refused the files ({status}): {words}").into(),
+            });
         }
         Ok(())
     }
@@ -407,11 +425,6 @@ impl Runner<'_> {
         #[derive(Deserialize)]
         struct Pages {
             files: Vec<SourceFile>,
-        }
-        #[derive(Default, Deserialize)]
-        struct Refusal {
-            error: String,
-            message: String,
         }
         let answer = self
             .http
@@ -530,7 +543,7 @@ impl Previewer {
             }
             keep
         });
-        if let Err(e) = self.remove_unwanted(&wanted).await {
+        if let Err(e) = remove_previews(self.cluster.as_ref(), &wanted).await {
             tracing::error!(detail = %format!("{e:#}"), "previews: could not remove one");
         }
         for p in desired {
@@ -583,30 +596,6 @@ impl Previewer {
             .insert(p.app_id.clone(), Worker { commit, task });
     }
 
-    async fn remove_unwanted(&self, wanted: &HashSet<&str>) -> Result<()> {
-        // The Deployment goes last, so that a removal cut short is found again.
-        for object in self
-            .cluster
-            .list(Kind::Deployment, &kind_selector(PREVIEW_TARGET))
-            .await?
-        {
-            let Some(app_id) = object.label(stamps::LABEL_APP_ID) else {
-                continue;
-            };
-            if wanted.contains(app_id) || object.name() != preview_name(app_id) {
-                continue;
-            }
-            let name = object.name();
-            let auth = crate::manifests::auth_ingress_name(name);
-            self.cluster.delete(Kind::Ingress, name).await?;
-            self.cluster.delete(Kind::Ingress, &auth).await?;
-            self.cluster.delete(Kind::Service, name).await?;
-            self.cluster.delete(Kind::Deployment, name).await?;
-            tracing::info!(app = %app_id, "preview stopped");
-        }
-        Ok(())
-    }
-
     /// Brings one preview to `p.commit` and passes its reports on. `false`: try again later.
     async fn show(&self, p: &DesiredPreview) -> bool {
         let Err(e) = self.try_show(p).await else {
@@ -614,16 +603,23 @@ impl Previewer {
         };
         let detail = format!("{e:#}");
         tracing::error!(app = %p.app_id, detail = %detail, "preview failed");
-        // The agent waits for an answer. This one says that its code is not the reason.
+        // The agent waits for an answer, and must know whether its code is the reason.
+        let platform_failure = !matches!(e, ImportError::Rejected(_));
+        let message = if platform_failure {
+            format!(
+                "The preview could not run. The app's code is not the reason, and the work is saved. {}",
+                tail(&detail, 300)
+            )
+        } else {
+            detail
+        };
         let report = PreviewReport {
             commit: p.commit.clone(),
             state: PreviewState::Failed,
-            message: Some(format!(
-                "The preview could not run. The app's code is not the reason, and the work is saved. {}",
-                tail(&detail, 300)
-            )),
+            message: Some(message),
             checks: vec![],
             finished: true,
+            platform_failure,
             screenshot_b64: None,
         };
         if p.needs_report {
@@ -634,7 +630,7 @@ impl Previewer {
         false
     }
 
-    async fn try_show(&self, p: &DesiredPreview) -> Result<()> {
+    async fn try_show(&self, p: &DesiredPreview) -> Result<(), ImportError> {
         let secret = read_token(&self.token_file).await?;
         let name = preview_name(&p.app_id);
         let runner = Runner {
@@ -659,10 +655,12 @@ impl Previewer {
         }
         up().await?;
 
+        // Files a pod had and has no more mean that it was started again.
+        let lost = || Err(ImportError::Rejected(format!("{POD_LOST}.")));
         let (started, mut seen, mut sent) = (Instant::now(), 0, 0);
         while started.elapsed() < REPORT_LIMIT {
             match runner.report(&p.commit, seen, REPORT_WAIT_SECS).await {
-                Ok(Answer::OtherCommit) if sent < 3 => {
+                Ok(Answer::OtherCommit) if sent < 2 => {
                     sent += 1;
                     let source = self.api.preview_source(&p.app_id).await?;
                     if source.commit != p.commit {
@@ -670,7 +668,7 @@ impl Previewer {
                     }
                     runner.apply(&source).await?;
                 }
-                Ok(Answer::OtherCommit) => bail!("the preview does not keep the files it is sent"),
+                Ok(Answer::OtherCommit) => return lost(),
                 Ok(Answer::Report(news)) if news.seq != seen => {
                     seen = news.seq;
                     self.api.post_preview(&p.app_id, &news.report).await?;
@@ -682,16 +680,41 @@ impl Previewer {
                 // The pod may have been stopped or moved; its next life starts without files.
                 Err(e) => {
                     tracing::warn!(app = %p.app_id, detail = %format!("{e:#}"), "no report");
-                    up().await?;
+                    tokio::time::sleep(REPORT_PAUSE).await;
+                    match up().await {
+                        // A cluster waits longer each time before it starts such a pod again.
+                        Err(_) if sent == 2 => return lost(),
+                        other => other?,
+                    }
                     seen = 0;
                 }
             }
         }
-        bail!(
-            "the checks did not end in {} seconds",
-            REPORT_LIMIT.as_secs()
-        )
+        let limit = REPORT_LIMIT.as_secs();
+        Err(anyhow!("the checks did not end in {limit} seconds").into())
     }
+}
+
+/// Removes every preview but those of the apps in `wanted`.
+pub async fn remove_previews(cluster: &dyn Cluster, wanted: &HashSet<&str>) -> Result<()> {
+    let selector = kind_selector(PREVIEW_TARGET);
+    // The Deployment goes last, so that a removal cut short is found again.
+    for object in cluster.list(Kind::Deployment, &selector).await? {
+        let Some(app_id) = object.label(stamps::LABEL_APP_ID) else {
+            continue;
+        };
+        if wanted.contains(app_id) || object.name() != preview_name(app_id) {
+            continue;
+        }
+        let name = object.name();
+        let auth = crate::manifests::auth_ingress_name(name);
+        cluster.delete(Kind::Ingress, name).await?;
+        cluster.delete(Kind::Ingress, &auth).await?;
+        cluster.delete(Kind::Service, name).await?;
+        cluster.delete(Kind::Deployment, name).await?;
+        tracing::info!(app = %app_id, "preview stopped");
+    }
+    Ok(())
 }
 
 async fn start_problem(cluster: &dyn Cluster, kind: &str, name: &str) -> Result<Option<String>> {
@@ -737,6 +760,9 @@ mod tests {
         held: Option<String>,
         seq: u64,
         applied: Vec<String>,
+        /// The app's work ends the pod each time.
+        greedy: bool,
+        refuses: bool,
         tokens: Vec<String>,
         reports: Vec<PreviewReport>,
     }
@@ -753,6 +779,10 @@ mod tests {
     ) -> Response {
         let mut w = w.lock().unwrap();
         w.tokens.push(token(&headers));
+        if w.greedy && w.held.is_some() {
+            w.held = None;
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
         if w.held.as_ref() != Some(&q["commit"]) {
             return (StatusCode::NOT_FOUND, Json(json!({"error": "not_current"}))).into_response();
         }
@@ -763,13 +793,17 @@ mod tests {
             .into_response()
     }
 
-    async fn runner_apply(State(w): State<Shared>, Json(body): Json<Value>) -> StatusCode {
+    async fn runner_apply(State(w): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut w = w.lock().unwrap();
+        if w.refuses {
+            let why = json!({"error": "bad_request", "message": "'x' is there twice"});
+            return (StatusCode::BAD_REQUEST, Json(why)).into_response();
+        }
         let commit = body["commit"].as_str().unwrap().to_string();
         assert_eq!(body["files"][0]["path"], "app.py");
         w.applied.push(commit.clone());
         (w.held, w.seq) = (Some(commit), 0);
-        StatusCode::ACCEPTED
+        StatusCode::ACCEPTED.into_response()
     }
 
     async fn world() -> (
@@ -981,6 +1015,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_app_that_ends_its_pod_or_cannot_run_is_told_so() {
+        for (greedy, applied, words) in [(true, 2, "too much memory"), (false, 0, "is there twice")]
+        {
+            let (w, _cluster, previewer, _dir) = world().await;
+            {
+                let mut w = w.lock().unwrap();
+                (w.greedy, w.refuses, w.draft) = (greedy, !greedy, "c1".into());
+            }
+            let mut work = PreviewWork::default();
+            previewer.pass(&[preview("c1", true)], &mut work).await;
+            settle(&work).await;
+            let w = w.lock().unwrap();
+            let last = w.reports.last().unwrap();
+            assert_eq!(w.applied.len(), applied);
+            assert!(last.finished && !last.platform_failure);
+            assert!(last.message.as_ref().unwrap().contains(words), "{last:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_preview_nobody_asks_for_is_removed_and_a_release_is_not() {
         let (w, cluster, previewer, _dir) = world().await;
         let release = crate::manifests::build_deployment(
@@ -1012,6 +1066,7 @@ mod tests {
         settle(&work).await;
         let message = w.lock().unwrap().reports[0].message.clone().unwrap();
         assert!(message.contains("The app's code is not the reason"));
+        assert!(w.lock().unwrap().reports[0].platform_failure);
         assert!(message.contains("`unknown` are not set up"), "{message}");
         previewer.pass(std::slice::from_ref(&p), &mut work).await;
         assert!(work.workers.is_empty(), "it waits before it tries again");

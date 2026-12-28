@@ -951,43 +951,46 @@ async fn a_review_built_late_gets_a_revision_above_the_ones_applied() {
     let mut cluster = Cluster::default();
     let created = lab.create("Late Build").await;
     let slug = created.app.slug.clone();
-    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
-    let r1 = lab.deploy_ok(&slug, "d1").await;
+    let one = lab.save(&slug, "s1", "TITLE = 'one'\n").await;
+    lab.deploy_ok(&slug, "d1").await;
+    lab.build_and_serve(&mut cluster, &slug, 1).await;
     lab.save(&slug, "s2", "TITLE = 'two'\n").await;
-    lab.deploy_ok(&slug, "d2").await;
-    // Release 2 builds first and the deployer stamps it.
-    let r2 = lab.build_and_serve(&mut cluster, &slug, 2).await;
-    assert!(r2.dev.revision > r1.dev.revision);
+    let r2 = lab.deploy_ok(&slug, "d2").await;
+    // Release 3 is version one again. Its image exists, so the deployer stamps it at once.
+    let r3 = lab.deploy(&slug, "d3", Some(&one)).await;
+    assert_eq!(r3.status, StatusCode::OK, "{}", r3.text);
+    cluster.converge(&lab, Target::Dev).await;
+    let r3 = lab.release(&slug, 3).await;
+    assert!(r3.dev.revision > r2.dev.revision);
     let stamped = cluster.stamped(Target::Dev, &created.app.id);
-    assert_eq!(stamped, r2.dev.revision);
+    assert_eq!(stamped, r3.dev.revision);
 
-    // Release 1's build lands afterwards. The deployer refuses a first stamp below the
-    // app's highest, so the review needs a revision above release 2's.
-    let r1 = lab.release(&slug, 1).await;
+    // Release 2's build lands afterwards. The deployer refuses a first stamp below the
+    // app's highest, so the review needs a revision above release 3's.
     lab.parts
         .host
-        .set_build_state(&r1.release_id, BuildRunState::Succeeded);
-    let tracked = lab.release(&slug, 1).await;
-    let reply = lab.built(&tracked, &digest(1)).await;
+        .set_build_state(&r2.release_id, BuildRunState::Succeeded);
+    let tracked = lab.release(&slug, 2).await;
+    let reply = lab.built(&tracked, &digest(2)).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-    let r1 = lab.release(&slug, 1).await;
+    let r2 = lab.release(&slug, 2).await;
     assert!(
-        r1.dev.revision > stamped,
-        "release 1 at {} is not above the stamped {stamped}",
-        r1.dev.revision
+        r2.dev.revision > stamped,
+        "release 2 at {} is not above the stamped {stamped}",
+        r2.dev.revision
     );
     let entry = lab
         .desired(Target::Dev)
         .await
         .deployments
         .into_iter()
-        .find(|d| d.release_number == 1)
+        .find(|d| d.release_number == 2)
         .unwrap();
-    assert_eq!(entry.revision, r1.dev.revision);
-    assert_eq!(entry.image_digest.as_deref(), Some(digest(1).as_str()));
+    assert_eq!(entry.revision, r2.dev.revision);
+    assert_eq!(entry.image_digest.as_deref(), Some(digest(2).as_str()));
     cluster.converge(&lab, Target::Dev).await;
     assert_eq!(
-        lab.release(&slug, 1).await.dev.observed,
+        lab.release(&slug, 2).await.dev.observed,
         ObservedState::Serving
     );
 }
@@ -3671,7 +3674,7 @@ async fn a_preview_runs_the_pushed_commit_and_opens_only_for_its_owner() {
     assert_eq!(carol.status, StatusCode::NOT_FOUND);
     let other = Some(json!({ "commit": "a".repeat(40) }));
     let other = lab.json("POST", uri, DEV_BOB_UPN, other).await;
-    assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.text);
+    assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.text);
 
     // The dev deployer learns what to run and gets the files; the prod one gets neither.
     let list = "/deployer/v1/dev/previews";
@@ -3746,6 +3749,10 @@ async fn a_preview_runs_the_pushed_commit_and_opens_only_for_its_owner() {
         )
         .await;
     assert_eq!(late.json()["data"]["recorded"], false);
+    // Nor does another computer with the older version take the preview back.
+    let old = Some(json!({ "commit": app.draft_commit }));
+    let old = lab.json("POST", uri, DEV_BOB_UPN, old).await;
+    assert_eq!(old.status, StatusCode::CONFLICT, "{}", old.text);
     let changed: DesiredPreviews = data(
         lab.deployer(
             "GET",
@@ -3774,6 +3781,90 @@ async fn a_preview_runs_the_pushed_commit_and_opens_only_for_its_owner() {
     let idle: PreviewView = data(lab.json("GET", uri, DEV_BOB_UPN, None).await.json());
     assert_eq!(idle.state, PreviewState::Stopped);
     assert_eq!(start(next).await.state, PreviewState::Waiting);
+}
+
+/// A failure of the platform's own is tried again, and the owner then sees the real result.
+#[tokio::test]
+async fn a_platform_failure_is_replaced_by_the_next_report() {
+    let lab = Lab::new().await;
+    let app = lab.create("Retry").await;
+    let uri = "/api/v1/apps/retry/preview";
+    let list = "/deployer/v1/dev/previews";
+    let asked = lab.json("POST", uri, DEV_BOB_UPN, Some(json!({}))).await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.text);
+    let report_uri = format!("{list}/{}", app.app.id);
+    for (body, again) in [
+        (
+            json!({ "state": "failed", "finished": true, "platform_failure": true }),
+            true,
+        ),
+        (json!({ "state": "ready", "finished": true }), false),
+    ] {
+        let mut body = body;
+        body["commit"] = json!(app.draft_commit);
+        lab.deployer("POST", &report_uri, DEV_DEPLOYER, Some(body))
+            .await;
+        let desired: DesiredPreviews =
+            data(lab.deployer("GET", list, DEV_DEPLOYER, None).await.json());
+        assert_eq!(desired.previews[0].needs_report, again);
+        let seen: PreviewView = data(lab.json("GET", uri, DEV_BOB_UPN, None).await.json());
+        assert_eq!((seen.finished, seen.platform_failure), (true, again));
+    }
+}
+
+/// One person's previews and unbuilt releases never take everybody's room.
+#[tokio::test]
+async fn one_owner_has_only_so_many_previews_and_waiting_builds() {
+    let lab = Lab::with(|s| s.builds = agent_devbox_server::apps::Builds::Deployer).await;
+    let running = || async {
+        let list = "/deployer/v1/dev/previews";
+        let all: DesiredPreviews = data(lab.deployer("GET", list, DEV_DEPLOYER, None).await.json());
+        let mut slugs: Vec<_> = all.previews.into_iter().map(|p| p.slug).collect();
+        slugs.sort();
+        slugs
+    };
+    let names = [
+        "One",
+        "Second",
+        "Third A",
+        "Fourth AB",
+        "Fifth ABC",
+        "Sixth ABCD",
+    ];
+    let mut slugs = Vec::new();
+    for name in names {
+        let app = lab.create(name).await.app;
+        let uri = format!("/api/v1/apps/{}/preview", app.slug);
+        let asked = lab.json("POST", &uri, DEV_BOB_UPN, Some(json!({}))).await;
+        assert_eq!(asked.status, StatusCode::OK, "{}", asked.text);
+        slugs.push(app.slug);
+    }
+    let mut newest = slugs[1..].to_vec();
+    newest.sort();
+    assert_eq!(running().await, newest, "the oldest one stopped");
+
+    // A newer version of an app takes the place of one that still waits for its build.
+    lab.deploy_ok(&slugs[0], "r-1").await;
+    lab.save(&slugs[0], "s-1", "two").await;
+    lab.deploy_ok(&slugs[0], "r-2").await;
+    let first = lab.release(&slugs[0], 1).await;
+    assert_eq!(first.build, BuildStatus::Failed);
+    let to_build = lab.desired(Target::Dev).await.deployments;
+    let numbers: Vec<_> = to_build.iter().map(|d| d.release_number).collect();
+    assert_eq!(numbers, [2], "the deployer builds only the newer one");
+    assert!(first
+        .build_message
+        .unwrap()
+        .contains("release 2, replaced it"));
+    for (n, slug) in slugs[1..4].iter().enumerate() {
+        lab.deploy_ok(slug, &format!("other-{n}")).await;
+    }
+    let refused = lab.deploy(&slugs[4], "one-more", None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert!(refused.text.contains("still being prepared"));
+    // Its own newer version is no extra build.
+    lab.save(&slugs[0], "s-2", "three").await;
+    lab.deploy_ok(&slugs[0], "r-3").await;
 }
 
 /// With `--builds deployer` no pipeline is asked: the dev deployer takes the commit's files,
