@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use agent_devbox_protocol::{
     limits, reasons, AccessListResponse, AccessScope, AppStatus, AppSummary, BuildStatus,
-    ErrorCode, ExitCode, ObservedState, PreviewCheckState, PreviewState, PreviewView, ReleaseView,
-    RequestedState, SaveResponse, SaveStatus,
+    ErrorCode, ExitCode, ObservedState, PreviewCheckState, PreviewState, PreviewView, RejectedFile,
+    ReleaseView, RequestedState, SaveResponse, SaveStatus,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -599,16 +599,17 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
     }
     let changes = state.changes(&now);
     if ctx.dry_run {
-        let text = match changes.as_slice() {
+        let mut lines = vec![match changes.as_slice() {
             [] => "nothing changed since the last push".into(),
             some => format!("would push {}", say_paths(some)),
-        };
-        return dry(
-            ctx,
-            "push",
-            json!({ "changes": changes, "left_out": now.left_out }),
-            text,
-        );
+        }];
+        let not_saved = |s: &RejectedFile| format!("would NOT be saved: {}: {}", s.path, s.detail);
+        lines.extend(now.skipped.iter().map(not_saved));
+        lines.extend(left_out_lines(&now.left_out));
+        let data = json!({
+            "changes": changes, "rejected": now.skipped, "left_out": now.left_out,
+        });
+        return dry(ctx, "push", data, lines.join("\n"));
     }
     if now.files.is_empty() {
         return Err(CliError::with_hint(

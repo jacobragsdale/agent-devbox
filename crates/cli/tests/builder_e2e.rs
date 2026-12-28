@@ -464,6 +464,22 @@ async fn a_lost_answer_never_saves_or_creates_twice() {
 }
 
 #[tokio::test]
+async fn a_dry_run_also_names_what_would_be_left_out() {
+    let lab = Lab::new().await;
+    lab.done("", &["pull", "tracker"]).await;
+    lab.write("tracker/backend/big.csv", &"x".repeat(600_000));
+    lab.write("tracker/requirements.txt", "pandas\n");
+    let text = lab.done("tracker", &["push", "--dry-run"]).await;
+    for part in [
+        "would NOT be saved: backend/big.csv",
+        "left out: requirements.txt",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(lab.versions(), 1);
+}
+
+#[tokio::test]
 async fn the_result_of_another_push_is_never_shown_as_this_one() {
     let lab = Lab::new().await;
     lab.done("", &["pull", "tracker"]).await;
