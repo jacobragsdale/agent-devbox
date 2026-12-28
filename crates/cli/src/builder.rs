@@ -708,6 +708,7 @@ fn after_push(preview: Option<&PreviewView>, picture: bool) -> String {
     match preview {
         None => "tell the person what changed, in plain words".into(),
         Some(p) if is_failed(p) => "fix what failed, then run `agent-devbox push` again. Do not tell the person it works yet".into(),
+        Some(p) if p.state == PreviewState::Waiting => "run `agent-devbox status` in a minute. If it still says that the preview has not started, tell the person that their work is saved and that whoever runs Agent Devbox must look at it".into(),
         Some(p) if !p.finished => "run `agent-devbox status` in a few seconds to see the rest".into(),
         Some(p) => format!(
             "{}then tell the person what changed and give them {}. When they are happy with it, offer to share or publish it",
@@ -739,9 +740,10 @@ async fn wait_for_preview(ctx: &Ctx<'_>, state: &FolderState) -> CliResult<Previ
 fn preview_lines(p: &PreviewView) -> Vec<String> {
     let mut lines = vec![match p.state {
         PreviewState::Ready => format!("preview: {} (only the owner can open it)", p.url),
-        PreviewState::Waiting | PreviewState::Building => {
-            format!("preview: {} is still being prepared", p.url)
+        PreviewState::Waiting => {
+            "preview: not started yet. If that lasts, the part that runs previews may be down. The work is saved, and pushing again does not help".into()
         }
+        PreviewState::Building => format!("preview: {} is still being prepared", p.url),
         PreviewState::Failed => "preview: FAILED, the app does not start".into(),
         PreviewState::Stopped => {
             "preview: stopped because nobody used it for a while; the next push starts it".into()
@@ -1297,4 +1299,18 @@ pub async fn rollback(ctx: &Ctx<'_>, app: &AppArg, to: Option<u32>) -> CliResult
     let next = "give the person the link and say you cannot confirm it for them. The newer version stays saved. When they say it is done, run `agent-devbox status`".to_string();
     finish(ctx, json!({ "confirm": asked }), lines, next)?;
     Ok(ExitCode::Ok)
+}
+
+#[test]
+fn a_preview_nothing_picks_up_is_not_called_nearly_ready() {
+    let mut p: PreviewView = serde_json::from_value(json!({
+        "commit": "a", "state": "waiting", "url": "https://x-preview.review.example.com/",
+        "finished": false, "has_screenshot": false, "requested_at": "2026-12-20T09:00:00Z",
+    }))
+    .unwrap();
+    assert!(preview_lines(&p)[0].contains("not started yet"));
+    assert!(after_push(Some(&p), false).contains("their work is saved"));
+    p.state = PreviewState::Building;
+    assert!(preview_lines(&p)[0].ends_with("is still being prepared"));
+    assert!(after_push(Some(&p), false).contains("in a few seconds"));
 }

@@ -196,13 +196,14 @@ impl ApiClient {
                 hint,
             )
         } else {
-            CliError::new(
+            CliError::with_hint(
                 ErrorCode::RuntimeError,
                 format!(
                     "the connection to {} broke: {}",
                     self.base_url,
                     cause_of(&err)
                 ),
+                "Run the same command again. What was already saved is not saved twice.",
             )
         }
     }
