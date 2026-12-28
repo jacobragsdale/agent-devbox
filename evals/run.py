@@ -213,7 +213,7 @@ class Agent:
             args,
             stdin=sp.PIPE,
             stdout=sp.PIPE,
-            stderr=open(log.with_suffix(".err"), "a"),
+            stderr=open(log.with_suffix(".err"), "a"),  # noqa: SIM115 - open as long as the agent
             text=True,
         )
         self.turns = []

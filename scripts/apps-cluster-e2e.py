@@ -2,13 +2,16 @@
 """Cluster stage of the apps end-to-end check: the real deployer and gateway on a disposable
 K3s VM (docs/apps.md, docs/apps-operations.md).
 
-    scripts/apps-cluster-e2e.py [--keep]
+    scripts/apps-cluster-e2e.py [--keep] [--skip-build] [--dev-image IMAGE] [--runtime-image IMAGE]
+
+It needs the two images of the dashboard template, which scripts/template-check.sh builds
+(examples/apps-dashboard/docker-bake.hcl, targets dev and runtime).
 
 What runs:
 - One unprivileged container, adb-apps-e2e-vm, runs QEMU with KVM: only /dev/kvm is passed in
-  (with the device's group), all capabilities dropped, no-new-privileges, 5 GiB memory cap, host
+  (with the device's group), all capabilities dropped, no-new-privileges, 7 GiB memory cap, host
   network so that QEMU's user-mode forwards bind 127.0.0.1 and the guest's 10.0.2.2 is the host's
-  loopback. The guest is the Ubuntu 24.04 cloud image (sha256-checked), 4 GiB and 3 vCPUs, with
+  loopback. The guest is the Ubuntu 24.04 cloud image (sha256-checked), 6 GiB and 4 vCPUs, with
   K3s and its bundled Traefik. The K3s files come from the rancher/k3s image (Docker Hub), so
   nothing is fetched from GitHub. No privileged container, so the host's kernel settings stay
   as they are.
@@ -18,12 +21,13 @@ What runs:
 - What the Helm chart renders for the app side (alpine/helm:3.19.0, values from
   ci/apps-traefik-values.yaml plus target-scratch overrides: api off, deployers at
   replicas 0), the deploy/gateway/ files, a self-signed wildcard certificate per app namespace.
-- The Part 1 lab from scripts/apps-e2e.py: PostgreSQL, the real server (dev auth, local source,
-  the real pipeline/local-build.sh on the adb-apps-e2e-builder builder).
-- The real agent-devbox-deployer for dev and prod on the host, with the flags of the chart's
-  Deployments, a kubeconfig made from each one's own ServiceAccount token, --artifact-source dir
-  and --skopeo-path pointing at bin/skopeo-<target>, which runs a pinned skopeo image as a
-  container adb-apps-e2e-skopeo-<target>-<n> and removes it after each call.
+- The Part 1 lab from scripts/apps-e2e.py: PostgreSQL and the real server (dev auth, local
+  source, --builds deployer) on the host.
+- Both deployers in the cluster, as the chart deploys them: crates/deployer/Dockerfile around
+  this checkout's binary, their own ServiceAccounts, Secrets and NetworkPolicies. The dev one
+  runs previews and builds every release in a pod of its own.
+- A real browser, adb-apps-e2e-browser: Chromium of the development image, which can reach this
+  lab and nothing else. The management site is routed through the guest's Traefik for it.
 
 Everything lives under target-scratch/apps-e2e-vm/ and is deleted at the end (--keep leaves the
 directory, never the containers). Containers, volumes and the images this run pulled are removed
@@ -34,6 +38,8 @@ Exit status 1 when any check failed; 2 when the cluster could not be brought up 
 
 import argparse
 import base64
+import http.client
+import http.server
 import importlib.util
 import json
 import os
@@ -44,11 +50,13 @@ import signal
 import subprocess as sp
 import sys
 import tarfile
+import threading
 import time
 import traceback
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +67,7 @@ _spec.loader.exec_module(E)
 
 STATE = ROOT / "target-scratch" / "apps-e2e-vm"
 E.SCRATCH = STATE / "lab"
-expect, Failure, Blocked, run, http = E.expect, E.Failure, E.Blocked, E.run, E.http
+expect, Failure, Blocked, run = E.expect, E.Failure, E.Blocked, E.run
 BOB, CAROL, DANA = E.BOB, E.CAROL, E.DANA
 PORTAL, DEV_DOMAIN, PROD_DOMAIN = E.PORTAL, E.DEV_DOMAIN, E.PROD_DOMAIN
 
@@ -67,24 +75,23 @@ VM = "adb-apps-e2e-vm"
 REGISTRY = "adb-apps-e2e-registry"
 HELM = "adb-apps-e2e-helm"
 EXTRACT = "adb-apps-e2e-extract"
-SKOPEO = {target: [f"adb-apps-e2e-skopeo-{target}-{n}" for n in range(1, 5)] for target in ("dev", "prod")}
-CONTAINERS = [VM, REGISTRY, HELM, EXTRACT, *SKOPEO["dev"], *SKOPEO["prod"]]
+BROWSER = "adb-apps-e2e-browser"
+DEPLOYER_IMAGE = "adb-apps-e2e-deployer:lab"
+CONTAINERS = [VM, REGISTRY, HELM, EXTRACT, BROWSER]
 IMAGES = {
     "qemu": "tianon/qemu@sha256:38dc1896d4f04cf335f883d5c69e91b1c051a06b7c9be172e93228722ad5d4e3",
     "k3s": "rancher/k3s@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a",
     "kubectl": "registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21",
     "registry": "registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e",
-    "skopeo": "quay.io/skopeo/stable@sha256:a585e4a3b8a045baa87c7f1b2f940d6d299ebede85ab3f2419d52d2264eefc93",
     "helm": "alpine/helm:3.19.0",
 }
-IMAGE_TAGS = {"qemu": "native", "k3s": "v1.37.4-k3s1", "kubectl": "v1.37.4", "registry": "3.0.0",
-              "skopeo": "v1.21.0", "helm": "3.19.0"}
+IMAGE_TAGS = {"qemu": "native", "k3s": "v1.37.4-k3s1", "kubectl": "v1.37.4", "registry": "3.0.0", "helm": "3.19.0"}
 # Pulled by the guest's containerd from Docker Hub for the probe pods.
 PROBE_IMAGE = "docker.io/library/python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e"
 UBUNTU_URL = ("https://cloud-images.ubuntu.com/releases/noble/release-20261213/"
               "ubuntu-24.04-server-cloudimg-amd64.img")
 UBUNTU_SHA256 = "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2"
-GUEST_MEM_MB, GUEST_CPUS = 4096, 3
+GUEST_MEM_MB, GUEST_CPUS = 6144, 4
 GUEST_IP, HOST_FROM_GUEST = "10.0.2.15", "10.0.2.2"
 REG_HOST = "registry.contoso.test"
 SYSTEM_NS = "adb-system"
@@ -136,40 +143,6 @@ for name, host, port in targets:
 print(json.dumps(out))
 '''
 
-SKOPEO_WRAPPER = r'''#!/usr/bin/env python3
-# --skopeo-path for the __TARGET__ deployer: the pinned skopeo image as a container removed
-# after each call. The deployer asks the registry while it copies, so each call takes the first
-# exact name that no other call holds.
-import fcntl, os, subprocess, sys, time
-NAMES, IMAGE, LOG = __NAMES__, __IMAGE__, __LOG__
-MOUNTS = __MOUNTS__
-for NAME in NAMES:
-    held = open("%s.%s.lock" % (LOG, NAME), "w")
-    try:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except BlockingIOError:
-        held.close()
-else:
-    sys.exit("every skopeo container name is in use")
-subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
-cmd = ["docker", "run", "--rm", "--name", NAME, "--network", "host", "--add-host", __ADD_HOST__,
-       "--user", "%d:%d" % (os.getuid(), os.getgid()), "--memory", "512m", "--cap-drop", "ALL",
-       "--security-opt", "no-new-privileges", "-e", "TMPDIR=" + os.environ.get("TMPDIR", "/tmp"),
-       "-e", "HOME=/tmp"]
-for m in MOUNTS:
-    cmd += ["-v", m]
-started = time.time()
-proc = subprocess.run(cmd + [IMAGE] + sys.argv[1:], capture_output=True, text=True)
-subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
-with open(LOG, "a") as log:
-    log.write("%.1fs exit %d: skopeo %s\n%s" % (time.time() - started, proc.returncode,
-              " ".join(sys.argv[1:]), proc.stderr[-1500:]))
-sys.stdout.write(proc.stdout)
-sys.stderr.write(proc.stderr)
-sys.exit(proc.returncode)
-'''
-
 
 def mem_available_gib():
     return int(open("/proc/meminfo").read().split("MemAvailable:")[1].split()[0]) / (1024 * 1024)
@@ -206,7 +179,6 @@ def kill_pid_file(path):
 
 def leftovers():
     """An earlier run that died: its exact processes, containers and pulled images, its builder."""
-    kill_pid_file(STATE / "pids.json")
     kill_pid_file(E.SCRATCH / "pids.json")
     for name in CONTAINERS + [E.PG, E.BACKUP]:
         remove_container(name)
@@ -270,12 +242,12 @@ class Cluster:
         self.ports = {}
         self.pulled = []
         self.lab = None
-        self.deployers = {}
+        self.deployers = set()
         self.deployer_args = {}
         self.versions = {}
         self.chart_fixes = []
         self.created_builder = False
-        self.facts = {}
+        self.images = {}
 
     # -- bookkeeping ---------------------------------------------------------------------------
 
@@ -283,8 +255,6 @@ class Cluster:
         info = {"pulled": self.pulled, "builder": bool(self.lab and self.lab.created_builder),
                 "pulled_buildkit": bool(self.lab and self.lab.pulled_buildkit)}
         (STATE / "created.json").write_text(json.dumps(info))
-        pids = [p.pid for p in self.deployers.values() if p.poll() is None]
-        (STATE / "pids.json").write_text(json.dumps(pids))
 
     def pull(self, key):
         ref = IMAGES[key]
@@ -335,17 +305,20 @@ class Cluster:
     def prepare(self):
         avail = mem_available_gib()
         print(f"MemAvailable {avail:.1f} GiB", flush=True)
-        if avail < 8:
-            raise Blocked(f"only {avail:.1f} GiB of memory available; the cluster stage needs 8")
+        if avail < 9:
+            raise Blocked(f"only {avail:.1f} GiB of memory available; the cluster stage needs 9")
         if not Path("/dev/kvm").exists():
             raise Blocked("/dev/kvm does not exist")
+        for image in (self.opts.dev_image, self.opts.runtime_image):
+            if not docker_exists("image", image):
+                raise Blocked(f"there is no image {image}; scripts/template-check.sh builds it")
         for tool in ["docker", "ssh", "ssh-keygen", "qemu-img", "cloud-localds", "genisoimage", "openssl", "curl"]:
             if not shutil.which(tool):
                 raise Blocked(f"{tool} is not installed")
         for d in [self.vm, self.kube, self.chart, self.bin, self.logs, self.tmp, STATE / "payload"]:
             d.mkdir(parents=True, exist_ok=True)
         self.ports = {k: E.free_port() for k in ("ssh", "kapi", "https", "registry")}
-        for key in ["qemu", "k3s", "kubectl", "registry", "skopeo", "helm"]:
+        for key in ["qemu", "k3s", "kubectl", "registry", "helm"]:
             self.pull(key)
         t0 = time.monotonic()
         self.fetch_ubuntu()
@@ -446,7 +419,7 @@ WantedBy=multi-user.target
         remove_container(VM)
         run(["docker", "run", "-d", "--name", VM, "--network", "host", "--device", "/dev/kvm",
              "--group-add", str(kvm_gid), "--user", f"{self.uid}:{self.gid}", "--cap-drop", "ALL",
-             "--security-opt", "no-new-privileges", "--memory", "5g", "--memory-swap", "5g", "--pids-limit", "256",
+             "--security-opt", "no-new-privileges", "--memory", "7g", "--memory-swap", "7g", "--pids-limit", "256",
              "-v", f"{vm}:{vm}", "-w", str(vm), "--entrypoint", "qemu-system-x86_64", IMAGES["qemu"],
              "-name", "adb-apps-e2e", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", str(GUEST_CPUS),
              "-m", str(GUEST_MEM_MB), "-nodefaults", "-no-user-config", "-display", "none", "-vga", "none",
@@ -533,10 +506,32 @@ WantedBy=multi-user.target
              f"127.0.0.1:{self.ports['registry']}:5000", IMAGES["registry"]])
         E.wait_until(lambda: self.registry_get("/v2/")[0] == 200, 60, "the registry")
 
+    def push_images(self):
+        """The template's two images and the deployer's, in the lab's registry, by digest."""
+        context = STATE / "deployer-image"
+        context.mkdir()
+        run(["strip", "-o", context / "deployer", self.lab.bin / "agent-devbox-deployer"])
+        # The Dockerfile's build stage is replaced by this checkout's binary: same libc, minutes less.
+        run(["docker", "build", "-q", "-t", DEPLOYER_IMAGE, "-f", ROOT / "crates/deployer/Dockerfile",
+             "--build-context", f"build={context}", context], timeout=600)
+        for key, image, path in [("dev", self.opts.dev_image, "apps-dev/dashboard-dev"),
+                                 ("runtime", self.opts.runtime_image, "apps-dev/dashboard-runtime"),
+                                 ("deployer", DEPLOYER_IMAGE, "platform/deployer")]:
+            local = f"127.0.0.1:{self.ports['registry']}/{path}:lab"
+            run(["docker", "tag", image, local])
+            try:
+                run(["docker", "push", "-q", local], timeout=900)
+            finally:
+                run(["docker", "image", "rm", local], check=False)
+            digest = self.manifest_digest(path, "lab")
+            expect(digest, f"the registry has no {path}")
+            self.images[key] = f"{REG_HOST}:{self.ports['registry']}/{path}@{digest}"
+        print(f"images pushed: {list(self.images)}", flush=True)
+
     def registry_get(self, path, accept=None):
         headers = {"Accept": accept} if accept else {}
         try:
-            return http("GET", f"http://127.0.0.1:{self.ports['registry']}{path}", headers=headers, timeout=10)
+            return E.http("GET", f"http://127.0.0.1:{self.ports['registry']}{path}", headers=headers, timeout=10)
         except OSError:
             return 0, {}, b""
 
@@ -546,9 +541,17 @@ WantedBy=multi-user.target
         status, hdrs, _ = self.registry_get(f"/v2/{repo}/manifests/{ref}", accept)
         return hdrs.get("Docker-Content-Digest") if status == 200 else None
 
+    def layers(self, repo, digest):
+        """(digest, size) of each layer."""
+        accept = "application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+        status, _, raw = self.registry_get(f"/v2/{repo}/manifests/{digest}", accept)
+        expect(status == 200, f"no manifest {repo}@{digest}: {status}")
+        return [(layer["digest"], layer["size"]) for layer in json.loads(raw)["layers"]]
+
     def start_lab(self):
-        opts = argparse.Namespace(skip_build=False, keep=True, only=None)
+        opts = argparse.Namespace(skip_build=self.opts.skip_build, keep=True, only=None)
         self.lab = ClusterLab(opts)
+        self.lab.extra_server_args = ["--builds", "deployer"]
         self.lab.setup()
         self.record()
         print(f"API on {self.lab.url}", flush=True)
@@ -563,11 +566,16 @@ WantedBy=multi-user.target
                 "gateway": {"authzUrl": f"http://{HOST_FROM_GUEST}:{port}/gateway/v1/authz"},
                 "authService": {"type": "EndpointSlice", "addresses": [HOST_FROM_GUEST], "port": port},
                 "deployer": {
+                    "image": {"repository": self.images["deployer"].partition("@")[0], "tag": "lab",
+                              "pullPolicy": "IfNotPresent"},
                     "apiUrl": f"http://{HOST_FROM_GUEST}:{port}",
                     "apiEgress": {"cidrs": [f"{HOST_FROM_GUEST}/32"], "ports": [port]},
                     "kubeApiEgress": {"cidrs": [f"{GUEST_IP}/32"], "ports": [6443]},
                     "intervalSecs": 3,
-                    "dev": {"replicas": 0, "registry": f"{REG_HOST}:{reg}/apps-dev", "insecureRegistry": True,
+                    "dev": {"replicas": 0, "artifactSource": "pod",
+                            "runtimeImages": {"dashboard": self.images["runtime"]},
+                            "preview": {"images": {"dashboard": self.images["dev"]}},
+                            "registry": f"{REG_HOST}:{reg}/apps-dev", "insecureRegistry": True,
                             "registryEgress": {"cidrs": [f"{HOST_FROM_GUEST}/32"], "ports": [reg]},
                             "secretKeys": {"registryAuth": ""}},
                     "prod": {"replicas": 0, "registry": f"{REG_HOST}:{reg}/apps-prod",
@@ -607,6 +615,13 @@ WantedBy=multi-user.target
         (self.logs / "chart-apply.log").write_text(out.stdout + out.stderr)
         expect(out.returncode == 0, f"kubectl apply of the rendered chart failed: {out.stderr.strip()[-1500:]}")
         c.note(f"applied {len(out.stdout.splitlines())} objects")
+        for target in APP_NS:
+            token = (self.lab.secrets / f"deployer-{target}.token").read_text()
+            self.kubectl("apply", "-f", "-", input=json.dumps({
+                "apiVersion": "v1", "kind": "Secret", "stringData": {"token": token},
+                "metadata": {"name": f"agent-devbox-deployer-{target}", "namespace": SYSTEM_NS}}))
+        self.kubectl("apply", "-f", "-", input=json.dumps(self.lab_only()))
+        self.kubectl("-n", "kube-system", "rollout", "restart", "deploy/coredns")
         gateway = (ROOT / "deploy/gateway/k3s-traefik-config.yaml").read_text()
         self.kubectl("apply", "-f", "-", input=gateway)
         for target, ns in APP_NS.items():
@@ -631,6 +646,27 @@ WantedBy=multi-user.target
         args = E.wait_until(traefik_configured, 300, "Traefik restarted with deploy/gateway/k3s-traefik-config.yaml",
                             interval=5)
         c.note("Traefik args now include " + ", ".join(a for a in args.split() if "alias" in a or "ExternalName" in a))
+
+    def lab_only(self):
+        """What this lab needs besides the chart: the registry's name in the cluster's DNS, and the management site,
+        which runs on the host, behind the guest's Traefik like the apps."""
+        port, name = self.lab.port, "e2e-portal"
+        meta = {"name": name, "namespace": SYSTEM_NS}
+        backend = {"service": {"name": name, "port": {"number": 80}}}
+        return {"apiVersion": "v1", "kind": "List", "items": [
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "coredns-custom", "namespace": "kube-system"},
+             "data": {"e2e.server": f"{REG_HOST}:53 {{\n  hosts {{\n    {HOST_FROM_GUEST} {REG_HOST}\n  }}\n}}\n"}},
+            {"apiVersion": "v1", "kind": "Service", "metadata": meta,
+             "spec": {"clusterIP": "None", "ports": [{"name": "http", "port": 80, "targetPort": port}]}},
+            {"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+             "metadata": {**meta, "labels": {"kubernetes.io/service-name": name}},
+             "ports": [{"name": "http", "port": port}], "endpoints": [{"addresses": [HOST_FROM_GUEST]}]},
+            {"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+             "metadata": {**meta, "annotations": {"traefik.ingress.kubernetes.io/router.entrypoints": "websecure",
+                                                  "traefik.ingress.kubernetes.io/router.tls": "true"}},
+             "spec": {"ingressClassName": "traefik", "rules": [{"host": PORTAL.split("//", 1)[1], "http": {
+                 "paths": [{"path": "/", "pathType": "Prefix", "backend": backend}]}}]}},
+        ]}
 
     def apply_secret_middleware(self, ns):
         """deploy/gateway/traefik-gateway-secret.yaml as its comment says, envsubst done here."""
@@ -657,64 +693,77 @@ WantedBy=multi-user.target
         path.chmod(0o600)
         return path
 
-    def skopeo_wrapper(self, target, work):
-        mounts = [f"{work}:{work}"]
-        if target == "dev":
-            builds = self.lab.source / "builds"
-            mounts.append(f"{builds}:{builds}:ro")
-        path = self.bin / f"skopeo-{target}"
-        path.write_text(SKOPEO_WRAPPER.replace("__TARGET__", target).replace("__NAMES__", repr(SKOPEO[target]))
-                        .replace("__IMAGE__", repr(IMAGES["skopeo"]))
-                        .replace("__LOG__", repr(str(self.logs / f"skopeo-{target}.log")))
-                        .replace("__MOUNTS__", repr(mounts))
-                        .replace("__ADD_HOST__", repr(f"{REG_HOST}:127.0.0.1")))
-        path.chmod(0o755)
-        return path
-
-    def deployer_command(self, target, once=False):
-        """The chart Deployment's args, with host paths for the files the pod would mount."""
-        dep = self.kjson("-n", SYSTEM_NS, "get", "deploy", f"agent-devbox-deployer-{target}")
-        container = dep["spec"]["template"]["spec"]["containers"][0]
-        args = list(container["args"])
+    def deployer_once(self, target):
+        """One pass on the host, with the chart's args and the deployer's own ServiceAccount token."""
+        args = list(self.deployer_args[target])
         work = STATE / f"work-{target}"
         work.mkdir(exist_ok=True)
-        replace = {"--api-url": self.lab.url, "--token-file": self.lab.secrets / f"deployer-{target}.token",
-                   "--work-dir": work / "deployer", "--artifact-dir": self.lab.source / "builds"}
-        out, i = [], 0
-        while i < len(args):
-            flag = args[i]
-            if flag in replace:
-                out += [flag, str(replace[flag])]
-                i += 2
-                continue
-            out.append(flag)
-            i += 1
-        out += ["--skopeo-path", str(self.skopeo_wrapper(target, work))]
-        if once:
-            out.append("--once")
-        self.deployer_args[target] = args
+        for flag, value in {"--api-url": self.lab.url, "--work-dir": work / "deployer",
+                            "--token-file": self.lab.secrets / f"deployer-{target}.token"}.items():
+            args[args.index(flag) + 1] = str(value)
         env = {"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work), "RUST_LOG": "info",
                "KUBECONFIG": str(self.kube / f"deployer-{target}.kubeconfig"), "NO_PROXY": "127.0.0.1,localhost"}
-        return [str(self.lab.bin / "agent-devbox-deployer"), *out], env
+        return run([self.lab.bin / "agent-devbox-deployer", *args, "--once"], check=False, timeout=300, env=env, cwd=STATE)
 
     def start_deployer(self, target):
-        cmd, env = self.deployer_command(target)
-        log = open(self.logs / f"deployer-{target}.log", "ab")
-        log.write(f"\n=== start {time.strftime('%H:%M:%S')} {' '.join(cmd)}\n".encode())
-        log.flush()
-        self.deployers[target] = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, env=env, cwd=STATE)
-        self.record()
+        name = f"agent-devbox-deployer-{target}"
+        dep = self.kjson("-n", SYSTEM_NS, "get", "deploy", name)
+        self.deployer_args[target] = dep["spec"]["template"]["spec"]["containers"][0]["args"]
+        self.kubectl("-n", SYSTEM_NS, "scale", "deploy", name, "--replicas=1")
+        self.kubectl("-n", SYSTEM_NS, "rollout", "status", "deploy", name, "--timeout=180s", timeout=200)
+        self.deployers.add(target)
+
+    def deployer_log(self, target):
+        """All of this deployer's log so far: the pods that are gone, then the one that runs."""
+        path = self.logs / f"deployer-{target}.log"
+        text = path.read_text() if path.exists() else ""
+        if target in self.deployers:
+            text += self.kubectl("-n", SYSTEM_NS, "logs", f"deploy/agent-devbox-deployer-{target}", "--tail=-1").stdout
+        return text
+
+    def deployer_events(self, target):
+        return [json.loads(line) for line in self.deployer_log(target).splitlines() if line.startswith("{")]
 
     def stop_deployer(self, target):
-        proc = self.deployers.pop(target, None)
-        if proc and proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=20)
-            except sp.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        self.record()
+        if target not in self.deployers:
+            return
+        (self.logs / f"deployer-{target}.log").write_text(self.deployer_log(target))
+        self.deployers.discard(target)
+        name = f"agent-devbox-deployer-{target}"
+        self.kubectl("-n", SYSTEM_NS, "scale", "deploy", name, "--replicas=0")
+        self.kubectl("-n", SYSTEM_NS, "wait", "--for=delete", "pod", "-l",
+                     f"app.kubernetes.io/component=deployer-{target}", "--timeout=90s", timeout=100)
+
+    # -- a browser, and people's computers --------------------------------------------------------
+
+    def start_browser(self):
+        remove_container(BROWSER)
+        script = STATE / "browse.mjs"
+        shutil.copyfile(ROOT / "evals/browse.mjs", script)
+        script.chmod(0o644)
+        run(["docker", "run", "-d", "--name", BROWSER, "--network", "host", "--memory", "1536m", "--cpus", "2",
+             "-v", f"{script}:/browse.mjs:ro", "-e", f"PORT={self.ports['https']}", self.opts.dev_image, "sleep", "infinity"])
+
+    def browse(self, user, url, steps=(), shot=None):
+        """Opens `url` as `user` in Chromium: its final URL, status, text and errors."""
+        ask = json.dumps({"user": user, "url": url, "steps": list(steps)})
+        done = run(["docker", "exec", "-i", BROWSER, "node", "/browse.mjs"], input=ask, timeout=90)
+        page = json.loads(done.stdout)
+        png = base64.b64decode(page.pop("png", "") or "")
+        if shot and png:
+            (self.logs / f"{shot}.png").write_bytes(png)
+        return page
+
+    def builder(self, user, folder, *args, proxy=None, timeout=300):
+        """The commands people use, as `user`, in a folder of their computer."""
+        home = STATE / "people" / user.split("@")[0]
+        home.mkdir(parents=True, exist_ok=True)
+        env = {"HOME": str(home), "PATH": "/usr/bin", "AGENT_DEVBOX_URL": self.lab.url, "AGENT_DEVBOX_DEV_USER": user}
+        if proxy:
+            env["http_proxy"] = proxy
+        t0 = time.monotonic()
+        done = run([self.lab.bin / "agent-devbox", *args], check=False, timeout=timeout, env=env, cwd=folder or home)
+        return done.returncode, done.stdout + done.stderr, time.monotonic() - t0
 
     # -- traffic through Traefik --------------------------------------------------------------
 
@@ -793,13 +842,16 @@ WantedBy=multi-user.target
         self.kubectl("-n", PROBE_NS, "wait", "--for=condition=Ready", "pod/probe", "--timeout=300s", timeout=320)
 
     def cleanup(self):
-        for target in list(self.deployers):
-            self.stop_deployer(target)
+        for target in list(self.deployers):  # Its log is worth more than its life.
+            try:
+                (self.logs / f"deployer-{target}.log").write_text(self.deployer_log(target))
+            except Exception as err:  # noqa: BLE001
+                print(f"no log of the {target} deployer: {err}")
         if self.lab:
             self.lab.cleanup(keep=True)
         for name in CONTAINERS:
             remove_container(name)
-        for ref in self.pulled:
+        for ref in [*self.pulled, DEPLOYER_IMAGE]:
             if docker_exists("image", ref):
                 run(["docker", "image", "rm", ref], check=False)
         if (STATE / "created.json").exists():
@@ -862,9 +914,14 @@ def c1_release_on_cluster(c, cl):
     ctr = spec["containers"][0]
     expected_image = f"{REG_HOST}:{cl.ports['registry']}/apps-dev/{app['id']}@{r1['image_digest']}"
     pushed = cl.manifest_digest(f"apps-dev/{app['id']}", r1["image_digest"])
-    skopeo_log = (cl.logs / "skopeo-dev.log").read_text() if (cl.logs / "skopeo-dev.log").exists() else ""
-    copies = [line for line in skopeo_log.splitlines() if "skopeo copy" in line]
-    c.note(f"skopeo calls by the dev deployer: {[re.sub(r'/home/\S+/', '.../', l)[:220] for l in copies]}")
+    imported = [e["fields"] for e in cl.deployer_events("dev") if e["fields"].get("message") == "build imported"]
+    layers = cl.layers(f"apps-dev/{app['id']}", r1["image_digest"])
+    base = cl.layers("apps-dev/dashboard-runtime", cl.images["runtime"].partition("@")[2])
+    c.note(f"the dev deployer's own build: {imported}; image: the runtime image's {len(base)} layers and "
+           f"{len(layers) - len(base)} of the app, {sum(n for _, n in layers[len(base):]) / 1024:.0f} KiB")
+    expect(len(layers) == len(base) + 1 and layers[:len(base)] == base, "the release is not one layer on the runtime image")
+    expect(not [o for o in cl.kjson("-n", APP_NS["dev"], "get", "deploy,svc")["items"]
+                if o["metadata"]["name"].endswith("-build")], "a build pod was left behind")
     c.note(f"registry apps-dev/{app['id']}@{r1['image_digest'][:19]}: Docker-Content-Digest {str(pushed)[:19]}")
     expect(pushed == r1["image_digest"], "the registry does not hold the release's digest")
     expect(ctr["image"] == expected_image, f"Deployment image {ctr['image']} != {expected_image}")
@@ -894,6 +951,263 @@ def c1_release_on_cluster(c, cl):
     expect("@sha256:" in pod["spec"]["containers"][0]["image"], "the pod's image is not referenced by digest")
 
 
+GOOD_CHECKS = "checks: page build ok, types ok, page tests ok, API tests ok, page opens ok"
+PREVIEW = {}
+
+
+def seconds(values):
+    return ", ".join(f"{v:.1f}" for v in values) + " s"
+
+
+def pushed(cl, folder, message, user=BOB, **kwargs):
+    code, text, took = cl.builder(user, folder, "push", "-m", message, **kwargs)
+    expect(code == 0, f"push {message!r} exited {code}: {text[-900:]}")
+    return text, took
+
+
+def edit(path, old, new):
+    text = path.read_text()
+    expect(old in text, f"{path.name} does not hold {old!r}")
+    path.write_text(text.replace(old, new, 1))
+
+
+def p1_preview(c, cl):
+    """Create, push, look, change: the loop people spend their day in."""
+    code, text, took = cl.builder(BOB, None, "create", "Cluster preview", "--purpose", "See that previews work on a cluster.")
+    expect(code == 0, f"create exited {code}: {text}")
+    folder = STATE / "people/bob/cluster-preview"
+    c.note(f"create {took:.1f}s")
+    page = folder / "frontend/src/pages/dashboard.tsx"
+    heading = re.search(r'title="([^"]+)"', page.read_text()).group(1)
+    edit(page, f'title="{heading}"', 'title="Seen on K3s 0"')
+    text, took = pushed(cl, folder, "First")
+    expect(GOOD_CHECKS in text and (folder / ".adb/screenshot.png").stat().st_size > 5000, f"first push: {text}")
+    url = re.search(r"preview: (https://\S+)", text).group(1)
+    host = urllib.parse.urlsplit(url).hostname
+    c.note(f"first push, which also starts the pod: {took:.1f}s with all checks; {url}")
+    times = []
+    for n in range(1, 5):
+        edit(page, f'title="Seen on K3s {n - 1}"', f'title="Seen on K3s {n}"')
+        text, took = pushed(cl, folder, f"Change {n}")
+        expect(GOOD_CHECKS in text, f"push {n}: {text}")
+        times.append(took)
+    c.note(f"four small changes, each with all checks and a picture: {seconds(times)}")
+    seen = cl.browse(BOB, url, shot="preview-owner")
+    expect(seen["status"] == 200 and "Seen on K3s 4" in seen["text"] and not seen["errors"], f"Bob sees {seen}")
+
+    edit(page, 'title="Seen on K3s 4"', "title={4 as string}")
+    code, text, took = cl.builder(BOB, folder, "push", "-m", "Broken")
+    expect("types FAILED" in text and "dashboard.tsx" in text, f"a type error gave: {text}")
+    edit(page, "title={4 as string}", 'title="Seen on K3s 5"')
+    pushed(cl, folder, "Repaired")
+    c.note(f"a type error comes back with its file and line in {took:.1f}s, exit {code}")
+    PREVIEW.update(folder=folder, page=page, url=url, host=host, app=json.loads((folder / ".adb/app.json").read_text()))
+
+
+def preview_pod(cl):
+    name = f"app-{PREVIEW['app']['app_id']}-preview"
+    return next((p for p in cl.app_pods("dev", name) if cl.pod_ready(p) and not p["metadata"].get("deletionTimestamp")), None)
+
+
+def p2_preview_pod(c, cl):
+    """What runs unreviewed code can reach nothing, and nobody but the gateway and the deployer can reach it."""
+    pod = E.wait_until(lambda: preview_pod(cl), 60, "the preview pod")
+    spec, name = pod["spec"], pod["metadata"]["name"]
+    ctr = spec["containers"][0]
+    csc = {**spec.get("securityContext", {}), **ctr.get("securityContext", {})}
+    env = {e["name"]: e.get("value") for e in ctr.get("env", [])}
+    vols = [k for v in spec.get("volumes", []) for k in v if k != "name"]
+    c.note(f"pod {name}: env {sorted(env)}; volumes {vols}; {csc}")
+    expect(spec.get("automountServiceAccountToken") is False and csc.get("readOnlyRootFilesystem") is True
+           and csc.get("runAsNonRoot") is True and set(vols) <= {"emptyDir"}, "the preview pod is not locked down")
+    expect(re.fullmatch(r"[0-9a-f]{64}", env.get("ADB_PREVIEW_TOKEN_SHA256") or "") and not any(
+        "TOKEN" in k and k != "ADB_PREVIEW_TOKEN_SHA256" for k in env), "the pod holds more than the token's hash")
+    targets = [["api", HOST_FROM_GUEST, cl.lab.port], ["registry", HOST_FROM_GUEST, cl.ports["registry"]],
+               ["kube-api", "10.43.0.1", 443], ["node", GUEST_IP, 6443], ["public", "1.1.1.1", 443]]
+    out = cl.kubectl("-n", APP_NS["dev"], "exec", name, "--", "python3", "-c", CONTAINMENT_PROBE, json.dumps(targets), timeout=90)
+    result = json.loads(out.stdout)
+    c.note(f"from the preview pod: {result}")
+    expect(not [v for v in result.values() if v == "connected" or v.startswith("answered")], "the preview pod reached something")
+    cl.probe_pod()
+    ip = pod["status"]["podIP"]
+    out = cl.kubectl("-n", PROBE_NS, "exec", "probe", "--", "python3", "-c", CONTAINMENT_PROBE,
+                     json.dumps([["app 8080", ip, 8080], ["runner 9000", ip, 9000]]), timeout=90)
+    result = json.loads(out.stdout)
+    c.note(f"from another namespace to the pod: {result}")
+    expect("connected" not in result.values(), "another pod reached the preview pod")
+
+
+def p3_two_computers(c, cl):
+    """Two computers push at the same moment: one is saved, the other is told, and nothing is lost."""
+    laptop, page = PREVIEW["folder"], PREVIEW["page"]
+    desktop = STATE / "people/bob/desktop"
+    desktop.mkdir()
+    code, text, _ = cl.builder(BOB, desktop, "pull", PREVIEW["app"]["slug"])
+    expect(code == 0, f"pull exited {code}: {text}")
+    other = desktop / PREVIEW["app"]["slug"]
+    edit(page, 'title="Seen on K3s 5"', 'title="From the laptop"')
+    (other / "PROJECT.md").write_text((other / "PROJECT.md").read_text() + "\n- Written on the desktop.\n")
+    with ThreadPoolExecutor(2) as pool:
+        both = list(pool.map(lambda f: (f, cl.builder(BOB, f, "push", "-m", "At once")), (laptop, other)))
+    won = [f for f, (code, _, _) in both if code == 0]
+    lost = [(f, text) for f, (code, text, _) in both if code != 0]
+    expect(len(won) == 1 and len(lost) == 1 and "agent-devbox pull" in lost[0][1], f"two pushes at once: {both}")
+    folder = lost[0][0]
+    code, text, _ = cl.builder(BOB, folder, "pull")
+    expect(code == 0, f"pull after the refusal exited {code}: {text}")
+    text, took = pushed(cl, folder, "After pulling")
+    expect(GOOD_CHECKS in text, f"push after pulling: {text}")
+    seen = cl.browse(BOB, PREVIEW["url"])
+    expect("From the laptop" in seen["text"], f"the preview lost the laptop's change: {seen['text'][:300]}")
+    code, text, _ = cl.builder(BOB, laptop, "pull")
+    expect(code == 0 and "Written on the desktop" in (laptop / "PROJECT.md").read_text(), f"the desktop's change is lost: {text}")
+    c.note(f"{folder.name if folder != laptop else 'laptop'} was refused, pulled and pushed again ({took:.1f}s); both changes are there")
+
+
+def p4_lost_reply(c, cl):
+    """The save arrives and its answer does not: the next push finds it, and saves nothing twice."""
+    folder, page = PREVIEW["folder"], PREVIEW["page"]
+    repo = cl.lab.repo_id(PREVIEW["app"]["slug"])
+    count = lambda: int(cl.lab.git(repo, "rev-list", "--count", "--all").stdout)  # noqa: E731
+    before = count()
+    edit(page, 'title="From the laptop"', 'title="The answer was lost"')
+    with LossyProxy(cl.lab.port) as lossy:
+        code, text, _ = cl.builder(BOB, folder, "push", "-m", "Lost", proxy=lossy.url)
+        expect(lossy.dropped >= 1, "no answer was dropped")
+        c.note(f"push whose answer was dropped {lossy.dropped} time(s): exit {code}: {text.strip().splitlines()[0][:160]}")
+    between = count()
+    text, took = pushed(cl, folder, "Lost")
+    after = count()
+    c.note(f"commits before {before}, after the lost answer {between}, after the next push {after}")
+    expect(between == before + 1 and after == between, "the lost save was saved twice or not at all")
+    expect("The answer was lost" in cl.browse(BOB, PREVIEW["url"])["text"], "the preview does not show the save")
+
+
+class LossyProxy:
+    """Passes requests to the API, and closes the connection in place of each answer to a save."""
+
+    def __init__(self, port):
+        self.port, self.dropped = port, 0
+
+    def __enter__(self):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def handle_any(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+                conn = http.client.HTTPConnection("127.0.0.1", outer.port, timeout=60)
+                conn.request(self.command, re.sub(r"^http://[^/]+", "", self.path), body=body or None, headers=headers)
+                answer = conn.getresponse()
+                raw = answer.read()
+                if self.command == "POST" and self.path.endswith("/save"):
+                    outer.dropped += 1
+                    self.close_connection = True
+                    return
+                self.send_response(answer.status)
+                for k, v in answer.getheaders():
+                    if k.lower() not in ("transfer-encoding", "content-length", "connection"):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = do_PUT = do_DELETE = handle_any
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+
+
+def p5_crashes(c, cl):
+    """The pod dies, then the deployer: the preview comes back by itself and the next push works."""
+    folder, page = PREVIEW["folder"], PREVIEW["page"]
+
+    def shows(text):
+        status, _, _, _ = cl.proxy(PREVIEW["host"], "/", cookie=session)
+        return status == 200 and text in cl.browse(BOB, PREVIEW["url"])["text"]
+
+    session, _ = cl.proxy_sign_in(BOB, PREVIEW["host"])
+    name = preview_pod(cl)["metadata"]["name"]
+    t0 = time.monotonic()
+    cl.kubectl("-n", APP_NS["dev"], "delete", "pod", name, "--grace-period=0", "--force")
+    E.wait_until(lambda: (p := preview_pod(cl)) and p["metadata"]["name"] != name, 120, "a new preview pod")
+    E.wait_until(lambda: shows("The answer was lost"), 120, "the preview after its pod died", interval=1)
+    c.note(f"preview pod killed: the same page is back {time.monotonic() - t0:.0f}s later, with no push")
+    before = preview_pod(cl)["metadata"]["name"]
+    cl.stop_deployer("dev")
+    expect(shows("The answer was lost"), "the preview went away with the deployer")
+    edit(page, 'title="The answer was lost"', 'title="After the restart"')
+    code, text, took = cl.builder(BOB, folder, "push", "-m", "While the deployer is down", timeout=240)
+    c.note(f"push while the deployer is down: exit {code} in {took:.0f}s: {text.strip().splitlines()[-1][:200]}")
+    t0 = time.monotonic()
+    cl.start_deployer("dev")
+    E.wait_until(lambda: shows("After the restart"), 120, "the saved change after the deployer is back", interval=1)
+    c.note(f"deployer back: the saved change shows {time.monotonic() - t0:.0f}s later in "
+           f"{'the same' if preview_pod(cl)['metadata']['name'] == before else 'a new'} pod")
+
+
+def p6_links(c, cl):
+    """Every link a command prints, opened by a stranger, a viewer, an approver and the owner."""
+    folder, slug = PREVIEW["folder"], PREVIEW["app"]["slug"]
+    lab = cl.lab
+    table = []
+
+    def opens(who, user, what, url, want, text=None):
+        seen = cl.browse(user, url, shot=f"link-{what}-{who}".replace(" ", "-"))
+        table.append(f"{what} as {who}: {seen['status']}")
+        expect(seen["status"] in want and (text is None or text in seen["text"]),
+               f"{what} as {who} answered {seen['status']} {seen['text'][:300]!r} {seen['errors'][:3]}")
+        return seen
+
+    def confirm_all(also=None):
+        for p in lab.api(BOB, "GET", f"/api/v1/apps/{slug}")[1]["pending_confirmations"]:
+            right = (BOB, "owner") if p["required_role"] == "owner" else (DANA, "approver")
+            if also:
+                opens("stranger", CAROL, "confirmation", p["url"], (403, 404))
+            seen = opens(right[1], right[0], "confirmation", p["url"], (200,))
+            done = cl.browse(right[0], p["url"], steps=[{"click": 'button[value="confirm"]'}], shot="confirmed")
+            expect(not [e for e in done["errors"] if "page error" in e], f"confirming: {done} {seen['text'][:200]}")
+
+    opens("owner", BOB, "preview", PREVIEW["url"], (200,), "After the restart")
+    for who, user in (("stranger", CAROL), ("approver", DANA)):
+        opens(who, user, "preview", PREVIEW["url"], (403, 404))
+    opens("unknown account", "mallory@contoso.com", "preview", PREVIEW["url"], (401, 403))
+
+    t0 = time.monotonic()
+    code, text, took = cl.builder(BOB, folder, "share", CAROL)
+    expect(code == 0, f"share exited {code}: {text}")
+    c.note(f"share: a release built in a pod of its own, pushed and serving in {took:.0f}s")
+    review = lab.api(BOB, "GET", f"/api/v1/apps/{slug}")[1]["reviews"][0]["dev"]["url"]
+    opens("stranger", CAROL, "review before confirming", review, (403, 404))
+    confirm_all(also=True)
+    opens("viewer", CAROL, "review", review, (200,), "After the restart")
+    opens("viewer", CAROL, "preview", PREVIEW["url"], (403, 404))
+    opens("stranger", DANA, "review", review, (403, 404))
+
+    code, text, took = cl.builder(BOB, folder, "publish")
+    expect(code == 0, f"publish exited {code}: {text}")
+    confirm_all()
+    E.wait_until(lambda: "is live" in (out := cl.builder(BOB, folder, "status")[1]) and out, 180, "status to say it is live", interval=2)
+    live = f"https://{slug}.{PROD_DOMAIN}/"
+    expect(live.rstrip("/") in cl.builder(BOB, folder, "status")[1], "status does not give the live link")
+    opens("owner", BOB, "live app", live, (200,), "After the restart")
+    opens("viewer", CAROL, "live app", live, (200, 403))
+    code, text, _ = cl.builder(BOB, folder, "unshare", CAROL)
+    expect(code == 0, f"unshare exited {code}: {text}")
+    opens("removed viewer", CAROL, "review", review, (403, 404))
+    opens("removed viewer", CAROL, "live app", live, (403, 404))
+    c.note("; ".join(table))
+    c.note(f"share to live, with every page opened: {time.monotonic() - t0:.0f}s")
+
+
 def c4a_promote(c, cl):
     lab, app, r1 = cl.lab, S["app"], S["r1"]
     asked = lab.cli_ok(BOB, "release", "request", SLUG, "1")
@@ -902,21 +1216,20 @@ def c4a_promote(c, cl):
     view = wait_view(lab, 1, lambda v: v["prod"]["observed"] == "serving", "release 1 serving on prod", timeout=600)
     main = lab.git(S["repo"], "rev-parse", "main").stdout.strip()
     pushed = cl.manifest_digest(f"apps-prod/{app['id']}", r1["image_digest"])
-    log = (cl.logs / "skopeo-prod.log").read_text() if (cl.logs / "skopeo-prod.log").exists() else ""
-    copies = [line for line in log.splitlines() if "skopeo copy" in line]
+    copies = [e["fields"] for e in cl.deployer_events("prod") if e["fields"].get("message") == "image copied"]
     dep = cl.deployment("prod", f"app-{app['id']}-r1")
     image = dep["spec"]["template"]["spec"]["containers"][0]["image"] if dep else None
     ingress = cl.kjson("-n", APP_NS["prod"], "get", "ingress", f"app-{app['id']}")
     backend = ingress["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"]
     c.note(f"portal confirm -> prod serving {time.monotonic() - t0:.0f}s later at revision {view['prod']['revision']}; "
            f"main {main[:12]} (release 1 commit {r1['source_commit'][:12]})")
-    c.note(f"prod skopeo: {[re.sub(r'--\S+ ', '', l)[:200] for l in copies]}")
+    c.note(f"prod copies: {copies}")
     c.note(f"registry apps-prod/{app['id']}@{r1['image_digest'][:19]}: {str(pushed)[:19]}; Deployment image ...{str(image)[-80:]}; "
            f"Ingress app-{app['id']} -> Service {backend}")
     expect(main == r1["source_commit"], "main did not move to release 1")
     expect(pushed == r1["image_digest"] and image and image.endswith("@" + r1["image_digest"]),
            "prod does not serve the dev digest copied into the prod repository")
-    expect(any("docker://" in l and "@sha256:" in l for l in copies), "the prod copy was not by digest")
+    expect(copies, "the prod deployer copied no image")
     pods = E.wait_until(lambda: [p for p in cl.app_pods("prod", f"app-{app['id']}-r1") if cl.pod_ready(p)], 300,
                         "prod pod Ready")
     S["prod_pod"] = pods[0]["metadata"]["name"]
@@ -1145,8 +1458,7 @@ def c4c_rollback(c, cl):
 def c7_deployer_logs(c, cl):
     """Every pass of both long-running deployers, read back from their logs."""
     for target in APP_NS:
-        lines = (cl.logs / f"deployer-{target}.log").read_text(errors="replace").splitlines()
-        events = [json.loads(line) for line in lines if line.startswith("{")]
+        events = cl.deployer_events(target)
         errors = [e["fields"] for e in events if e.get("level") == "ERROR"]
         warns = [e["fields"].get("message") for e in events if e.get("level") == "WARN"]
         applied = sum(1 for e in events if e["fields"].get("message") == "applied")
@@ -1174,8 +1486,7 @@ def c4d_empty_database(c, cl):
     runs = {}
     try:
         for t in APP_NS:
-            cmd, env = cl.deployer_command(t, once=True)
-            proc = run(cmd, check=False, timeout=300, env=env, cwd=STATE)
+            proc = cl.deployer_once(t)
             with open(cl.logs / f"deployer-{t}-empty.log", "w") as log:
                 log.write(proc.stdout + proc.stderr)
             deletes = [l for l in (proc.stdout + proc.stderr).splitlines() if "delet" in l.lower()]
@@ -1276,6 +1587,9 @@ def c6_admission(c, cl):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--dev-image", default="adb-apps-dashboard-dev:test")
+    parser.add_argument("--runtime-image", default="adb-apps-dashboard-runtime:test")
+    parser.add_argument("--skip-build", action="store_true", help="use the binaries that are there")
     parser.add_argument("--keep", action="store_true", help="leave target-scratch/apps-e2e-vm for inspection")
     opts = parser.parse_args()
     started = time.monotonic()
@@ -1290,6 +1604,8 @@ def main():
             cl.boot()
             cl.start_registry()
             cl.start_lab()
+            cl.push_images()
+            cl.start_browser()
             cl.wait_ready()
         except Blocked as err:
             bring_up = str(err)
@@ -1304,6 +1620,12 @@ def main():
                 c.note("deployers started with the chart's args: " + " ".join(cl.deployer_args["dev"]))
 
             if res.check("setup", "chart applied, deployers running", chart):
+                if res.check("P1", "create, push, change, a mistake: on a real pod", p1_preview, cl):
+                    res.check("P2", "the preview pod reaches nothing", p2_preview_pod, cl)
+                    res.check("P3", "two computers push at once", p3_two_computers, cl)
+                    res.check("P4", "a save whose answer is lost", p4_lost_reply, cl)
+                    res.check("P5", "the preview pod dies, then the deployer", p5_crashes, cl)
+                    res.check("P6", "every link in a real browser, as each kind of person", p6_links, cl)
                 res.check("1", "real release imported, pushed by digest, applied, Ready", c1_release_on_cluster, cl)
                 if res.rows[-1][2] == "PASS":
                     res.check("4a", "promote: prod copies by digest and serves; main moves", c4a_promote, cl)

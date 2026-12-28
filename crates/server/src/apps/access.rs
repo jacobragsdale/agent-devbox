@@ -357,6 +357,16 @@ struct RemovalDone {
     access_revision: u64,
     removed: Vec<GrantView>,
     still_allowed_via: Vec<AccessCheckResponse>,
+    #[serde(default)]
+    withdrawn: Vec<String>,
+}
+
+/// Someone named in a removal: a grant's principal, or one the directory knows.
+#[derive(PartialEq, Eq)]
+struct Named {
+    kind: PrincipalKind,
+    id: String,
+    display_name: String,
 }
 
 async fn change_handler(
@@ -382,34 +392,27 @@ async fn replay_change(
     Ok(response)
 }
 
-/// For each removed user, any group grant that still lets them in.
+/// For each user named in a removal, any group grant that still lets them in.
 async fn still_allowed(
     state: &ApiState,
     app: &AppRecord,
     scope: AccessScope,
-    removed: &[GrantRecord],
+    named: &[Named],
 ) -> Vec<AccessCheckResponse> {
     let mut out = Vec::new();
     let now = Utc::now();
-    for g in removed
-        .iter()
-        .filter(|g| g.principal_kind == PrincipalKind::User)
-    {
-        let person = match state
-            .directory
-            .lookup_by_principal_id(&g.principal_id)
-            .await
-        {
+    for g in named.iter().filter(|g| g.kind == PrincipalKind::User) {
+        let person = match state.directory.lookup_by_principal_id(&g.id).await {
             Ok(person) => person,
             Err(err) => {
-                tracing::info!(principal = %g.principal_id, error = %err, "could not check remaining access");
+                tracing::info!(principal = %g.id, error = %err, "could not check remaining access");
                 continue;
             }
         };
         if let Ok(decision) = decide_view(state, app, scope, &person, now).await {
             if decision.allowed {
                 out.push(AccessCheckResponse {
-                    principal_id: g.principal_id.clone(),
+                    principal_id: g.id.clone(),
                     display_name: g.display_name.clone(),
                     scope,
                     allowed: true,
@@ -421,8 +424,6 @@ async fn still_allowed(
     out
 }
 
-/// `POST /api/v1/apps/{app}/access`: removals take effect at once; additions wait for
-/// the owner's confirmation and, for production, an approver's.
 /// The grant `name` means, without asking the directory for anything but a UPN: a
 /// directory ID, then a UPN, then a display name that only one grant carries. Two people
 /// can share a display name, so a name that matches several grants is refused rather than
@@ -467,6 +468,8 @@ async fn grant_named(
     }
 }
 
+/// `POST /api/v1/apps/{app}/access`: removals take effect at once; additions wait for
+/// the owner's confirmation and, for production, an approver's.
 pub async fn change_access(
     state: &ApiState,
     caller: &CallerIdentity,
@@ -556,28 +559,58 @@ pub async fn change_access(
         .map_err(app_store_err)?;
     let in_scope: Vec<&GrantRecord> = grants.iter().filter(|g| g.scope == req.scope).collect();
     let mut to_remove: Vec<GrantRecord> = Vec::new();
+    let mut named: Vec<Named> = Vec::new();
     for name in &remove {
-        let found = match grant_named(state, &in_scope, name).await? {
-            Some(g) => Some(g),
+        let grant = grant_named(state, &in_scope, name).await?;
+        let who = match &grant {
+            Some(g) => Named {
+                kind: g.principal_kind,
+                id: g.principal_id.clone(),
+                display_name: g.display_name.clone(),
+            },
             None => {
                 let p = resolve_name(state, name).await?;
-                in_scope
-                    .iter()
-                    .find(|g| g.principal_id == p.id && g.principal_kind == p.kind)
-                    .map(|g| (*g).clone())
+                Named {
+                    kind: p.kind,
+                    id: p.id,
+                    display_name: p.display_name,
+                }
             }
         };
-        match found {
-            Some(g) if !to_remove.iter().any(|r| r.id == g.id) => to_remove.push(g),
-            Some(_) => {}
-            None => {
-                return Err(ApiError::invalid_input(format!(
-                    "`{name}` has no grant on {}",
-                    scope_words(state, &app, req.scope)
-                )))
+        let of_theirs =
+            |g: &&&GrantRecord| g.principal_id == who.id && g.principal_kind == who.kind;
+        if let Some(g) = grant.or_else(|| in_scope.iter().find(of_theirs).map(|g| (*g).clone())) {
+            if !to_remove.iter().any(|r| r.id == g.id) {
+                to_remove.push(g);
             }
         }
+        if !named.contains(&who) {
+            named.push(who);
+        }
     }
+    // Someone who is only about to get in is taken out too.
+    let withdrawn: Vec<String> = if named.is_empty() {
+        Vec::new()
+    } else {
+        let waiting = state
+            .apps
+            .list_confirmations(&app.id, true)
+            .await
+            .map_err(app_store_err)?;
+        waiting
+            .iter()
+            .filter(|c| c.kind == ConfirmationKind::Grant && c.expires_at > now)
+            .filter(|c| {
+                serde_json::from_value::<GrantPayload>(c.payload.clone()).is_ok_and(|p| {
+                    p.scope == req.scope
+                        && p.principals
+                            .iter()
+                            .any(|p| named.iter().any(|n| n.id == p.id && n.kind == p.kind))
+                })
+            })
+            .map(|c| c.summary.clone())
+            .collect()
+    };
 
     let input = ChangeInput {
         scope: req.scope,
@@ -615,7 +648,7 @@ pub async fn change_access(
     let removal: RemovalDone = match op.progress.get("removal") {
         Some(done) => decode_json(done, "access removal")?,
         None => {
-            let access_revision = if to_remove.is_empty() {
+            let access_revision = if to_remove.is_empty() && withdrawn.is_empty() {
                 app.access_revision
             } else {
                 let ids: Vec<String> = to_remove.iter().map(|g| g.id.clone()).collect();
@@ -628,14 +661,15 @@ pub async fn change_access(
             let done = RemovalDone {
                 access_revision,
                 removed: to_remove.iter().map(grant_view).collect(),
-                still_allowed_via: still_allowed(state, &app, req.scope, &to_remove).await,
+                still_allowed_via: still_allowed(state, &app, req.scope, &named).await,
+                withdrawn,
             };
             state
                 .apps
                 .record_operation_progress(&op.id, json!({ "removal": done }))
                 .await
                 .map_err(app_store_err)?;
-            if !to_remove.is_empty() {
+            if access_revision != app.access_revision {
                 state
                     .record_audit(
                         &caller.principal_id,
@@ -646,6 +680,7 @@ pub async fn change_access(
                             "app_id": app.id,
                             "scope": req.scope,
                             "removed": to_remove.iter().map(|g| &g.principal_id).collect::<Vec<_>>(),
+                            "withdrawn": done.withdrawn,
                             "access_revision": access_revision,
                         }),
                     )
@@ -746,6 +781,7 @@ pub async fn change_access(
         access_revision: removal.access_revision,
         removed: removal.removed,
         still_allowed_via: removal.still_allowed_via,
+        withdrawn: removal.withdrawn,
         pending: pending.as_ref().map(|(p, _)| p.clone()),
     };
     let ids = pending.map(|(_, ids)| ids).unwrap_or_default();

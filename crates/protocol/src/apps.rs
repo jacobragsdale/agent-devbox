@@ -728,9 +728,13 @@ pub struct AccessChangeRequest {
 pub struct AccessChangeResponse {
     pub access_revision: u64,
     pub removed: Vec<GrantView>,
-    /// For each removed user, any group grant that still lets them in.
+    /// For each user named in `remove`, any group grant that still lets them in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub still_allowed_via: Vec<AccessCheckResponse>,
+    /// What would have let someone named in `remove` in and still waited to be confirmed. Those
+    /// links no longer work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<String>,
     /// Present when `add` was not empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<ConfirmationRequired>,
@@ -889,6 +893,10 @@ pub struct DesiredDeployment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredResponse {
     pub target: Target,
+    /// Changes with `deployments`. A deployer sends it back as `since`, with `wait` seconds, and
+    /// is answered as soon as something else is asked for.
+    #[serde(default)]
+    pub cursor: String,
     pub generated_at: DateTime<Utc>,
     pub deployments: Vec<DesiredDeployment>,
 }

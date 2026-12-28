@@ -326,6 +326,7 @@ async fn access_post(State(s): S, Json(req): Json<AccessChangeRequest>) -> Respo
         access_revision: 5,
         removed: req.remove.iter().map(|r| grant(r)).collect(),
         still_allowed_via: vec![],
+        withdrawn: vec![],
         pending: (!req.add.is_empty()).then(|| ConfirmationRequired {
             confirmation: confirmation(ConfirmationKind::Grant, "cf-grant-1"),
             also_required: vec![],

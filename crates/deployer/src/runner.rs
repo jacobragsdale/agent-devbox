@@ -1,6 +1,8 @@
-//! Two loops over one target, and a third for previews on dev. A pass fetches the desired list, converges the cluster and
-//! reports what is observed. Images are imported (dev) or copied (prod) beside it, because one
-//! image can take many minutes and a pause or a removal must not wait for it.
+//! Two loops over one target, and a third for previews on dev. A pass fetches the desired list,
+//! converges the cluster and reports what is observed. It runs when the API asks for something
+//! else, when an image is in place, often while a change settles, and otherwise once an interval.
+//! Images are imported (dev) or copied (prod) beside it, because one image can take many minutes
+//! and a pause or a removal must not wait for it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 use agent_devbox_protocol::{BuiltOutcome, DesiredDeployment, ObservedReport};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::api::ApiClient;
 use crate::artifacts::{
@@ -31,6 +33,13 @@ const RETRY_MAX: Duration = Duration::from_secs(15 * 60);
 /// API waits for an import as long as the review lasts, so its owner would see no reason.
 const MAX_IMPORT_ATTEMPTS: u32 = 29;
 
+/// After a change, how long passes stay close together, and how close: pods take seconds to be
+/// ready, and somebody is waiting to hear that they are.
+const SETTLING: Duration = Duration::from_secs(60);
+const SOON: Duration = Duration::from_secs(2);
+/// Seconds one request for the next change may stay open.
+const CHANGE_WAIT: u64 = 20;
+
 /// Release ID, run ID and run attempt. A digest copy has no run.
 type ImageKey = (String, u64, u32);
 
@@ -41,6 +50,8 @@ pub struct ImageState {
     outcomes: HashMap<ImageKey, BuiltOutcome>,
     /// Failed attempts and when to try again.
     retry: HashMap<ImageKey, (u32, Instant)>,
+    /// Images imported, copied or given up on. The next pass has something to do when it grows.
+    moved: u64,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +59,8 @@ pub struct PassReport {
     pub failures: Vec<String>,
     pub converge: Option<ConvergeReport>,
     pub observed: Option<ObservedReport>,
+    /// Of the desired list this pass converged to.
+    pub cursor: Option<String>,
 }
 
 pub struct Deployer {
@@ -64,6 +77,7 @@ impl Deployer {
         let mut report = PassReport::default();
         match self.api.desired().await {
             Ok(desired) => {
+                report.cursor = Some(desired.cursor);
                 let converge = self.converger.converge(&desired.deployments, now).await;
                 for refused in &converge.refused {
                     tracing::warn!(detail = %refused, "refused stale request");
@@ -118,9 +132,11 @@ impl Deployer {
                 }
                 match self.move_image(d).await {
                     Ok(Some(outcome)) => {
+                        state.moved += 1;
                         state.outcomes.insert(key.clone(), outcome);
                     }
                     Ok(None) => {
+                        state.moved += 1;
                         tracing::info!(release = %name, "image copied");
                         continue;
                     }
@@ -185,23 +201,58 @@ impl Deployer {
             .map(Some)
     }
 
+    /// Returns once the API asks for something else than at `cursor`. It waits for ever when the
+    /// API cannot say: the interval still brings the next pass.
+    async fn changed(&self, cursor: &str) {
+        while let Ok(desired) = self.api.desired_since(cursor, CHANGE_WAIT).await {
+            if desired.cursor.is_empty() {
+                break;
+            }
+            if desired.cursor != cursor {
+                return;
+            }
+            // Not even an API that does not wait is asked without a pause.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        std::future::pending().await
+    }
+
     /// Every loop, until the process stops.
     pub async fn run_loops(&self, interval: Duration) {
         let (waiting, mut images) = watch::channel(Vec::new());
+        let in_place = Notify::new();
         let passes = async {
+            let mut cursor = String::new();
+            let mut settled = Instant::now();
             loop {
                 let report = self.run_pass(Utc::now()).await;
                 if let Some(converge) = report.converge {
                     waiting.send_replace(converge.waiting);
                 }
-                tokio::time::sleep(interval).await;
+                if let Some(now_at) = report.cursor.filter(|c| *c != cursor) {
+                    cursor = now_at;
+                    settled = Instant::now() + SETTLING;
+                }
+                let nap = match Instant::now() < settled {
+                    true => interval.min(SOON),
+                    false => interval,
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(nap) => {}
+                    () = self.changed(&cursor) => {}
+                    () = in_place.notified() => settled = Instant::now() + SETTLING,
+                }
             }
         };
         let moves = async {
             let mut state = ImageState::default();
             while images.changed().await.is_ok() {
                 let waiting = images.borrow_and_update().clone();
+                let before = state.moved;
                 self.image_pass(&waiting, &mut state).await;
+                if state.moved != before {
+                    in_place.notify_one();
+                }
             }
         };
         let previews = async {
@@ -369,6 +420,7 @@ mod tests {
         fn set_desired(&self, target: Target, deployments: Vec<DesiredDeployment>) {
             let body = DesiredResponse {
                 target,
+                cursor: format!("{deployments:?}"),
                 generated_at: Utc::now(),
                 deployments,
             };
@@ -553,6 +605,40 @@ mod tests {
         assert_eq!(o.image_digest.as_deref(), Some(expected_digest.as_str()));
         assert_eq!(f.registry.pushes().len(), 1);
         assert!(f.cluster.deployment("app-abc-r1").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_change_is_acted_on_long_before_the_interval() {
+        let f = fixture(Target::Dev).await;
+        let within = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+            let asked = Instant::now();
+            while !done() {
+                assert!(asked.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        f.mock.set_desired(Target::Dev, vec![]);
+        let d = importing("abc", 1);
+        write_dir_artifact(f.artifact_root.path(), &d, &evidence_for(&d, image_tar()));
+        let (mock, cluster) = (f.mock.clone(), f.cluster.clone());
+        let story = async {
+            let m = mock.clone();
+            within("a first pass", Box::new(move || !m.seen().is_empty())).await;
+            mock.set_desired(Target::Dev, vec![d.clone()]);
+            let m = mock.clone();
+            let built = move || m.seen().iter().any(|s| s.path.ends_with("/built"));
+            within("the import", Box::new(built)).await;
+            let mut served = d.clone();
+            served.image_digest = Some(image_digest());
+            served.build = None;
+            mock.set_desired(Target::Dev, vec![served]);
+            let applied = move || cluster.deployment("app-abc-r1").is_some();
+            within("the Deployment", Box::new(applied)).await;
+        };
+        tokio::select! {
+            () = f.deployer.run_loops(Duration::from_secs(3600)) => unreachable!(),
+            () = story => {}
+        }
     }
 
     #[tokio::test]

@@ -82,6 +82,13 @@ Import from `"@basis/ui"`. Only the chart comes from `"@basis/ui/analytics"`.
 | `components/unsaved-changes-guard.md` | UnsavedChangesGuard | For a form whose changes would be lost by leaving, such as a trade ticket half filled in. |
 | `components/user-menu.md` | UserMenu | AppShell puts one in its sidebar's footer; use it alone only in a layout of the app's own, under BasisApp. |
 
+## Colours
+
+Only these names exist, after `bg-`, `text-` or `border-`. A shade such as `bg-red-600` draws nothing. A solid
+red block is `bg-destructive text-destructive-foreground`; a quiet one is `bg-destructive-subtle text-destructive`.
+
+background, foreground, card, card-foreground, muted, muted-foreground, secondary, secondary-foreground, accent, accent-foreground, primary, primary-foreground, border, edge, input, ring, disabled, overlay, destructive, destructive-foreground, destructive-subtle, success, success-foreground, success-subtle, warning, warning-foreground, warning-subtle, info, info-foreground, info-subtle, gain, loss, selection, highlight, chart-1, chart-2, chart-3, chart-4, chart-5, chart-6, chart-7, chart-8
+
 ## Icons
 
 ArrowDownIcon, ArrowDownWideNarrowIcon, ArrowLeftIcon, ArrowRightIcon, ArrowUpDownIcon, ArrowUpIcon, ArrowUpNarrowWideIcon, ArrowUpRightIcon, CalendarIcon, ChartCandlestickIcon, ChartColumnIcon, ChartLineIcon, ChartPieIcon, ChartScatterIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, ChevronsDownUpIcon, ChevronsLeftIcon, ChevronsRightIcon, ChevronsUpDownIcon, CircleCheckBigIcon, CircleCheckIcon, CircleExclamationPointIcon, CircleIcon, CircleXIcon, ClockIcon, Columns3Icon, CompassIcon, CopyIcon, DownloadIcon, EllipsisIcon, EllipsisVerticalIcon, ExpandIcon, ExternalLinkIcon, EyeIcon, EyeOffIcon, FunnelIcon, GaugeIcon, GripVerticalIcon, GroupIcon, IconProps, InboxIcon, InfoIcon, LandmarkIcon, LayoutDashboardIcon, LoaderCircleIcon, LogOutIcon, Maximize2Icon, MenuIcon, Minimize2Icon, MinusIcon, OctagonXIcon, PaletteIcon, PanelLeftIcon, PencilIcon, PinIcon, PlusIcon, RefreshCwIcon, SearchIcon, SettingsIcon, ShuffleIcon, SigmaIcon, SparklesIcon, SquarePenIcon, SunIcon, SunMoonIcon, TableIcon, TrashIcon, TrendingDownIcon, TrendingUpIcon, TriangleExclamationPointIcon, Undo2Icon, UploadIcon, UserIcon, UsersIcon, XIcon

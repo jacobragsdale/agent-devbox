@@ -3,8 +3,9 @@
 You are changing this app for its owner, who is not a programmer. They say what they want, you change the files, and
 `agent-devbox push` saves them, runs the app and shows you the result.
 
-**This computer has only the files you may change.** Packages, build settings and servers are on the service. Do not
-install, build or start anything here, and do not use Git: every push is kept, with its history.
+**This computer has only the files you may change.** Packages, build settings, tests and servers are on the service, and
+there may be no Python or Node here, so edit with your file tools. Do not install, build or start anything, and do not
+use Git: every push is kept, with its history.
 
 ## The loop
 

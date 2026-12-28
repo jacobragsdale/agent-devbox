@@ -279,7 +279,7 @@ struct WaitQuery {
     wait: u64,
 }
 
-fn deadline(wait: u64) -> Instant {
+pub(super) fn deadline(wait: u64) -> Instant {
     Instant::now() + Duration::from_secs(wait.min(limits::PREVIEW_MAX_WAIT_SECS))
 }
 
@@ -345,19 +345,25 @@ async fn desired_previews(state: &ApiState) -> Result<DesiredPreviews, ApiError>
             template_version: app.template_version,
         });
     }
-    let text = serde_json::to_vec(&previews).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(DesiredPreviews {
-        cursor: hex::encode(&Sha256::digest(text)[..16]),
+        cursor: cursor_of(&previews)?,
         previews,
     })
 }
 
+/// A deployer's long poll: answer once the cursor differs from `since`, or after `wait` seconds.
 #[derive(Debug, Default, Deserialize)]
-struct DesiredQuery {
+pub(super) struct DesiredQuery {
     #[serde(default)]
-    since: Option<String>,
+    pub since: Option<String>,
     #[serde(default)]
-    wait: u64,
+    pub wait: u64,
+}
+
+/// Names what a deployer is asked for. Equal lists have equal cursors.
+pub(super) fn cursor_of(asked: &impl serde::Serialize) -> Result<String, ApiError> {
+    let text = serde_json::to_vec(asked).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(hex::encode(&Sha256::digest(text)[..16]))
 }
 
 async fn desired_handler(

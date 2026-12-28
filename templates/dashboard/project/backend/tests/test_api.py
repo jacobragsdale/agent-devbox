@@ -1,4 +1,4 @@
-"""API tests. Run them with `check`, or `cd backend && .venv/bin/python -m pytest`."""
+"""API tests, run by `agent-devbox push`."""
 
 from __future__ import annotations
 

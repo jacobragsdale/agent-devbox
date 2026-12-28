@@ -131,9 +131,14 @@ impl ApiClient {
     }
 
     pub async fn desired(&self) -> Result<DesiredResponse> {
-        let body = self
-            .send(self.http.get(self.url(DEPLOYER_DESIRED)), "fetch desired")
-            .await?;
+        self.desired_since("", 0).await
+    }
+
+    /// The desired list, as soon as its cursor differs from `since` or after `wait` seconds.
+    pub async fn desired_since(&self, since: &str, wait: u64) -> Result<DesiredResponse> {
+        let query = [("since", since), ("wait", &wait.to_string())];
+        let request = self.http.get(self.url(DEPLOYER_DESIRED)).query(&query);
+        let body = self.send(request, "fetch desired").await?;
         let desired: DesiredResponse = decode(&body).context("fetch desired")?;
         if desired.target != self.target {
             bail!(

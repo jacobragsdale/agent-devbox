@@ -3,7 +3,7 @@
 //! the same app.
 
 use agent_devbox_protocol::{
-    AppState, BuildStatus, ConfirmationState, ObservedReport, RequestedState, Target,
+    AccessScope, AppState, BuildStatus, ConfirmationState, ObservedReport, RequestedState, Target,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -892,9 +892,12 @@ impl AppStore {
     }
 
     /// Deletes the grants and bumps the access revision. Returns the new revision.
+    /// The new access revision. Whatever still waited to be confirmed was asked for with the
+    /// people as they were, so it is superseded.
     pub async fn remove_grants(&self, app_id: &str, ids: &[String]) -> Result<u64, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_app(&mut tx, app_id).await?;
+        supersede_all(&mut tx, Some(app_id), Utc::now()).await?;
         sqlx::query("DELETE FROM grants WHERE app_id = $1 AND id = ANY($2)")
             .bind(app_id)
             .bind(ids)
@@ -1109,6 +1112,22 @@ impl AppStore {
                     )
                     .bind(&app_id)
                     .bind(req.now)
+                    .execute(&mut *tx)
+                    .await?;
+                    // One more viewer changes nothing for other people's waiting requests. A
+                    // publish waits for who can open the live app, so only a review leaves it.
+                    sqlx::query(
+                        "UPDATE confirmations SET access_revision = access_revision + 1 \
+                         WHERE app_id = $1 AND state = 'pending' AND access_revision = $2 \
+                           AND ($3 OR kind IN ('grant', 'audience_approval'))",
+                    )
+                    .bind(&app_id)
+                    .bind(app.access_revision as i64)
+                    .bind(
+                        grants
+                            .iter()
+                            .all(|g| matches!(g.scope, AccessScope::Review { .. })),
+                    )
                     .execute(&mut *tx)
                     .await?;
                 }

@@ -837,6 +837,102 @@ async fn add_prod_viewers(lab: &Lab, slug: &str, request_id: &str, who: &[&str])
         .await;
 }
 
+#[tokio::test]
+async fn a_waiting_deployer_hears_of_a_release_at_once() {
+    let lab = Lab::new().await;
+    let slug = lab.create("Waiting").await.app.slug;
+    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
+    let cursor = lab.desired(Target::Dev).await.cursor;
+    let ask = |wait: u64| {
+        let route = format!("/deployer/v1/dev/desired?since={cursor}&wait={wait}");
+        let lab = &lab;
+        async move {
+            let auth = format!("Bearer {}", token_for(Target::Dev));
+            let answer = lab
+                .raw("GET", &route, &[("authorization", &auth)], Body::empty())
+                .await;
+            data::<DesiredResponse>(answer.json())
+        }
+    };
+    let same = ask(0).await;
+    assert_eq!((&same.cursor, same.deployments.len()), (&cursor, 0));
+    let asked = std::time::Instant::now();
+    let (heard, _) = tokio::join!(ask(20), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        lab.deploy_ok(&slug, "d1").await;
+    });
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    assert_ne!(heard.cursor, cursor);
+    assert_eq!(heard.deployments.len(), 1);
+}
+
+#[tokio::test]
+async fn one_share_leaves_other_requests_and_a_removal_ends_them() {
+    let lab = Lab::new().await;
+    let mut cluster = Cluster::default();
+    let created = lab.create("Sharing").await;
+    let slug = created.app.slug.clone();
+    lab.save(&slug, "s1", "TITLE = 'one'\n").await;
+    lab.deploy_ok(&slug, "d1").await;
+    lab.build_and_serve(&mut cluster, &slug, 1).await;
+    let host = host_of(&lab.release(&slug, 1).await.dev.url);
+    let review = json!({ "target": "review", "release": 1 });
+    let ask = |id: &str, who: &str| json!({ "request_id": id, "scope": review, "add": [who] });
+    let out = |id: &str, who: &str| json!({ "request_id": id, "scope": review, "remove": [who] });
+    let asked = |r: AccessChangeResponse| conf_id(&r.pending.unwrap().confirmation);
+
+    // Two shares and a publish wait together. Each link works, in any order.
+    let carol = asked(lab.access_ok(&slug, ask("a1", DEV_CAROL_UPN)).await);
+    let gus = asked(lab.access_ok(&slug, ask("a2", GUS_UPN)).await);
+    let reply = lab.promote(&slug, 1, "p1").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let publish = lab.status(&slug).await.pending_confirmations;
+    let publish = publish
+        .iter()
+        .find(|c| c.kind == agent_devbox_protocol::ConfirmationKind::Release)
+        .unwrap()
+        .id
+        .clone();
+    for id in [&carol, &gus, &publish] {
+        lab.confirm(DEV_BOB_UPN, id).await;
+    }
+    for who in [DEV_CAROL_UPN, GUS_UPN] {
+        assert_eq!(lab.view(who, &host).await, StatusCode::OK, "{who}");
+    }
+
+    // Carol has only the review. The live app, asked first, has nothing to take from her.
+    let nothing = lab
+        .access_ok(
+            &slug,
+            json!({ "request_id": "r0", "scope": { "target": "prod" }, "remove": [DEV_CAROL_UPN] }),
+        )
+        .await;
+    assert!(nothing.removed.is_empty() && nothing.withdrawn.is_empty());
+    let done = lab.access_ok(&slug, out("r1", DEV_CAROL_UPN)).await;
+    assert_eq!(done.removed.len(), 1);
+    assert_eq!(lab.view(DEV_CAROL_UPN, &host).await, StatusCode::FORBIDDEN);
+    assert_eq!(lab.view(GUS_UPN, &host).await, StatusCode::OK);
+
+    // Asked for again, and taken back before anyone confirms: the link lets nobody in.
+    let again = asked(lab.access_ok(&slug, ask("a3", DEV_CAROL_UPN)).await);
+    let done = lab.access_ok(&slug, out("r2", DEV_CAROL_UPN)).await;
+    assert!(done.removed.is_empty());
+    assert_eq!(done.withdrawn.len(), 1, "{done:?}");
+    assert!(done.withdrawn[0].contains(DEV_CAROL_UPN), "{done:?}");
+    assert!(lab.status(&slug).await.pending_confirmations.is_empty());
+    let (page, form) = lab.confirm_page(DEV_BOB_UPN, &again).await;
+    assert!(form.is_none(), "{}", page.text);
+    assert_eq!(
+        lab.confirmation(DEV_BOB_UPN, &again).await.state,
+        ConfirmationState::Superseded
+    );
+    assert_eq!(lab.view(DEV_CAROL_UPN, &host).await, StatusCode::FORBIDDEN);
+
+    // Someone the directory does not know is a mistake, not nothing to do.
+    let typo = lab.access(&slug, out("r3", "carrol@contoso.com")).await;
+    assert!(!typo.status.is_success(), "{}", typo.text);
+}
+
 /// An app with release 1 built, reviewed and live in production.
 async fn live_app(lab: &Lab, cluster: &mut Cluster, name: &str) -> (String, String) {
     let created = lab.create(name).await;
@@ -2450,6 +2546,8 @@ async fn an_owner_without_the_environment_can_narrow_but_not_widen_the_app() {
     assert_eq!(lab.parts.host.dispatches().len(), 3);
 
     // Narrowing and reading never need it.
+    let reply = lab.decide(DEV_BOB_UPN, &pending, "reject").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
     let removed = lab
         .access_ok(
             &slug,
@@ -2458,8 +2556,6 @@ async fn an_owner_without_the_environment_can_narrow_but_not_widen_the_app() {
         .await;
     assert_eq!(removed.removed.len(), 1);
     assert_eq!(lab.status(&slug).await.live.map(|l| l.number), Some(2));
-    let reply = lab.decide(DEV_BOB_UPN, &pending, "reject").await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
 }
 
 #[tokio::test]

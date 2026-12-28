@@ -1,5 +1,9 @@
-/* Page tests, run by `check` in a Node DOM (happy-dom). mockApi answers /api with the handlers below, so these tests
- * need no backend. Keep the sample rows in the shape backend/app/main.py returns. */
+/* Page tests, run by `agent-devbox push` in a Node DOM (happy-dom). mockApi answers /api with the handlers below, so
+ * these tests need no backend. Keep the sample rows in the shape backend/app/main.py returns, and in the order the page
+ * should show them: the handlers do not sort or filter.
+ *
+ * getByText fails when a word is on the page twice, as a status is in a filter and in a row. Then look for something
+ * only the row has, such as its ID, or use getAllByText. */
 
 import { mockApi, renderApp, screen, userEvent } from "@basis/ui/testing";
 import { http, HttpResponse } from "msw";

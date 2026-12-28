@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end check of templates/dashboard with real builds: the development image, an app's preview loop in it,
-# the release recipe, the image it makes, and the recipe's refusals.
+# End-to-end check of templates/dashboard with real builds: the development image, the runtime image every release
+# shares, an app's preview loop, the release recipe, the image it makes, and the recipe's refusals.
 #
 #   scripts/template-check.sh [--keep]
 #
@@ -19,9 +19,9 @@
 # adb-template-check-builder (4 GiB, 2 CPUs; its container is buildx_buildkit_adb-template-check-builder0). Scratch is
 # target-scratch/template-check/, replaced on every run; logs, evidence, screenshots and summary.json stay there.
 #
-# It creates, and removes at the end by exact name: images adb-apps-dashboard-dev:test and
-# adb-app-recipe-test:<release>, containers adb-template-check-*, and the builder. --keep leaves the images and the
-# builder for a quicker second run. Exit status 1 when any step failed.
+# It creates, and removes at the end by exact name: images adb-apps-dashboard-dev:test,
+# adb-apps-dashboard-runtime:test and adb-app-recipe-test:<release>, containers adb-template-check-*, and the builder. --keep leaves the images and the
+# builder for a quicker second run, and for scripts/apps-cluster-e2e.py, which needs both images. Exit status 1 when any step failed.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,6 +33,7 @@ template="$repo/templates/dashboard"
 scratch="$repo/target-scratch/template-check"
 builder=adb-template-check-builder
 dev_image=adb-apps-dashboard-dev:test
+runtime_image=adb-apps-dashboard-runtime:test
 release="tc$(date +%s)"
 recipe_image="adb-app-recipe-test:$release"
 run_container="adb-template-check-run-$release"
@@ -54,7 +55,7 @@ cleanup() {
   docker rm -f "adb-template-check-smoke-$release" "adb-template-check-smoke-$release-probe" >/dev/null 2>&1 || true
   docker image rm "$recipe_image" >/dev/null 2>&1 || true
   if [ "$keep" != 1 ]; then
-    docker image rm "$dev_image" >/dev/null 2>&1 || true
+    docker image rm "$dev_image" "$runtime_image" >/dev/null 2>&1 || true
     if [ "$created_builder" = 1 ]; then
       docker buildx rm "$builder" >/dev/null 2>&1 || true
     fi
@@ -112,6 +113,18 @@ new_dev="$(docker image inspect -f '{{.Id}}' "$dev_image")"
 if [ -n "$old_dev" ] && [ "$old_dev" != "$new_dev" ] && \
   [ -z "$(docker image inspect -f '{{join .RepoTags ","}}' "$old_dev" 2>/dev/null)" ]; then
   docker image rm "$old_dev" >/dev/null 2>&1 || true
+fi
+
+# --- the runtime image ----------------------------------------------------------------------------------------------
+t0="$(now)"
+if REPO="$repo" RUNTIME_TAG="$runtime_image" docker buildx bake --builder "$builder" \
+  -f "$repo/examples/apps-dashboard/docker-bake.hcl" --progress=plain --load runtime > "$scratch/runtime-image.log" 2>&1 &&
+  detail="$(docker run --rm --name "$run_container" --network none --read-only --cap-drop ALL "$runtime_image" \
+    python -c 'import os, shutil, sys, fastapi, uvicorn; assert not any(map(shutil.which, ("pip", "node", "uv"))); print("Python", sys.version.split()[0], "with the packages, no pip or Node, UID", os.getuid())')"; then
+  size="$(docker image inspect -f '{{.Size}}' "$runtime_image" | awk '{printf "%.0f MB", $1 / 1e6}')"
+  result runtime_image true "$(elapsed "$t0" "$(now)")" "$runtime_image, $size; $detail"
+else
+  result runtime_image false "$(elapsed "$t0" "$(now)")" "see $scratch/runtime-image.log"
 fi
 
 # --- (a) render -----------------------------------------------------------------------------------------------------

@@ -190,6 +190,16 @@ async fn env_check(State(s): S, UrlPath((sbu, name)): UrlPath<(String, String)>)
     }))
 }
 
+/// Carol sees the review of release 2, which the status no longer lists.
+async fn viewers() -> Response {
+    ok(
+        json!({ "app_id": APP_ID, "owner_upn": "alice@contoso.com", "access_revision": 1, "grants": [{
+        "principal_kind": "user", "principal_id": "c", "display_name": "Carol Analyst",
+        "scope": { "target": "review", "release": 2 }, "expires_at": AT,
+        "granted_by_upn": "alice@contoso.com", "granted_at": AT }] }),
+    )
+}
+
 async fn access(State(s): S, Json(req): Json<Value>) -> Response {
     let mut s = s.lock().unwrap();
     s.asked.push(format!(
@@ -257,7 +267,7 @@ impl Lab {
                     ok(json!({ "commit": commit(1), "png_b64": STANDARD.encode(b"PNG") }))
                 }),
             )
-            .route(&format!("{base}/access"), post(access))
+            .route(&format!("{base}/access"), get(viewers).post(access))
             .route(&format!("{base}/releases"), post(releases))
             .route(
                 &format!("{base}/releases/{{n}}"),
@@ -496,6 +506,25 @@ async fn sharing_and_publishing_only_ask() {
         format!("release {}", commit(2)),
         "promote 2".to_string(),
         format!("access {{\"target\":\"prod\"}} {bob} []"),
+    ];
+    assert_eq!(asked, expected.join("\n"));
+}
+
+#[tokio::test]
+async fn removing_someone_reaches_every_copy() {
+    let lab = Lab::new().await;
+    lab.done("", &["pull", "tracker"]).await;
+    let status = lab.done("tracker", &["status"]).await;
+    assert!(
+        status.contains("Carol Analyst can open the review copy of release 2 until"),
+        "{status}"
+    );
+    lab.done("tracker", &["unshare", "carol@contoso.com"]).await;
+    let asked = lab.server.lock().unwrap().asked.join("\n");
+    let carol = "[\"carol@contoso.com\"]";
+    let expected = [
+        format!("access {{\"target\":\"prod\"}} [] {carol}"),
+        format!("access {{\"release\":2,\"target\":\"review\"}} [] {carol}"),
     ];
     assert_eq!(asked, expected.join("\n"));
 }

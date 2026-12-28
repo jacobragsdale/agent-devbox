@@ -131,10 +131,13 @@ def main() -> None:
         files = {
             m.name.removeprefix("package/"): tar.extractfile(m).read().decode()
             for m in tar.getmembers()
-            if m.isfile() and m.name.endswith((".d.mts", "package.json"))
+            if m.isfile() and m.name.endswith((".d.mts", "package.json", "/theme.css"))
         }
     version = json.loads(files["package.json"])["version"]
     pages, icons, values = {}, [], []
+    # What an app's own element may be coloured with. The rest belongs to the components.
+    names = dict.fromkeys(re.findall(r"--color-([a-z][a-z0-9-]*):", files["src/styles/theme.css"]))
+    colours = [n for n in names if not re.search(r"^(sidebar|syntax|seq|div|env|control|popover)|-(active|hover|rule|edge)$", n)]
     for names, path in ap_index.findall(files["dist/index.d.mts"]):
         names = [n.strip() for n in names.split(",")]
         if path.startswith("vendor/lucide/"):
@@ -194,7 +197,11 @@ def main() -> None:
         body += ["## Props", "", "```ts", types.rstrip(), "```", ""]
         (OUT / "components" / f"{name}.md").write_text("\n".join(body))
         index.append(f"| `components/{name}.md` | {', '.join(p['names'])} | {first_sentence(without_absent(p['use']) or without_absent(p['about']))} |")
-    index += ["", "## Icons", "", ", ".join(sorted(icons)), "", "## Other exports", "", ", ".join(sorted(values)), "",
+    index += ["", "## Colours", "",
+              "Only these names exist, after `bg-`, `text-` or `border-`. A shade such as `bg-red-600` draws nothing. A solid",
+              "red block is `bg-destructive text-destructive-foreground`; a quiet one is `bg-destructive-subtle text-destructive`.", "",
+              ", ".join(colours), ""]
+    index += ["## Icons", "", ", ".join(sorted(icons)), "", "## Other exports", "", ", ".join(sorted(values)), "",
               "Basis UI is MIT licensed. These pages are generated from its types by `templates/dashboard/reference.py`.", ""]
     (OUT / "basis-ui.md").write_text("\n".join(index))
     size = sum(f.stat().st_size for f in OUT.rglob("*.md"))

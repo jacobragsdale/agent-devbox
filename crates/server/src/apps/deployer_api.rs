@@ -6,6 +6,7 @@
 //! could read as "remove the rest".
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use agent_devbox_protocol::{
     app_routes, AppState, BuildRef, BuildStatus, BuiltOutcome, DesiredDeployment, DesiredResponse,
@@ -13,7 +14,7 @@ use agent_devbox_protocol::{
     SourceSnapshot, Target,
 };
 use agent_devbox_source::BuildRunState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -21,6 +22,7 @@ use chrono::Utc;
 use serde_json::json;
 
 use crate::api_routes::ApiState;
+use crate::apps::preview::{cursor_of, deadline, DesiredQuery};
 use crate::apps::release_store::{ObservedOutcome, ObservedUpdate, ReleaseRecord};
 use crate::apps::releases::{publish_live, record_built};
 use crate::apps::routes::snapshot;
@@ -29,6 +31,9 @@ use crate::apps::store::AppRecord;
 use crate::apps::{app_store_err, DEPLOYER_BUILD};
 use crate::auth::extract_bearer_token;
 use crate::error::{ok_json, ApiError, ApiResult};
+
+/// How often a waiting deployer's question is looked at again.
+const DESIRED_POLL: Duration = Duration::from_millis(500);
 
 /// Deployer routes. Registered outside the user authentication layer: each checks its
 /// own bearer token.
@@ -199,6 +204,7 @@ pub async fn desired_for(state: &ApiState, target: Target) -> Result<DesiredResp
     }
     Ok(DesiredResponse {
         target,
+        cursor: cursor_of(&deployments)?,
         generated_at: Utc::now(),
         deployments,
     })
@@ -208,10 +214,18 @@ async fn desired_handler(
     State(state): State<ApiState>,
     Path(target): Path<String>,
     headers: HeaderMap,
+    Query(query): Query<DesiredQuery>,
 ) -> ApiResult<DesiredResponse> {
     let target = parse_target(&target)?;
     authorize(&state, &headers, target)?;
-    ok_json(desired_for(&state, target).await?)
+    let until = deadline(query.wait);
+    loop {
+        let desired = desired_for(&state, target).await?;
+        if query.since.as_ref() != Some(&desired.cursor) || Instant::now() >= until {
+            return ok_json(desired);
+        }
+        tokio::time::sleep(DESIRED_POLL).await;
+    }
 }
 
 async fn built_handler(

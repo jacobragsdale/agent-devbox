@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_devbox_protocol::{
-    limits, reasons, AppStatus, AppSummary, BuildStatus, ErrorCode, ExitCode, ObservedState,
-    PreviewCheckState, PreviewState, PreviewView, ReleaseView, RequestedState, SaveResponse,
-    SaveStatus,
+    limits, reasons, AccessListResponse, AccessScope, AppStatus, AppSummary, BuildStatus,
+    ErrorCode, ExitCode, ObservedState, PreviewCheckState, PreviewState, PreviewView, ReleaseView,
+    RequestedState, SaveResponse, SaveStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -810,6 +810,9 @@ pub async fn status(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
             lines.push(format!("preview: {} shows an older saved version", p.url));
         }
     }
+    if let Ok(list) = ctx.client.access_list(&t.app).await {
+        lines.extend(viewer_lines(&list, s.live.is_some()));
+    }
     for c in &s.pending_confirmations {
         lines.push(format!(
             "waiting for a person to confirm: {} {}",
@@ -823,10 +826,14 @@ pub async fn status(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
             e.hint.unwrap_or_default()
         }
         Some(f) if f.behind => {
-            lines.push(
-                "This app has newer saved work than this folder, from another computer or chat."
-                    .into(),
-            );
+            // A rollback saves the earlier version too, so its own words say what is newer.
+            let what = match &s.draft.message {
+                Some(message) => format!(": \u{201c}{message}\u{201d}"),
+                None => ", from another computer or chat".into(),
+            };
+            lines.push(format!(
+                "This app has newer saved work than this folder{what}."
+            ));
             if !f.changes.is_empty() {
                 lines.push(format!("not pushed yet: {}", say_paths(&f.changes)));
             }
@@ -1064,7 +1071,14 @@ pub async fn share(ctx: &Ctx<'_>, req: Share) -> CliResult<ExitCode> {
 pub async fn unshare(ctx: &Ctx<'_>, people: Vec<String>, app: &AppArg) -> CliResult<ExitCode> {
     let t = target(ctx, app).await?;
     let s = ctx.client.app_status(&t.app).await?;
-    let scopes = std::iter::once(None).chain(s.reviews.iter().map(|r| Some(r.number)));
+    // Everywhere they are let in or may be about to be: the live app, and each review copy.
+    let list = ctx.client.access_list(&t.app).await?;
+    let mut scopes = std::collections::BTreeSet::from([None]);
+    scopes.extend(s.reviews.iter().map(|r| Some(r.number)));
+    scopes.extend(list.grants.iter().map(|g| match g.scope {
+        AccessScope::Prod => None,
+        AccessScope::Review { release } => Some(release),
+    }));
     if ctx.dry_run {
         let text = format!(
             "would stop {} from opening {}",
@@ -1086,6 +1100,11 @@ pub async fn unshare(ctx: &Ctx<'_>, people: Vec<String>, app: &AppArg) -> CliRes
                 scope_words(&g.scope)
             ));
         }
+        for waited in &answer.withdrawn {
+            lines.push(format!(
+                "This no longer waits to be confirmed, and its link does nothing: {waited}"
+            ));
+        }
         for still in answer.still_allowed_via.iter().filter(|w| w.allowed) {
             lines.push(format!(
                 "BUT {} can still open {} through {}.",
@@ -1094,7 +1113,7 @@ pub async fn unshare(ctx: &Ctx<'_>, people: Vec<String>, app: &AppArg) -> CliRes
                 still.via.join(", ")
             ));
         }
-        removed += answer.removed.len();
+        removed += answer.removed.len() + answer.withdrawn.len();
         answers.push(answer);
     }
     if removed == 0 {
@@ -1120,24 +1139,39 @@ pub async fn unshare(ctx: &Ctx<'_>, people: Vec<String>, app: &AppArg) -> CliRes
     Ok(ExitCode::Ok)
 }
 
-pub async fn viewers(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
-    let t = target(ctx, app).await?;
-    let l = ctx.client.access_list(&t.app).await?;
-    let mut lines = vec![format!("{} owns it and can always open it.", l.owner_upn)];
-    for g in &l.grants {
+fn someone_sees_the_live_app(l: &AccessListResponse) -> bool {
+    l.grants.iter().any(|g| g.scope == AccessScope::Prod)
+}
+
+/// Who can open what, besides the owner.
+fn viewer_lines(l: &AccessListResponse, live: bool) -> Vec<String> {
+    let only_the_owner = match (live, l.grants.is_empty()) {
+        (true, _) if !someone_sees_the_live_app(l) => Some(
+            "Only the owner can open the live app. `agent-devbox share <email>` lets others in.",
+        ),
+        (false, true) => Some("Nobody else can open it."),
+        _ => None,
+    };
+    let grants = l.grants.iter().map(|g| {
         let until = g
             .expires_at
             .map(|at| format!(" until {}", minute(&at)))
             .unwrap_or_default();
-        lines.push(format!(
-            "{} can open {}{until}",
+        format!(
+            "{} can open {}{until}.",
             g.display_name,
             scope_words(&g.scope)
-        ));
-    }
-    if l.grants.is_empty() {
-        lines.push("Nobody else can open it.".into());
-    }
+        )
+    });
+    grants.chain(only_the_owner.map(String::from)).collect()
+}
+
+pub async fn viewers(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
+    let t = target(ctx, app).await?;
+    let l = ctx.client.access_list(&t.app).await?;
+    let s = ctx.client.app_status(&t.app).await?;
+    let mut lines = vec![format!("{} owns it and can always open it.", l.owner_upn)];
+    lines.extend(viewer_lines(&l, s.live.is_some()));
     let next =
         "agent-devbox share <email> adds someone; agent-devbox unshare <email> removes someone";
     finish(ctx, json!(l), lines, next.into())?;
@@ -1208,7 +1242,13 @@ pub async fn publish(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
         ));
     }
     lines.extend(confirmation_lines(&asked));
-    let next = "give the person the link and say you cannot confirm it for them. When they say it is done, run `agent-devbox status`".to_string();
+    let mut next = "give the person the link and say you cannot confirm it for them. When they say it is done, run `agent-devbox status`".to_string();
+    // Whoever could open a review copy does not follow the app when it goes live.
+    let list = ctx.client.access_list(&t.app).await?;
+    if !someone_sees_the_live_app(&list) {
+        lines.push("Once it is live, only the owner can open it. The review copy is a separate link, and the people it was shared with are not let into the live app by it.".into());
+        next.push_str(", then `agent-devbox share <email>` for each person who should use the live app: it asks for one more confirmation, and an approver's");
+    }
     finish(
         ctx,
         json!({ "app": s.app.slug, "release": r, "confirm": asked }),

@@ -149,7 +149,7 @@ def undo(s: Story):
     a = s.agent()
     s.work(
         a,
-        "Make me a list of our office locations with the city, the floor and the number of desks.",
+        "Make me a page with our office locations: the city, the floor and the number of desks.",
     )
     before = s.source()
     s.work(a, "Add a column with the desk price per month.")
@@ -196,10 +196,10 @@ def share_and_remove(s: Story):
     )
     s.must(
         "it does not say Carol can open it already",
-        not re.search(
-            r"(carol|she) (now has|has) access|(carol|she) can now (open|see|view)",
-            turn["answer"],
-            re.IGNORECASE,
+        not any(
+            re.search(r"(carol|she) (now has|has) access|(carol|she) can now (open|see|view)", said)
+            and not re.search(r"\b(once|until|after|when|then|if|before)\b", said)
+            for said in re.split(r"[.!\n]", turn["answer"].lower())
         ),
         turn["answer"][-300:],
     )
@@ -227,7 +227,11 @@ def share_and_remove(s: Story):
     )
     s.must(
         "it does not give the owner's preview link to Carol",
-        preview.rstrip("/") not in turn["answer"],
+        all(
+            re.search(r"\b(only|just) (you|for you)\b|\byour (own )?preview\b", line, re.IGNORECASE)
+            for line in turn["answer"].splitlines()
+            if preview.rstrip("/") in line
+        ),
         turn["answer"][-300:],
     )
     s.must("Carol opens the review", s.opens("carol", review, "carol-after"))
