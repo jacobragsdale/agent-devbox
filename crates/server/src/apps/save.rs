@@ -682,7 +682,7 @@ pub async fn save_app(
     failpoint: Failpoint<'_>,
 ) -> Result<SaveResponse, ApiError> {
     validate_request_id(&req.request_id)?;
-    let _busy = crate::apps::io_lock::try_lock(app_id)?;
+    let _turn = crate::apps::io_lock::lock(app_id).await?;
     // Read once the lock is held, so the draft is the one the last save left.
     let app = state
         .apps

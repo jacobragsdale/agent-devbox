@@ -141,8 +141,8 @@ sets for its parent domain reaches every dev app. The chart does not enforce thi
 The domains become `ADB_APPS_DEV_DOMAIN` and `ADB_APPS_PROD_DOMAIN`. Set a key name to
 `""` to leave out both the file and its env var.
 
-Replicas: the API allows one source read or save of an app at a time, and refuses a
-second one that arrives meanwhile with 409 `app_busy`. The lock lives in each API process
+Replicas: the API runs one source read or save of an app at a time. Up to three more wait
+for their turn, for ten seconds at most, and any other is refused with 409 `app_busy`. The lock lives in each API process
 (`crates/server/src/apps/io_lock.rs`), so it holds per replica. The draft's
 compare-and-swap still keeps concurrent saves correct across replicas; what is lost is
 the bound of one in flight per app. The chart's `api.replicas` defaults to 2. In the

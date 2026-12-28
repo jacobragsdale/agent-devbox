@@ -608,7 +608,9 @@ async fn app_source_handler(
 ) -> ApiResult<SourceSnapshot> {
     let app = load_owned_app(&state, &caller, &key).await?;
     ensure_owner_env_access(&state, &caller, &app).await?;
-    let _busy = crate::apps::io_lock::try_lock(&app.id)?;
+    let _turn = crate::apps::io_lock::lock(&app.id).await?;
+    // Read again: the save this one waited for has moved the draft.
+    let app = load_owned_app(&state, &caller, &key).await?;
     let app = recover_app_operations(&state, app).await?;
     let commit = match query
         .commit

@@ -899,15 +899,37 @@ async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
     assert_eq!(v["error"]["details"]["files"][0]["path"], "deps.lock");
     assert_eq!(lab.status("skipper").await.draft.commit, after.commit);
 
-    // One source read or save in flight per app.
-    let busy = agent_devbox_server::apps::io_lock::try_lock(&app.app.id).unwrap();
-    let (st, v) = lab.source(slug, DEV_BOB_UPN).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(v["error"]["details"]["reason"], "app_busy");
-    let (st, v) = lab.save(slug, &again).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    drop(busy);
-    assert_eq!(lab.snapshot(slug).await.commit, after.commit);
+    // One source read or save runs per app, and the next waits for its turn. Two saves on
+    // the same version at once: one is saved, and the other hears that it is behind.
+    let turn = agent_devbox_server::apps::io_lock::lock(&app.app.id)
+        .await
+        .unwrap();
+    let change = |id: &str, title: &str| {
+        let text = format!("TITLE = '{title}'\n");
+        save_req(
+            id,
+            &after.commit,
+            edited(&after, &[("app/main.py", Some(&text))]),
+        )
+    };
+    let (one, two) = (change("at-once-1", "one"), change("at-once-2", "two"));
+    let ((st_one, _), (st_two, v), ()) = tokio::join!(
+        lab.save(slug, &one),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            lab.save(slug, &two).await
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(turn);
+        },
+    );
+    assert_eq!((st_one, st_two), (StatusCode::OK, StatusCode::CONFLICT));
+    assert_eq!(
+        v["error"]["details"]["reason"],
+        reasons::SAVE_PARENT_MISMATCH
+    );
+    assert_ne!(lab.snapshot(slug).await.commit, after.commit);
 }
 
 #[tokio::test]

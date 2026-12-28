@@ -2,10 +2,10 @@
  * these tests need no backend. Keep the sample rows in the shape backend/app/main.py returns, and in the order the page
  * should show them: the handlers do not sort or filter.
  *
- * getByText fails when a word is on the page twice, as a status is in a filter and in a row. Then look for something
- * only the row has, such as its ID, or use getAllByText. */
+ * Look for what is in the table with tableRows. getByText fails when a word is on the page twice, and an owner, a status
+ * or a date often is: in a row, and again in a filter, a card or a chart. */
 
-import { mockApi, renderApp, screen, userEvent } from "@basis/ui/testing";
+import { mockApi, renderApp, screen, userEvent, waitFor } from "@basis/ui/testing";
 import { http, HttpResponse } from "msw";
 import { afterAll, afterEach, expect, test } from "vite-plus/test";
 
@@ -58,6 +58,15 @@ const api = await mockApi(
   }),
 );
 
+/** The text of each row of the table, top to bottom, as soon as it has `count` rows. */
+async function tableRows(count: number): Promise<string[]> {
+  return await waitFor(() => {
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows).toHaveLength(count);
+    return rows.map((row) => row.textContent);
+  });
+}
+
 afterEach(() => {
   api.reset();
 });
@@ -67,13 +76,16 @@ afterAll(async () => {
 
 test("the dashboard lists milestones, most overdue first, and searches them", async () => {
   renderApp(routeTree, "/");
-  expect(await screen.findByRole("link", { name: "MS-1001" })).toBeTruthy();
-  expect(screen.getByRole("link", { name: "MS-1002" })).toBeTruthy();
+  const [first, second] = await tableRows(2);
+  expect(first).toContain("MS-1001");
+  expect(first).toContain("Casey L.");
+  expect(second).toContain("MS-1002");
   expect(screen.getByText("2 milestones")).toBeTruthy();
 
   await userEvent.type(screen.getByRole("searchbox", { name: "Search milestones" }), "runbook");
-  expect(await screen.findByText("1 of 2 milestones")).toBeTruthy();
-  expect(screen.queryByRole("link", { name: "MS-1002" })).toBeNull();
+  const [found] = await tableRows(1);
+  expect(found).toContain("Write runbook");
+  expect(screen.getByText("1 of 2 milestones")).toBeTruthy();
 });
 
 test("a milestone opens on its own page", async () => {
