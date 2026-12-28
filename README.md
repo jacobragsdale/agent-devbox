@@ -4,7 +4,7 @@ A small platform that lets people who are not developers use their own AI agent 
 
 [docs/apps.md](docs/apps.md) is the design. The [test report](docs/apps-report.md) says what has run and what has not. The [porting guide](docs/porting.md) lists what must change at work.
 
-> **Not finished:** the CLI can create, deploy, share and publish an app, but it cannot yet read or save an app's files. The API can (`GET /api/v1/apps/{app}/source` and `POST /api/v1/apps/{app}/save`), and `scripts/apps-e2e.py` shows how. `push`, `pull` and a remote preview come next.
+> **Tried in a lab only.** The whole loop runs on K3s with a local Git source, and with a small model as the builder's agent. It has not run against GitHub, AKS, ACR or a corporate directory. Apps show made-up data: there is no data source yet.
 
 ## How it fits together
 
@@ -15,14 +15,16 @@ agent-devbox CLI ──HTTPS──► API and portal ──► PostgreSQL
                                │    ▲
                    source host │    │ asks what to run, reports what runs
                     (GitHub)   ▼    │
-                  one build workflow   one deployer per target (dev, prod)
+                  one repository       one deployer per target (dev, prod):
+                  per app              previews and builds in pods, then apps
                                             │
 Viewer ──► Traefik ──► app pod ◄────────────┘
               └─ asks the API about every request
 ```
 
 - **Source:** one private repository per app. A save is one commit on `draft`. `main` moves only when a release is serving in production.
-- **Release:** one platform workflow builds an image from frozen dependencies with no credentials in reach of app code. A deployer per target applies it. Approval is recorded in PostgreSQL and confirmed by a person on a portal page.
+- **Preview:** one warm pod per app takes each push, rebuilds the page, runs the checks and returns a picture.
+- **Release:** a fresh pod, or one platform workflow, builds an image from frozen dependencies with no credentials in reach of app code. A deployer per target applies it. Approval is recorded in PostgreSQL and confirmed by a person on a portal page.
 - **Containment:** every app runs with no egress, no credentials and a read-only root, behind a gateway that asks the API on every request.
 
 ## Repository

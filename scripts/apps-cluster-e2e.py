@@ -1592,6 +1592,7 @@ def main():
     parser.add_argument("--skip-build", action="store_true", help="use the binaries that are there")
     parser.add_argument("--keep", action="store_true", help="leave target-scratch/apps-e2e-vm for inspection")
     opts = parser.parse_args()
+    _lock = E.only_one()
     started = time.monotonic()
     leftovers()
     STATE.mkdir(parents=True)

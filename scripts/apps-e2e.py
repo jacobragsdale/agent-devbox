@@ -32,6 +32,7 @@ Exit status 1 when any scenario failed. BLOCKED rows name a prerequisite this ho
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ import socket
 import subprocess as sp
 import sys
 import tarfile
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -805,8 +807,14 @@ class Lab:
 
 
 def remove_container(name):
-    if run(["docker", "container", "inspect", name], check=False).returncode == 0:
-        run(["docker", "rm", "-f", "-v", name])
+    """Docker refuses a second removal while a first one is still going on, so this waits for the name to be gone."""
+    for _ in range(20):
+        if run(["docker", "container", "inspect", name], check=False).returncode != 0:
+            return
+        refused = run(["docker", "rm", "-f", "-v", name], check=False).stderr
+        if refused:
+            time.sleep(0.5)
+    raise Failure(f"the container {name} could not be removed: {refused.strip()[-400:]}")
 
 
 def remove_volume(name):
@@ -1595,6 +1603,17 @@ SCENARIOS = [
 ]
 
 
+def only_one():
+    """This test and apps-cluster-e2e.py use containers of the same names, so a second run would remove the first one's
+    database. Holds a lock until the process ends."""
+    lock = open(Path(tempfile.gettempdir()) / f"adb-apps-e2e-{os.getuid()}.lock", "w")  # noqa: SIM115
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("apps-e2e.py or apps-cluster-e2e.py is already running on this computer. Wait until it ends.")
+    return lock
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--keep", action="store_true", help="leave target-scratch/apps-e2e for inspection")
@@ -1602,6 +1621,7 @@ def main():
     parser.add_argument("--only", help="comma-separated scenario IDs (s1..s6, s8, s10)")
     opts = parser.parse_args()
     only = set(opts.only.split(",")) if opts.only else None
+    _lock = only_one()
     started = time.monotonic()
     leftovers()
     lab = Lab(opts)

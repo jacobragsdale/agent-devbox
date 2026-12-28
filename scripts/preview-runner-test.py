@@ -122,17 +122,34 @@ class Container:
         docker(*run, args.image, "adb-preview")
         self.waiting: dict[int, tuple[threading.Event, list]] = {}
         self.count, self.lock = 0, threading.Lock()
-        exec_ = ["docker", "exec", "-i", name, "python3", "-I", "-c", CLIENT]
-        self.client = sp.Popen(exec_, stdin=sp.PIPE, stdout=sp.PIPE, text=True)
-        threading.Thread(target=self.read, daemon=True).start()
-        while self.http("GET", 9000, "/healthz", token=None)[0] != 200:
+        self.open_client()
+        while True:
+            try:
+                if self.http("GET", 9000, "/healthz", token=None)[0] == 200:
+                    break
+            except (Failed, OSError) as e:
+                # On a busy machine `docker exec` can fail this soon after `docker run`.
+                if time.monotonic() - started > 25:
+                    raise
+                print(f"    the test's client is started again: {str(e)[:300]}")
+                self.open_client()
             expect(time.monotonic() - started < 30, f"{name} is up within 30 s")
             time.sleep(0.05)
         self.up_seconds = time.monotonic() - started
 
-    def read(self) -> None:
-        assert self.client.stdout is not None
-        for line in self.client.stdout:
+    def open_client(self) -> None:
+        exec_ = ["docker", "exec", "-i", self.name, "python3", "-I", "-c", CLIENT]
+        self.client = sp.Popen(exec_, stdin=sp.PIPE, stdout=sp.PIPE, text=True)
+        self.noise = ""
+        threading.Thread(target=self.read, args=(self.client,), daemon=True).start()
+
+    def read(self, client: sp.Popen) -> None:
+        assert client.stdout is not None
+        for line in client.stdout:
+            # Docker's own errors come out here too.
+            if not line.startswith("{"):
+                self.noise += line
+                continue
             answer = json.loads(line)
             event, box = self.waiting.pop(answer["id"])
             box += [answer["status"], base64.b64decode(answer["raw"])]
@@ -168,7 +185,10 @@ class Container:
         end = time.monotonic() + 100
         while not event.wait(0.5):
             if self.client.poll() is not None:
-                raise Failed(f"{self.name} ended:\n{docker_logs(self.name)[-1500:]}")
+                raise Failed(
+                    f"the test's client in {self.name} ended: {self.noise[-500:]}\n"
+                    f"{docker_logs(self.name)[-1500:]}"
+                )
             expect(time.monotonic() < end, f"{method} {path} is answered within 100 s")
         return box[0], box[1]
 
