@@ -74,6 +74,49 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+{{- if and (eq $target "dev") $d.preview.images }}
+{{- $gatewayLabel := splitn "=" 2 (required "apps.gateway.podLabel must be key=value selecting only the proxy pods: without it every pod in the gateway namespace could reach app pods directly" $.Values.apps.gateway.podLabel) }}
+---
+# Previews (docs/apps.md, "Preview"): the gateway reaches the app, the deployer reaches the
+# runner that takes its files, and nothing goes out.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: previews
+  namespace: {{ $d.appNamespace }}
+  labels:
+    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/component: apps
+spec:
+  podSelector:
+    matchLabels:
+      agent-devbox.io/target: preview
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.apps.gateway.namespace }}
+          podSelector:
+            matchLabels:
+              {{ $gatewayLabel._0 }}: {{ $gatewayLabel._1 | quote }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ default $.Values.namespace $d.namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agent-devbox
+              app.kubernetes.io/component: deployer-dev
+      ports:
+        - protocol: TCP
+          port: 9000
+{{- end }}
 ---
 # Target of the /_adb/ Ingress the deployer writes for every app host. It reaches the API.
 apiVersion: v1

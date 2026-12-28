@@ -88,6 +88,17 @@ pub struct ManifestConfig {
     pub tls_secret: Option<String>,
 }
 
+impl ManifestConfig {
+    pub(crate) fn pull_secrets(&self) -> Option<Vec<LocalObjectReference>> {
+        (!self.image_pull_secrets.is_empty()).then(|| {
+            self.image_pull_secrets
+                .iter()
+                .map(|name| LocalObjectReference { name: name.clone() })
+                .collect()
+        })
+    }
+}
+
 /// Name of every object of one release: `app-<app_id>-r<release_number>`.
 pub fn release_name(app_id: &str, release_number: u32) -> String {
     format!("app-{app_id}-r{release_number}")
@@ -246,7 +257,7 @@ pub fn validate_desired(d: &DesiredDeployment) -> Result<(), String> {
 // Builders
 // ---------------------------------------------------------------------------
 
-fn quantity(raw: &str) -> Quantity {
+pub(crate) fn quantity(raw: &str) -> Quantity {
     Quantity(raw.to_string())
 }
 
@@ -273,11 +284,11 @@ fn stamp_annotations(
     ])
 }
 
-fn health_probe(initial_delay: i32, period: i32) -> Probe {
+pub(crate) fn http_probe(port: i32, initial_delay: i32, period: i32) -> Probe {
     Probe {
         http_get: Some(HTTPGetAction {
             path: Some("/healthz".into()),
-            port: IntOrString::Int(APP_PORT),
+            port: IntOrString::Int(port),
             scheme: Some("HTTP".into()),
             ..Default::default()
         }),
@@ -285,6 +296,60 @@ fn health_probe(initial_delay: i32, period: i32) -> Probe {
         period_seconds: Some(period),
         timeout_seconds: Some(2),
         failure_threshold: Some(3),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn resource_requirements(r: &Resources) -> ResourceRequirements {
+    let of = |cpu: &str, memory: &str| {
+        Some(BTreeMap::from([
+            ("cpu".to_string(), quantity(cpu)),
+            ("memory".to_string(), quantity(memory)),
+            (
+                "ephemeral-storage".to_string(),
+                quantity(&r.ephemeral_storage),
+            ),
+        ]))
+    };
+    ResourceRequirements {
+        requests: of(&r.cpu_request, &r.memory_request),
+        limits: of(&r.cpu_limit, &r.memory_limit),
+        ..Default::default()
+    }
+}
+
+fn runtime_default() -> Option<SeccompProfile> {
+    Some(SeccompProfile {
+        type_: "RuntimeDefault".into(),
+        ..Default::default()
+    })
+}
+
+/// What every container that runs app code gets.
+pub(crate) fn container_security(uid: i64) -> SecurityContext {
+    SecurityContext {
+        run_as_non_root: Some(true),
+        run_as_user: Some(uid),
+        run_as_group: Some(uid),
+        allow_privilege_escalation: Some(false),
+        privileged: Some(false),
+        read_only_root_filesystem: Some(true),
+        capabilities: Some(Capabilities {
+            drop: Some(vec!["ALL".into()]),
+            ..Default::default()
+        }),
+        seccomp_profile: runtime_default(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn pod_security(uid: i64) -> PodSecurityContext {
+    PodSecurityContext {
+        run_as_non_root: Some(true),
+        run_as_user: Some(uid),
+        run_as_group: Some(uid),
+        fs_group: Some(uid),
+        seccomp_profile: runtime_default(),
         ..Default::default()
     }
 }
@@ -298,27 +363,6 @@ pub fn build_deployment(
 ) -> Deployment {
     let name = release_name(&d.app_id, d.release_number);
     let labels = release_labels(cfg.target, &d.app_id, &name);
-    let r = &cfg.resources;
-    let requests = BTreeMap::from([
-        ("cpu".to_string(), quantity(&r.cpu_request)),
-        ("memory".to_string(), quantity(&r.memory_request)),
-        (
-            "ephemeral-storage".to_string(),
-            quantity(&r.ephemeral_storage),
-        ),
-    ]);
-    let limits = BTreeMap::from([
-        ("cpu".to_string(), quantity(&r.cpu_limit)),
-        ("memory".to_string(), quantity(&r.memory_limit)),
-        (
-            "ephemeral-storage".to_string(),
-            quantity(&r.ephemeral_storage),
-        ),
-    ]);
-    let seccomp = SeccompProfile {
-        type_: "RuntimeDefault".into(),
-        ..Default::default()
-    };
     let container = Container {
         name: "app".into(),
         image: Some(image_ref(&cfg.registry, &d.app_id, digest)),
@@ -329,40 +373,17 @@ pub fn build_deployment(
             protocol: Some("TCP".into()),
             ..Default::default()
         }]),
-        resources: Some(ResourceRequirements {
-            requests: Some(requests),
-            limits: Some(limits),
-            ..Default::default()
-        }),
-        readiness_probe: Some(health_probe(2, 5)),
-        liveness_probe: Some(health_probe(10, 10)),
+        resources: Some(resource_requirements(&cfg.resources)),
+        readiness_probe: Some(http_probe(APP_PORT, 2, 5)),
+        liveness_probe: Some(http_probe(APP_PORT, 10, 10)),
         volume_mounts: Some(vec![VolumeMount {
             name: "tmp".into(),
             mount_path: "/tmp".into(),
             ..Default::default()
         }]),
-        security_context: Some(SecurityContext {
-            run_as_non_root: Some(true),
-            run_as_user: Some(APP_UID),
-            run_as_group: Some(APP_UID),
-            allow_privilege_escalation: Some(false),
-            privileged: Some(false),
-            read_only_root_filesystem: Some(true),
-            capabilities: Some(Capabilities {
-                drop: Some(vec!["ALL".into()]),
-                ..Default::default()
-            }),
-            seccomp_profile: Some(seccomp.clone()),
-            ..Default::default()
-        }),
+        security_context: Some(container_security(APP_UID)),
         ..Default::default()
     };
-    let pull_secrets = (!cfg.image_pull_secrets.is_empty()).then(|| {
-        cfg.image_pull_secrets
-            .iter()
-            .map(|name| LocalObjectReference { name: name.clone() })
-            .collect()
-    });
 
     Deployment {
         metadata: ObjectMeta {
@@ -389,15 +410,8 @@ pub fn build_deployment(
                 spec: Some(PodSpec {
                     automount_service_account_token: Some(false),
                     enable_service_links: Some(false),
-                    image_pull_secrets: pull_secrets,
-                    security_context: Some(PodSecurityContext {
-                        run_as_non_root: Some(true),
-                        run_as_user: Some(APP_UID),
-                        run_as_group: Some(APP_UID),
-                        fs_group: Some(APP_UID),
-                        seccomp_profile: Some(seccomp),
-                        ..Default::default()
-                    }),
+                    image_pull_secrets: cfg.pull_secrets(),
+                    security_context: Some(pod_security(APP_UID)),
                     containers: vec![container],
                     volumes: Some(vec![Volume {
                         name: "tmp".into(),
@@ -498,69 +512,82 @@ pub fn auth_ingress_name(app_ingress: &str) -> String {
 
 /// The two Ingresses for `d.host`, as `(app, auth)`. `name` is the release name on dev and
 /// [`app_ingress_name`] on prod; the auth Ingress is named [`auth_ingress_name`] of it.
-///
-/// They are separate objects because the gateway's annotations (forward auth, replacing the
-/// upstream `Cookie`, dropping `Set-Cookie`) would break the sign-in callback on `/_adb/`.
-/// Both carry the same stamps, so they are switched and removed together.
 pub fn build_ingresses(
     cfg: &ManifestConfig,
     d: &DesiredDeployment,
     name: &str,
 ) -> (Ingress, Ingress) {
-    let service = release_name(&d.app_id, d.release_number);
-    let app = build_ingress(
-        cfg,
-        d,
-        name,
-        "/",
-        (&service, SERVICE_PORT),
-        &cfg.ingress_annotations,
-    );
-    let auth = build_ingress(
-        cfg,
-        d,
-        &auth_ingress_name(name),
-        ADB_PATH_PREFIX,
-        (&cfg.auth_service_name, i32::from(cfg.auth_service_port)),
-        &cfg.auth_ingress_annotations,
-    );
-    (app, auth)
+    let release = release_name(&d.app_id, d.release_number);
+    let mut annotations = release_annotation(d);
+    annotations.insert(stamps::ANN_HOST.into(), d.host.clone());
+    let mut labels = app_labels(cfg.target, &d.app_id);
+    if name == release {
+        labels.insert(LABEL_INSTANCE.into(), release.clone());
+    }
+    ingress_pair(cfg, &d.host, name, &release, &labels, &annotations)
+}
+
+/// `/` of `host` goes to `service` through the gateway, and `/_adb/` to the API.
+///
+/// They are separate objects because the gateway's annotations (forward auth, replacing the
+/// upstream `Cookie`, dropping `Set-Cookie`) would break the sign-in callback on `/_adb/`.
+/// Both carry the same stamps, so they are switched and removed together.
+pub(crate) fn ingress_pair(
+    cfg: &ManifestConfig,
+    host: &str,
+    name: &str,
+    service: &str,
+    labels: &Labels,
+    stamps: &BTreeMap<String, String>,
+) -> (Ingress, Ingress) {
+    let auth_service = (&*cfg.auth_service_name, i32::from(cfg.auth_service_port));
+    let ingress = |name: String, path, backend, extra: &BTreeMap<String, String>| {
+        let mut annotations = extra.clone();
+        annotations.extend(stamps.clone());
+        let metadata = ObjectMeta {
+            name: Some(name),
+            namespace: Some(cfg.namespace.clone()),
+            labels: Some(labels.clone()),
+            annotations: Some(annotations),
+            ..Default::default()
+        };
+        build_ingress(cfg, host, metadata, path, backend)
+    };
+    (
+        ingress(
+            name.to_string(),
+            "/",
+            (service, SERVICE_PORT),
+            &cfg.ingress_annotations,
+        ),
+        ingress(
+            auth_ingress_name(name),
+            ADB_PATH_PREFIX,
+            auth_service,
+            &cfg.auth_ingress_annotations,
+        ),
+    )
 }
 
 fn build_ingress(
     cfg: &ManifestConfig,
-    d: &DesiredDeployment,
-    name: &str,
+    host: &str,
+    metadata: ObjectMeta,
     path: &str,
     (backend_service, backend_port): (&str, i32),
-    extra_annotations: &BTreeMap<String, String>,
 ) -> Ingress {
-    let release = release_name(&d.app_id, d.release_number);
-    let mut annotations = extra_annotations.clone();
-    annotations.extend(release_annotation(d));
-    annotations.insert(stamps::ANN_HOST.into(), d.host.clone());
-    let mut labels = app_labels(cfg.target, &d.app_id);
-    if name == release || name == auth_ingress_name(&release) {
-        labels.insert(LABEL_INSTANCE.into(), release);
-    }
     Ingress {
-        metadata: ObjectMeta {
-            name: Some(name.to_string()),
-            namespace: Some(cfg.namespace.clone()),
-            labels: Some(labels),
-            annotations: Some(annotations),
-            ..Default::default()
-        },
+        metadata,
         spec: Some(IngressSpec {
             ingress_class_name: cfg.ingress_class.clone(),
             tls: cfg.tls_secret.as_ref().map(|secret| {
                 vec![IngressTLS {
-                    hosts: Some(vec![d.host.clone()]),
+                    hosts: Some(vec![host.to_string()]),
                     secret_name: Some(secret.clone()),
                 }]
             }),
             rules: Some(vec![IngressRule {
-                host: Some(d.host.clone()),
+                host: Some(host.to_string()),
                 http: Some(HTTPIngressRuleValue {
                     paths: vec![HTTPIngressPath {
                         path: Some(path.into()),

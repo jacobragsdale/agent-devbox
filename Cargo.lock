@@ -45,6 +45,7 @@ dependencies = [
  "chrono",
  "clap",
  "hex",
+ "hmac",
  "k8s-openapi",
  "kube",
  "reqwest",

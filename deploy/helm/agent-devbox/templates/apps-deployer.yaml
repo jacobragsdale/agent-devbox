@@ -200,6 +200,22 @@ spec:
             - {{ $common.appResources.memoryLimit | quote }}
             - --ephemeral-storage
             - {{ $common.appResources.ephemeralStorage | quote }}
+            {{- if eq $target "dev" }}
+            {{- range $template, $image := $d.preview.images }}
+            - --preview-image
+            - {{ printf "%s=%s" $template $image | quote }}
+            {{- end }}
+            {{- if $d.preview.images }}
+            - --preview-cpu-request
+            - {{ $d.preview.resources.cpuRequest | quote }}
+            - --preview-memory-request
+            - {{ $d.preview.resources.memoryRequest | quote }}
+            - --preview-cpu-limit
+            - {{ $d.preview.resources.cpuLimit | quote }}
+            - --preview-memory-limit
+            - {{ $d.preview.resources.memoryLimit | quote }}
+            {{- end }}
+            {{- end }}
             {{- range $d.appImagePullSecrets }}
             - --image-pull-secret
             - {{ . | quote }}
@@ -304,7 +320,7 @@ spec:
       {{- end }}
 ---
 # No inbound traffic. Outbound only to DNS, the API, the Kubernetes API server, the
-# registries and, for a dev deployer reading GitHub artifacts, the GitHub egress.
+# registries and, on dev, the runners of previews and the GitHub egress for artifacts.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -348,6 +364,19 @@ spec:
     {{- fail (printf "apps.deployer.%s.registryEgress.cidrs is required" $target) }}
     {{- end }}
     {{- include "agent-devbox.apps.cidrEgress" $d.registryEgress | nindent 4 }}
+    {{- if and (eq $target "dev") $d.preview.images }}
+    # The runner in each preview's pod.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $d.appNamespace }}
+          podSelector:
+            matchLabels:
+              agent-devbox.io/target: preview
+      ports:
+        - protocol: TCP
+          port: 9000
+    {{- end }}
     {{- if eq $source "github" }}
     {{- if not $d.github.egress.cidrs }}
     {{- fail "apps.deployer.dev.github.egress.cidrs is required with artifactSource github" }}

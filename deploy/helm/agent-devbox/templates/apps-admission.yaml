@@ -21,7 +21,12 @@ Needs admissionregistration.k8s.io/v1 (Kubernetes 1.30+). docs/apps-operations.m
 {{- $hostRegex := include "agent-devbox.cel.string" (printf "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\.%s$" (regexQuoteMeta $domain)) }}
 {{- $annotations := include "agent-devbox.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
 {{- $authAnnotations := include "agent-devbox.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
-{{- $managed := printf "'agent-devbox.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/managed-app'] == 'true' && 'agent-devbox.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/target'] == %s" (include "agent-devbox.cel.string" $target) }}
+{{- /* Previews carry a target label of their own, so that release logic never sees them. */}}
+{{- $targets := list (include "agent-devbox.cel.string" $target) }}
+{{- if and (eq $target "dev") $apps.deployer.dev.preview.images }}
+{{- $targets = append $targets (include "agent-devbox.cel.string" "preview") }}
+{{- end }}
+{{- $managed := printf "'agent-devbox.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/managed-app'] == 'true' && 'agent-devbox.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/target'] in [%s]" (join ", " $targets) }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

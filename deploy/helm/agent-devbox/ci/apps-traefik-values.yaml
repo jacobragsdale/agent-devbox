@@ -29,6 +29,9 @@ apps:
       registryEgress:
         cidrs: ["192.168.50.10/32"]
         ports: [5000]
+      preview:
+        images:
+          dashboard: registry.contoso.internal:5000/apps-dev/dashboard-dev@sha256:0000000000000000000000000000000000000000000000000000000000000000
       artifactSource: dir
       artifactDir:
         existingClaim: adb-artifacts

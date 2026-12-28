@@ -282,6 +282,19 @@ apps:
       # deployer default (2 GiB). At most 4294967294: zip64 artifacts are refused.
       maxArtifactBytes: ""
       workDirSize: 5Gi
+      # Previews: each owner's working copy, at <slug>-preview.<apps.domains.dev>.
+      preview:
+        # Development image of each template, such as
+        #   dashboard: registry.contoso.internal/apps-dev/dashboard-dev@sha256:...
+        # Empty: no previews. PORT: the image work builds from examples/apps-dashboard.
+        images: {}
+        # Each preview is one pod that stops after four hours without a push. PORT: raise
+        # the quota below to the number of people who edit at the same time.
+        resources:
+          cpuRequest: 250m
+          memoryRequest: 512Mi
+          cpuLimit: "2"
+          memoryLimit: 1536Mi
       # PORT: wildcard certificate Secret for *.<apps.domains.dev> in appNamespace.
       tlsSecret: apps-dev-wildcard-tls
       # Image pull Secrets for app pods, in appNamespace.
@@ -289,12 +302,12 @@ apps:
       # Bounds every live deployment of this target together.
       quota:
         pods: "60"
-        requests.cpu: "12"
-        requests.memory: 16Gi
-        limits.cpu: "40"
-        limits.memory: 32Gi
-        requests.ephemeral-storage: 16Gi
-        limits.ephemeral-storage: 16Gi
+        requests.cpu: "16"
+        requests.memory: 24Gi
+        limits.cpu: "80"
+        limits.memory: 64Gi
+        requests.ephemeral-storage: 40Gi
+        limits.ephemeral-storage: 40Gi
         count/deployments.apps: "60"
         services: "60"
         count/ingresses.networking.k8s.io: "120"
@@ -303,8 +316,8 @@ apps:
         defaultMemory: 384Mi
         defaultRequestCpu: 100m
         defaultRequestMemory: 128Mi
-        maxCpu: "1"
-        maxMemory: 1Gi
+        maxCpu: "2"
+        maxMemory: 1536Mi
         maxEphemeralStorage: 1Gi
 
     prod:

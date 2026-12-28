@@ -1,10 +1,16 @@
-//! Client for the three deployer routes on the management API.
+//! Client for the deployer routes on the management API.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_devbox_protocol::app_routes::{DEPLOYER_BUILT, DEPLOYER_DESIRED, DEPLOYER_OBSERVED};
-use agent_devbox_protocol::{BuiltOutcome, DesiredResponse, ObservedAck, ObservedReport, Target};
+use agent_devbox_protocol::app_routes::{
+    DEPLOYER_BUILT, DEPLOYER_DESIRED, DEPLOYER_OBSERVED, DEPLOYER_PREVIEW, DEPLOYER_PREVIEWS,
+    DEPLOYER_PREVIEW_SOURCE,
+};
+use agent_devbox_protocol::{
+    BuiltOutcome, DesiredPreviews, DesiredResponse, ObservedAck, ObservedReport, PreviewReport,
+    SourceSnapshot, Target,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::de::DeserializeOwned;
@@ -13,7 +19,8 @@ use serde_json::Value;
 
 use crate::registry::tail;
 
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// A whole project in base64 fits.
+const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 /// Reads a bearer token file. Never include the content in an error.
@@ -145,6 +152,26 @@ impl ApiClient {
 
     pub async fn post_built(&self, outcome: &BuiltOutcome) -> Result<()> {
         self.post(DEPLOYER_BUILT, outcome, "report built").await?;
+        Ok(())
+    }
+
+    /// The previews to keep, as soon as they differ from `since` or after `wait` seconds.
+    pub async fn previews(&self, since: &str, wait: u64) -> Result<DesiredPreviews> {
+        let query = [("since", since), ("wait", &wait.to_string())];
+        let request = self.http.get(self.url(DEPLOYER_PREVIEWS)).query(&query);
+        decode(&self.send(request, "fetch previews").await?).context("fetch previews")
+    }
+
+    /// The files a preview must show now.
+    pub async fn preview_source(&self, app_id: &str) -> Result<SourceSnapshot> {
+        let route = DEPLOYER_PREVIEW_SOURCE.replace("{app_id}", app_id);
+        let request = self.http.get(self.url(&route));
+        decode(&self.send(request, "fetch files").await?).context("fetch files")
+    }
+
+    pub async fn post_preview(&self, app_id: &str, report: &PreviewReport) -> Result<()> {
+        let route = DEPLOYER_PREVIEW.replace("{app_id}", app_id);
+        self.post(&route, report, "report a preview").await?;
         Ok(())
     }
 

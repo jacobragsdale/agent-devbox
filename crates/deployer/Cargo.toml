@@ -17,6 +17,7 @@ async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
+hmac.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 reqwest.workspace = true

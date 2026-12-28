@@ -1,4 +1,4 @@
-//! Two loops over one target. A pass fetches the desired list, converges the cluster and
+//! Two loops over one target, and a third for previews on dev. A pass fetches the desired list, converges the cluster and
 //! reports what is observed. Images are imported (dev) or copied (prod) beside it, because one
 //! image can take many minutes and a pause or a removal must not wait for it.
 
@@ -21,6 +21,7 @@ use crate::cluster::KubeCluster;
 use crate::config::{ArtifactSettings, Settings};
 use crate::converge::{ConvergeReport, Converger};
 use crate::manifests::release_name;
+use crate::preview::Previewer;
 use crate::registry::{tail, SkopeoRegistry};
 
 const RETRY_BASE: Duration = Duration::from_secs(30);
@@ -53,6 +54,7 @@ pub struct Deployer {
     pub converger: Converger,
     pub artifacts: Option<Arc<dyn ArtifactSource>>,
     pub work_dir: PathBuf,
+    pub previews: Option<Arc<Previewer>>,
 }
 
 impl Deployer {
@@ -182,7 +184,7 @@ impl Deployer {
             .map(Some)
     }
 
-    /// Both loops, until the process stops.
+    /// Every loop, until the process stops.
     pub async fn run_loops(&self, interval: Duration) {
         let (waiting, mut images) = watch::channel(Vec::new());
         let passes = async {
@@ -201,7 +203,12 @@ impl Deployer {
                 self.image_pass(&waiting, &mut state).await;
             }
         };
-        tokio::join!(passes, moves);
+        let previews = async {
+            if let Some(previews) = self.previews.clone() {
+                previews.run().await;
+            }
+        };
+        tokio::join!(passes, moves, previews);
     }
 }
 
@@ -262,10 +269,23 @@ async fn build_deployer(settings: Settings) -> Result<Deployer> {
             &api_url, token_file, pipeline, max_bytes,
         )?)),
     };
+    let cluster = Arc::new(KubeCluster::try_default(&settings.namespace).await?);
+    let api = || {
+        ApiClient::new(
+            &settings.api_url,
+            settings.token_file.clone(),
+            settings.target,
+        )
+    };
+    let previews = settings.previews.map(|previews| {
+        let (cfg, token_file) = (settings.manifests.clone(), settings.token_file.clone());
+        Previewer::new(api()?, cluster.clone(), cfg, previews, token_file).map(Arc::new)
+    });
     Ok(Deployer {
-        api: ApiClient::new(&settings.api_url, settings.token_file, settings.target)?,
+        api: api()?,
+        previews: previews.transpose()?,
         converger: Converger {
-            cluster: Arc::new(KubeCluster::try_default(&settings.namespace).await?),
+            cluster,
             registry: Arc::new(SkopeoRegistry::new(settings.registry)),
             cfg: settings.manifests,
             max_removals: settings.max_removals_per_pass,
@@ -443,6 +463,7 @@ mod tests {
                 1 << 20,
             ))),
             work_dir: work.path().to_path_buf(),
+            previews: None,
         };
         Fixture {
             mock,

@@ -12,6 +12,7 @@ pub mod converge;
 pub mod manifests;
 #[cfg(test)]
 mod memory;
+pub mod preview;
 pub mod registry;
 pub mod runner;
 

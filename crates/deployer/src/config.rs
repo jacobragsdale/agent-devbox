@@ -10,6 +10,7 @@ use clap::{Parser, ValueEnum};
 use crate::artifacts::{Pipeline, DEFAULT_PIPELINE_REF, DEFAULT_PIPELINE_WORKFLOW};
 use crate::converge::DEFAULT_MAX_REMOVALS_PER_PASS;
 use crate::manifests::{is_dns_label, is_hostname, ManifestConfig, Resources};
+use crate::preview::PreviewSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TargetArg {
@@ -37,6 +38,9 @@ pub enum ArtifactSourceKind {
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 pub const DEFAULT_WORK_DIR: &str = "/var/tmp/agent-devbox-deployer";
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_RUNNER_URL: &str = "http://{name}.{namespace}.svc:9000";
+/// Request and limit: the project, its built pages and the runner's caches.
+const PREVIEW_EPHEMERAL_STORAGE: &str = "1Gi";
 /// Artifacts are plain zips; zip64, needed from 4 GiB, is refused.
 const MAX_ARTIFACT_BYTES_LIMIT: u64 = u32::MAX as u64;
 
@@ -163,6 +167,38 @@ pub struct Args {
     #[arg(long, env = "ADB_DEPLOYER_EPHEMERAL_STORAGE", default_value = "128Mi")]
     pub ephemeral_storage: String,
 
+    /// Dev only: `template=image`, the development image that previews of that template run in,
+    /// pinned by digest. Repeatable; the environment form is comma-separated. Without any,
+    /// this deployer runs no previews.
+    #[arg(
+        long = "preview-image",
+        env = "ADB_DEPLOYER_PREVIEW_IMAGES",
+        value_delimiter = ','
+    )]
+    pub preview_images: Vec<String>,
+
+    /// Where a preview's runner answers. `{name}` stands for its Service, `{namespace}` for
+    /// `--namespace`.
+    #[arg(long, env = "ADB_DEPLOYER_PREVIEW_RUNNER_URL", default_value = DEFAULT_RUNNER_URL)]
+    pub preview_runner_url: String,
+
+    #[arg(long, env = "ADB_DEPLOYER_PREVIEW_CPU_REQUEST", default_value = "250m")]
+    pub preview_cpu_request: String,
+    #[arg(
+        long,
+        env = "ADB_DEPLOYER_PREVIEW_MEMORY_REQUEST",
+        default_value = "512Mi"
+    )]
+    pub preview_memory_request: String,
+    #[arg(long, env = "ADB_DEPLOYER_PREVIEW_CPU_LIMIT", default_value = "2")]
+    pub preview_cpu_limit: String,
+    #[arg(
+        long,
+        env = "ADB_DEPLOYER_PREVIEW_MEMORY_LIMIT",
+        default_value = "1536Mi"
+    )]
+    pub preview_memory_limit: String,
+
     /// Image pull secret for app pods. Repeatable; the environment form is comma-separated.
     #[arg(
         long = "image-pull-secret",
@@ -252,6 +288,7 @@ pub struct Settings {
     pub manifests: ManifestConfig,
     pub registry: RegistrySettings,
     pub artifacts: Option<ArtifactSettings>,
+    pub previews: Option<PreviewSettings>,
     pub interval_secs: u64,
     pub max_removals_per_pass: usize,
     pub once: bool,
@@ -376,6 +413,10 @@ impl Args {
             ("--cpu-limit", &self.cpu_limit),
             ("--memory-limit", &self.memory_limit),
             ("--ephemeral-storage", &self.ephemeral_storage),
+            ("--preview-cpu-request", &self.preview_cpu_request),
+            ("--preview-memory-request", &self.preview_memory_request),
+            ("--preview-cpu-limit", &self.preview_cpu_limit),
+            ("--preview-memory-limit", &self.preview_memory_limit),
         ] {
             if !is_quantity(value) {
                 bail!("{flag} {value:?} is not a Kubernetes quantity");
@@ -384,6 +425,29 @@ impl Args {
         if self.interval_secs == 0 {
             bail!("--interval-secs must be at least 1");
         }
+
+        let images = preview_images(&self.preview_images)?;
+        if target == Target::Prod && !images.is_empty() {
+            bail!("--preview-image is for the dev target only");
+        }
+        let runner_url = self
+            .preview_runner_url
+            .trim_end_matches('/')
+            .replace("{namespace}", &self.namespace);
+        if !runner_url.starts_with("http://") && !runner_url.starts_with("https://") {
+            bail!("--preview-runner-url must be http or https");
+        }
+        let previews = (!images.is_empty()).then(|| PreviewSettings {
+            images,
+            runner_url,
+            resources: Resources {
+                cpu_request: self.preview_cpu_request,
+                memory_request: self.preview_memory_request,
+                cpu_limit: self.preview_cpu_limit,
+                memory_limit: self.preview_memory_limit,
+                ephemeral_storage: PREVIEW_EPHEMERAL_STORAGE.into(),
+            },
+        });
 
         Ok(Settings {
             target,
@@ -424,12 +488,25 @@ impl Args {
                 work_dir: self.work_dir.clone(),
             },
             artifacts,
+            previews,
             interval_secs: self.interval_secs,
             max_removals_per_pass: self.max_removals_per_pass,
             once: self.once,
             work_dir: self.work_dir,
         })
     }
+}
+
+fn preview_images(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut images = BTreeMap::new();
+    for item in raw {
+        let (template, image) = parse_key_value(item).context("--preview-image")?;
+        if !is_dns_label(&template) || image.is_empty() || image.contains(char::is_whitespace) {
+            bail!("--preview-image {item:?} is not template=image");
+        }
+        images.insert(template, image);
+    }
+    Ok(images)
 }
 
 fn parse_annotations(raw: &[String], flag: &str) -> Result<BTreeMap<String, String>> {

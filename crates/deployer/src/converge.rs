@@ -853,7 +853,7 @@ fn bounded(message: String) -> String {
 
 /// Why a release is failing, from Deployment conditions and pod waiting reasons only.
 /// Pod logs and waiting messages are never read.
-fn failure_reason(dep: &Deployment, pods: &[&Pod]) -> Option<String> {
+pub(crate) fn failure_reason(dep: &Deployment, pods: &[&Pod]) -> Option<String> {
     let deadline = dep
         .status
         .as_ref()
