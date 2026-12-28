@@ -631,30 +631,7 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
     }
     lines.extend(left_out_lines(&now.left_out));
 
-    let preview = match ctx.client.preview_start(&state.app_id, &state.commit).await {
-        Ok(_) => Some(wait_for_preview(ctx, &state).await?),
-        Err(e) if e.code == ErrorCode::SetupRequired => {
-            lines.push(format!("There is no preview: {}", e.message));
-            None
-        }
-        Err(e) => {
-            lines.push(format!(
-                "Your changes are saved, but the preview could not start: {}",
-                e.message
-            ));
-            None
-        }
-    };
-    let mut screenshot = None;
-    if let Some(p) = &preview {
-        lines.extend(preview_lines(p));
-        if p.has_screenshot {
-            let png = ctx.client.preview_screenshot(&state.app_id).await?;
-            let path = folder::write_screenshot(&root, &png)?;
-            lines.push(format!("picture of the page: {}", path.display()));
-            screenshot = Some(path);
-        }
-    }
+    let (preview, screenshot) = run_and_show(ctx, &root, &state, &mut lines).await?;
     let failed = preview.as_ref().is_some_and(is_failed);
     let next = if !rejected.is_empty() {
         "fix the files marked NOT SAVED and push again".into()
@@ -677,6 +654,40 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
     } else {
         ExitCode::Ok
     })
+}
+
+/// Runs the version the folder holds, and says what became of it.
+async fn run_and_show(
+    ctx: &Ctx<'_>,
+    root: &Path,
+    state: &FolderState,
+    lines: &mut Vec<String>,
+) -> CliResult<(Option<PreviewView>, Option<PathBuf>)> {
+    let preview = match ctx.client.preview_start(&state.app_id, &state.commit).await {
+        Ok(_) => Some(wait_for_preview(ctx, state).await?),
+        Err(e) if e.code == ErrorCode::SetupRequired => {
+            lines.push(format!("There is no preview: {}", e.message));
+            None
+        }
+        Err(e) => {
+            lines.push(format!(
+                "Your changes are saved, but the preview could not start: {}",
+                e.message
+            ));
+            None
+        }
+    };
+    let mut screenshot = None;
+    if let Some(p) = &preview {
+        lines.extend(preview_lines(p));
+        if p.has_screenshot {
+            let png = ctx.client.preview_screenshot(&state.app_id).await?;
+            let path = folder::write_screenshot(root, &png)?;
+            lines.push(format!("picture of the page: {}", path.display()));
+            screenshot = Some(path);
+        }
+    }
+    Ok((preview, screenshot))
 }
 
 fn left_out_lines(left_out: &[LeftOut]) -> Vec<String> {
@@ -921,16 +932,32 @@ pub async fn restore(ctx: &Ctx<'_>, version: String, app: &AppArg) -> CliResult<
         "Went back to the version {}. It is now the newest saved version, and nothing was deleted.",
         short(&done.restored_from)
     )];
-    let next = if t.folder.is_some() {
-        "run `agent-devbox pull` to get its files here, then `agent-devbox push` to see it"
-    } else {
-        "tell the person. What is published has not changed"
-    };
     if s.live.is_some() {
         lines.push("The published app has not changed. Publish again to change it.".into());
     }
-    finish(ctx, json!(done), lines, next.into())?;
-    Ok(ExitCode::Ok)
+    let Some((root, mut state)) = t.folder else {
+        let next = "tell the person what they have again";
+        finish(ctx, json!({ "restored": done }), lines, next.into())?;
+        return Ok(ExitCode::Ok);
+    };
+    // Nothing in the folder was unpushed, so it can simply follow.
+    let base = ctx
+        .client
+        .folder_source(&state.app_id, Some(&state.commit))
+        .await?;
+    let newest = ctx.client.folder_source(&state.app_id, None).await?;
+    folder::merge(&root, &mut state, &base, &newest)?;
+    lines.push("The files in this folder are that version too.".into());
+    let (preview, screenshot) = run_and_show(ctx, &root, &state, &mut lines).await?;
+    let next = after_push(preview.as_ref(), screenshot.is_some());
+    let failed = preview.as_ref().is_some_and(is_failed);
+    let data = json!({ "restored": done, "preview": preview, "screenshot": screenshot });
+    finish(ctx, data, lines, next)?;
+    Ok(if failed {
+        ExitCode::CheckFailed
+    } else {
+        ExitCode::Ok
+    })
 }
 
 // ---------------------------------------------------------------------------------------

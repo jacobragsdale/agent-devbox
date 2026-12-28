@@ -157,6 +157,15 @@ async fn preview(State(s): S) -> Response {
     }))
 }
 
+async fn restore(State(s): S, Json(req): Json<Value>) -> Response {
+    let mut s = s.lock().unwrap();
+    let n = usize::from_str_radix(req["commit"].as_str().unwrap(), 16).unwrap();
+    let old = s.versions[n - 1].clone();
+    s.versions.push(old);
+    let draft = json!({ "commit": commit(s.versions.len()), "saved_at": AT, "ahead_of_latest_release": true });
+    ok(json!({ "draft": draft, "restored_from": commit(n) }))
+}
+
 async fn create(State(s): S, Json(req): Json<Value>) -> Response {
     let mut s = s.lock().unwrap();
     s.creates.push(req["request_id"].as_str().unwrap().into());
@@ -260,6 +269,7 @@ impl Lab {
             .route(base, get(status))
             .route(&format!("{base}/source"), get(source))
             .route(&format!("{base}/save"), post(save))
+            .route(&format!("{base}/restore"), post(restore))
             .route(&format!("{base}/preview"), get(preview).post(preview))
             .route(
                 &format!("{base}/preview/screenshot"),
@@ -426,6 +436,31 @@ async fn a_lost_answer_never_saves_or_creates_twice() {
     lab.done("tracker", &["push"]).await;
     assert_eq!(lab.versions(), 4);
     assert_eq!(lab.saved("backend/data.py"), "A = 4\n");
+}
+
+#[tokio::test]
+async fn an_earlier_version_comes_back_into_the_folder_and_runs() {
+    let lab = Lab::new().await;
+    lab.done("", &["pull", "tracker", "--folder", "one"]).await;
+    let first = lab.read("one/backend/data.py");
+    lab.write("one/backend/data.py", "A = 10\n");
+    let unpushed = lab.run("one", &["restore", &commit(1)]).await;
+    assert_eq!(unpushed.code, ExitCode::Conflict.as_i32());
+    lab.done("one", &["push"]).await;
+
+    let text = lab.done("one", &["restore", &commit(1)]).await;
+    for part in [
+        "Went back to",
+        "tracker-preview.review",
+        "types ok",
+        "next: look at the picture",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(lab.read("one/backend/data.py"), first);
+    assert_eq!((lab.versions(), lab.saved("backend/data.py")), (3, first));
+    // The folder is at the new version: nothing is left to push or to pull.
+    assert!(lab.done("one", &["push"]).await.contains("No file changed"));
 }
 
 #[tokio::test]

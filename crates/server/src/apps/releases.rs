@@ -23,7 +23,7 @@ use crate::api_routes::ApiState;
 use crate::apps::confirm::{self, NewConfirmation};
 use crate::apps::release_store::{BuildUpdate, NewRelease, ReleaseRecord, TargetRecord};
 use crate::apps::routes::load_owned_app;
-use crate::apps::save::{in_draft_history, recover_app_operations};
+use crate::apps::save::{find_in_draft_history, recover_app_operations};
 use crate::apps::store::{op_kinds, AppRecord, NewOperation, OperationRecord};
 use crate::apps::web::{random_hex, random_lower_alnum, short_commit, short_digest};
 use crate::apps::{
@@ -159,16 +159,14 @@ pub async fn create_release(
                 .filter(|c| !c.is_empty())
             {
                 None => app.draft.commit.clone(),
-                Some(c) if c == app.draft.commit => c.to_string(),
-                Some(c) => {
-                    if !in_draft_history(state, &app, c).await? {
-                        return Err(ApiError::invalid_input(format!(
+                Some(c) => find_in_draft_history(state, &app, c)
+                    .await?
+                    .ok_or_else(|| {
+                        ApiError::invalid_input(format!(
                             "commit `{c}` is not in the saved history of `{}`",
                             app.slug
-                        )));
-                    }
-                    c.to_string()
-                }
+                        ))
+                    })?,
             };
             let input = CreateInput {
                 release_id: random_hex(RELEASE_ID_BYTES),

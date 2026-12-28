@@ -249,9 +249,13 @@ class Processes:
         env: dict[str, str],
         is_app: bool,
     ) -> Child:
-        # Under memory pressure the kernel takes a step first, then the app, and this program last. The signals this
-        # program blocks are unblocked again, and no process may write a core file or fill the disk with one file.
-        wrap = ["choom", "-n", "400" if is_app else "800", "--"]
+        # Under memory pressure the kernel takes a step first, then the app, and this program last. A cluster starts the
+        # container with a score of its own, often above 900, and only root may lower one: so these lie between that and
+        # the highest, 1000. The signals this program blocks are unblocked again, and no process may write a core file or
+        # fill the disk with one file.
+        own = int(Path("/proc/self/oom_score_adj").read_text())
+        score = own + (1000 - own) * (2 if is_app else 4) // 5
+        wrap = ["choom", "-n", str(score), "--"]
         wrap += ["prlimit", "--core=0", "--fsize=268435456"]
         wrap += [f"--data={PYTHON_MIB << 20}", "--"] if argv[0] == PYTHON else ["--"]
         wrap += ["env", "--default-signal=TERM,INT"]

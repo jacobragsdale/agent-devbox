@@ -20,6 +20,8 @@ It needs Docker, `bwrap`, a signed-in `claude`, and the development image as `ad
 
 **Nothing is scored from what the agent says it did.** Facts come from the server and from the running page: was a version saved, did its checks pass, does the page show what was asked, can Carol open it before and after the owner confirms. What the agent says counts only where the words are the point, such as giving the right link or admitting that something cannot be done.
 
+**Read the stumbles too.** Each result lists the steps that went wrong on the way, such as a command that answered with an error or a check that failed. A small model often works around a broken command and still passes: `restore` once refused every version that `history` printed, and the scenario passed because the agent undid the change by hand.
+
 ## Adding a scenario
 
 Write a function with `@scenario` in `scenarios.py`. Its docstring's first line is its description. Use `s.work(agent, "...")` for a request that must end in a pushed, checked version, `s.look(...)` for what the page then shows, and `s.must("fact", condition)` for anything else. Test what the person would notice, not how the agent did it.

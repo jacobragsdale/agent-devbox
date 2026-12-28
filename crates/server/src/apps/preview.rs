@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::api_routes::ApiState;
 use crate::apps::deployer_api::authorize;
 use crate::apps::routes::{load_owned_app, snapshot};
-use crate::apps::save::{in_draft_history, read_commit_files};
+use crate::apps::save::{find_in_draft_history, read_commit_files};
 use crate::apps::store::{AppRecord, AppStore};
 use crate::apps::{app_store_err, ensure_active, ensure_owner_env_access};
 use crate::auth::CallerIdentity;
@@ -256,12 +256,12 @@ async fn post_handler(
     ensure_owner_env_access(&state, &caller, &app).await?;
     ensure_active(&app)?;
     preview_host(&state, &app)?;
-    let commit = req.commit.unwrap_or_else(|| app.draft.commit.clone());
-    if commit != app.draft.commit && !in_draft_history(&state, &app, &commit).await? {
+    let wanted = req.commit.as_deref().unwrap_or(&app.draft.commit);
+    let Some(commit) = find_in_draft_history(&state, &app, wanted).await? else {
         return Err(ApiError::not_found(format!(
-            "commit `{commit}` is not in this app's saved history"
+            "commit `{wanted}` is not in this app's saved history"
         )));
-    }
+    };
     state
         .apps
         .request_preview(&app.id, &commit, Utc::now())

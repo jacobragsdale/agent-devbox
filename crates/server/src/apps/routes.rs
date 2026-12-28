@@ -20,7 +20,7 @@ use serde_json::json;
 use crate::api_routes::{check_env_access_or_err, ApiState};
 use crate::apps::overview::{app_summary, build_app_status, release_overview};
 use crate::apps::save::{
-    digest_of_files, in_draft_history, managed_paths, process_failpoint, read_commit_files,
+    digest_of_files, find_in_draft_history, managed_paths, process_failpoint, read_commit_files,
     recover_app_operations, restore_app, save_app,
 };
 use crate::apps::store::{
@@ -616,15 +616,13 @@ async fn app_source_handler(
         .map(str::trim)
         .filter(|c| !c.is_empty())
     {
-        Some(commit) if commit == app.draft.commit => commit.to_string(),
-        Some(commit) => {
-            if !in_draft_history(&state, &app, commit).await? {
-                return Err(ApiError::not_found(format!(
-                    "commit `{commit}` is not in this app's saved history"
-                )));
-            }
-            commit.to_string()
-        }
+        Some(wanted) => find_in_draft_history(&state, &app, wanted)
+            .await?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "commit `{wanted}` is not in this app's saved history"
+                ))
+            })?,
         None => app.draft.commit.clone(),
     };
     let files = read_commit_files(&state, app.repo_id, &commit).await?;

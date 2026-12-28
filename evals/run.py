@@ -125,6 +125,30 @@ def only_the_sign_in(empty: Path) -> list[str]:
     return args
 
 
+def stumbled(content, calls: dict) -> list[str]:
+    """Steps that went wrong. A small model often works around a broken command and still reaches its goal, so these are
+    shown beside the score: each is a fault of ours until read."""
+    found = []
+    for block in content if isinstance(content, list) else []:
+        if block.get("type") != "tool_result":
+            continue
+        name, given = calls.get(block["tool_use_id"], ("?", {}))
+        text = block.get("content") or ""
+        if isinstance(text, list):
+            text = " ".join(part.get("text", "") for part in text)
+        if block.get("is_error") or re.search(
+            r"^(error: |checks: .*FAILED)", text, re.MULTILINE
+        ):
+            what = given.get("command") or given.get("file_path") or ""
+            why = re.search(
+                r"^(error: .*|\S.* failed:\n.*(?:\n.*)?)", text, re.MULTILINE
+            )
+            found.append(
+                f"{name} {what[:80]} -> {' '.join((why[0] if why else text).split())[:240]}"
+            )
+    return found
+
+
 class Agent:
     """One chat. A second one on the same folder is a new chat later; on another, a second computer."""
 
@@ -219,7 +243,7 @@ class Agent:
         self.turns = []
 
     def say(self, text: str, limit=600) -> dict:
-        started, calls, answer = time.time(), [], {}
+        started, calls, answer, stumbles = time.time(), {}, {}, []
         message = {"type": "user", "message": {"role": "user", "content": text}}
         timer = threading.Timer(limit, self.process.kill)
         timer.start()
@@ -233,12 +257,16 @@ class Agent:
                 if event.get("type") == "assistant":
                     for block in event["message"]["content"]:
                         if block["type"] == "tool_use":
-                            calls.append((block["name"], block["input"]))
+                            calls[block["id"]] = (block["name"], block["input"])
+                elif event.get("type") == "user":
+                    stumbles += stumbled(event["message"]["content"], calls)
                 elif event.get("type") == "result":
                     answer = event
                     break
         timer.cancel()
+        calls = list(calls.values())
         turn = {
+            "stumbles": stumbles,
             "said": text, "answer": answer.get("result") or "", "seconds": round(time.time() - started),
             "commands": [i.get("command", "") for n, i in calls if n == "Bash"], "calls": len(calls),
             "read_picture": any(n == "Read" and str(i.get("file_path", "")).endswith(".png") for n, i in calls),
@@ -433,6 +461,8 @@ def play(lab, name, number, model, out: Path) -> dict:
     good = sum(f["ok"] for f in story.facts)
     print(f"  {'PASS' if result['passed'] else 'FAIL'} {name} {good}/{len(story.facts)} facts, {result['seconds']} s, "
           f"{result['calls']} calls, ${result['cost']}", flush=True)  # fmt: skip
+    for step in (step for t in turns for step in t["stumbles"]):
+        print(f"      stumbled: {step}", flush=True)
     return result
 
 

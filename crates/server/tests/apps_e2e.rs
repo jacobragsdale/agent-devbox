@@ -948,7 +948,8 @@ async fn restore_appends_a_commit_with_the_old_tree() {
     let (_, v) = lab.save(slug, &req).await;
     let saved: SaveResponse = ok(v);
 
-    let body = json!({ "request_id": "restore-1", "commit": base.commit });
+    // As `agent-devbox history` shows it: the first twelve characters.
+    let body = json!({ "request_id": "restore-1", "commit": &base.commit[..12] });
     let (st, v) = lab
         .user(
             "POST",
@@ -1011,16 +1012,13 @@ async fn restore_appends_a_commit_with_the_old_tree() {
     );
     assert_eq!(lab.parts.host.commit_count(repo_id), 3);
 
-    // A commit outside the draft history is refused.
-    let (st, _) = lab
-        .user(
-            "POST",
-            "/api/v1/apps/rewind/restore",
-            DEV_BOB_UPN,
-            Some(json!({ "request_id": "restore-2", "commit": "0".repeat(40) })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // A commit outside the draft history is refused, and so is one too short to be sure of.
+    for unknown in ["0".repeat(40), base.commit[..6].to_string(), String::new()] {
+        let body = json!({ "request_id": "restore-2", "commit": unknown });
+        let path = "/api/v1/apps/rewind/restore";
+        let (st, _) = lab.user("POST", path, DEV_BOB_UPN, Some(body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{unknown:?}");
+    }
 }
 
 #[tokio::test]

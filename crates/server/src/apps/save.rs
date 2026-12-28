@@ -178,18 +178,32 @@ pub async fn read_commit_files(
     Ok(files)
 }
 
-/// True when `commit` is on the app's `draft` history.
-pub async fn in_draft_history(
+/// Fewest characters that may stand for a commit. The CLI shows twelve.
+const SHORT_COMMIT_MIN: usize = 7;
+
+/// The commit on the app's `draft` history that `version` names, whole or by its first
+/// characters. None when there is none, or more than one.
+pub async fn find_in_draft_history(
     state: &ApiState,
     app: &AppRecord,
-    commit: &str,
-) -> Result<bool, ApiError> {
+    version: &str,
+) -> Result<Option<String>, ApiError> {
+    if version == app.draft.commit {
+        return Ok(Some(version.to_string()));
+    }
     let log = state
         .source
         .list_commits(app.repo_id, DRAFT_BRANCH, HISTORY_SCAN_LIMIT)
         .await
         .map_err(source_err)?;
-    Ok(log.iter().any(|c| c.id == commit))
+    if version.len() < SHORT_COMMIT_MIN {
+        return Ok(None);
+    }
+    let mut found = log.into_iter().filter(|c| c.id.starts_with(version));
+    match (found.next(), found.next()) {
+        (Some(only), None) => Ok(Some(only.id)),
+        _ => Ok(None),
+    }
 }
 
 /// Frozen files an app's saves must keep: from its template version when that version is
@@ -838,18 +852,19 @@ pub async fn restore_app_with_message(
     {
         Some(op) => op,
         None => {
-            if !in_draft_history(state, &app, &req.commit).await? {
+            let Some(commit) = find_in_draft_history(state, &app, req.commit.trim()).await? else {
                 return Err(ApiError::invalid_input(format!(
-                    "commit `{}` is not in the saved history of `{}`",
+                    "version `{}` is not in the saved history of `{}`",
                     req.commit, app.slug
-                )));
-            }
-            let files = read_commit_files(state, app.repo_id, &req.commit).await?;
+                ))
+                .with_hint("`agent-devbox history` lists the versions."));
+            };
+            let files = read_commit_files(state, app.repo_id, &commit).await?;
             let digest = digest_of_files(&files);
             if digest == app.draft.tree_digest {
-                return restore_response(state, &app, &req.commit).await;
+                return restore_response(state, &app, &commit).await;
             }
-            let short: String = req.commit.chars().take(12).collect();
+            let short: String = commit.chars().take(12).collect();
             let input = CommitOpInput {
                 parent: app.draft.commit.clone(),
                 tree_digest: digest,
@@ -858,7 +873,7 @@ pub async fn restore_app_with_message(
                 message: message.unwrap_or_else(|| format!("Restore checkpoint {short}")),
                 timestamp: now_seconds(),
                 rejected: Vec::new(),
-                restored_from: Some(req.commit.clone()),
+                restored_from: Some(commit),
                 skipped: Vec::new(),
             };
             let (op, _) = state

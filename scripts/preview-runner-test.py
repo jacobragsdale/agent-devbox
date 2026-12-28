@@ -95,6 +95,8 @@ class Container:
         run = ["run", "--detach", "--name", name, "--network", "none", "--cpus", "2"]
         run += ["--memory", "1536m", "--memory-swap", "1536m", "--pids-limit", "512"]
         run += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+        # What a small pod on a cluster gets. Only root could lower it.
+        run += ["--oom-score-adj", "917"]
         run += ["--read-only", "--tmpfs", "/tmp:size=256m,mode=1777"]
         if second:
             run += ["--tmpfs", "/work:size=1g,uid=0,gid=1000,mode=2775"]
@@ -566,7 +568,7 @@ class Suite:
 
     def hanging_tests(self) -> None:
         tree = self.added(
-            API_TEST, "\n\ndef test_waits() -> None:\n    while True:\n        pass\n"
+            API_TEST, "\n\ndef test_waits() -> None:\n    while True: pass\n"
         )
         tree = self.added(
             PAGE_TEST,
