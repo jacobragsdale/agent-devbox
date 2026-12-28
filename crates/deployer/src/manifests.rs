@@ -246,8 +246,9 @@ pub fn validate_desired(d: &DesiredDeployment) -> Result<(), String> {
         if build.release_id != d.release_id {
             return Err(format!("{ctx}: build.release_id differs from release_id"));
         }
-        if build.artifact_name.is_empty() || !is_plain_text(&build.artifact_name, 256) {
-            return Err(format!("{ctx}: build.artifact_name is empty or invalid"));
+        // Empty for a release this deployer builds itself.
+        if !is_plain_text(&build.artifact_name, 256) {
+            return Err(format!("{ctx}: build.artifact_name is invalid"));
         }
     }
     Ok(())
@@ -977,12 +978,20 @@ pub(crate) mod tests {
         d.release_id = "../../x".into();
         cases.push(d);
         let mut d = desired("abc", 1, 1);
-        d.build = Some(agent_devbox_protocol::BuildRef {
-            release_id: "other".into(),
-            run_id: 1,
-            run_attempt: 1,
-            artifact_name: "build".into(),
-        });
+        let build = |release_id: &str, artifact_name: &str| {
+            Some(agent_devbox_protocol::BuildRef {
+                release_id: release_id.into(),
+                run_id: 1,
+                run_attempt: 1,
+                artifact_name: artifact_name.into(),
+            })
+        };
+        // As the API sends it when this deployer builds the release.
+        d.build = build(&d.release_id, "");
+        assert_eq!(validate_desired(&d), Ok(()));
+        d.build = build(&d.release_id, "a\nb");
+        cases.push(d.clone());
+        d.build = build("other", "build");
         cases.push(d);
         for case in cases {
             assert!(validate_desired(&case).is_err(), "{case:?}");

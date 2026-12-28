@@ -188,13 +188,22 @@ impl ApiClient {
                 "Increase --timeout or check control-plane/proxy connectivity.",
             )
         } else if err.is_connect() {
+            let cause = cause_of(&err);
+            let hint = connect_hint(&cause);
             CliError::with_hint(
                 ErrorCode::RuntimeError,
-                format!("failed to connect to {}: {err}", self.base_url),
-                "Check --url / AGENT_DEVBOX_URL, TLS roots, and HTTP(S)_PROXY settings.",
+                format!("failed to connect to {}: {cause}", self.base_url),
+                hint,
             )
         } else {
-            CliError::new(ErrorCode::RuntimeError, format!("HTTP error: {err}"))
+            CliError::new(
+                ErrorCode::RuntimeError,
+                format!(
+                    "the connection to {} broke: {}",
+                    self.base_url,
+                    cause_of(&err)
+                ),
+            )
         }
     }
 
@@ -383,6 +392,56 @@ fn status_to_error_code(status: StatusCode) -> ErrorCode {
         StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => ErrorCode::Timeout,
         _ => ErrorCode::RuntimeError,
     }
+}
+
+/// What went wrong underneath. The error's own text only says that a request failed.
+fn cause_of(err: &dyn std::error::Error) -> String {
+    let mut causes = Vec::new();
+    let mut next = err.source();
+    while let Some(cause) = next {
+        causes.push(cause.to_string());
+        next = cause.source();
+    }
+    // The first ones repeat that it failed. The last two say where and why.
+    let last = causes.len().saturating_sub(2);
+    let text = match causes.get(last..) {
+        Some(some) if !some.is_empty() => some.join(": "),
+        _ => err.to_string(),
+    };
+    agent_devbox_protocol::redact_text(&text, &[])
+}
+
+/// The next thing to look at. The reader is an agent whose user may not know what a proxy is.
+fn connect_hint(cause: &str) -> &'static str {
+    let cause = cause.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| cause.contains(w));
+    if has(&["certificate", "unknownissuer"]) {
+        "This computer does not trust the certificate it was shown. The company's root certificate must be in the system's store. Tell the person to ask IT; trying again does not help."
+    } else if has(&["dns", "lookup", "no such host"]) {
+        "No such address from here. Is this computer on the company's network or VPN? If it is, check AGENT_DEVBOX_URL."
+    } else if has(&["tunnel", "proxy"]) {
+        "The proxy did not pass it on. Check HTTPS_PROXY, and that NO_PROXY names this address if it is an internal one."
+    } else {
+        "Nothing answers there now. Check AGENT_DEVBOX_URL and HTTPS_PROXY with `agent-devbox doctor`, and try again in a minute."
+    }
+}
+
+#[tokio::test]
+async fn a_failed_connection_says_why() {
+    let try_at = |url: String| async move {
+        let api = ApiClient::new(&url, 5, AuthMode::Negotiate).unwrap();
+        api.healthz().await.unwrap_err()
+    };
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = gone.local_addr().unwrap().port();
+    drop(gone);
+    let refused = try_at(format!("http://127.0.0.1:{port}")).await;
+    assert!(refused.message.contains("refused"), "{refused:?}");
+    assert!(refused.hint.unwrap().starts_with("Nothing answers"));
+    // Reserved, so no resolver knows it.
+    let unknown = try_at("http://devbox.invalid".into()).await;
+    assert!(unknown.hint.unwrap().starts_with("No such address"));
+    assert!(connect_hint("invalid peer certificate: UnknownIssuer").contains("root certificate"));
 }
 
 #[test]
