@@ -257,6 +257,11 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
             "Ask what to change next. When the person is happy with it: `agent-devbox share <email> --app {slug}` shows it to someone, `agent-devbox publish {slug}` makes it live.",
             slug = app.slug
         )
+    } else if overview.live.is_some() && overview.prod_viewers == 0 {
+        format!(
+            "Only the owner can open the live app. For each other person who should use it, run `agent-devbox share <email> --app {slug}` yourself and give the owner the link it answers with. Otherwise ask what to change next.",
+            slug = app.slug
+        )
     } else {
         "Ask what to change next.".to_string()
     };

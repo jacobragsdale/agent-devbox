@@ -1386,6 +1386,12 @@ async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
     let lab = Lab::new().await;
     let mut cluster = Cluster::default();
     let (_app_id, slug) = live_app(&lab, &mut cluster, "Guarded").await;
+    // Nobody but the owner is let in by publishing, and the next step says so.
+    let next = lab.status(&slug).await.next_action;
+    assert!(
+        next.contains("Only the owner can open the live app"),
+        "{next}"
+    );
     let review = |n: u32| json!({ "target": "review", "release": n });
 
     // Gus is a reviewer.
