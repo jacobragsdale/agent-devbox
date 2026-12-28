@@ -30,6 +30,16 @@ const curve = [
 </div>;
 ```
 
+## Words and numbers on a chart
+
+- **Two or more values side by side** need one row per value and a `series` column with the words for the legend, such
+  as `{ month: "Jan 2026", kind: "Joiners", people: 14 }` with `y="people"` and `series="kind"`. With a list of `y`
+  columns the legend says `sum(joiners)`.
+- **A bar's `x` is shown as it is in the rows**, in their order. Give a month as text, such as `"Jan 2026"`.
+- **A line or an area needs dates**, such as `"2026-01-01"`, or numbers along `x`. It writes the months itself.
+- **Set `formats` for every number**, such as `formats={{ people: { decimals: 0 } }}`. There is no currency sign: put it
+  in the heading, such as `Cost by vendor ($)`.
+
 ## Props
 
 ```ts
@@ -50,6 +60,15 @@ interface ChartSettings {
   readonly axis?: "value" | "tenor";
 }
 /** `kind`: "line" | "area" | "bar" | "scatter" | "heatmap" | "histogram" | "pie" | "waterfall" */
+/** `formats`: how one column's numbers are written. */
+interface ColumnFormat {
+  /** 2 unless set. */
+  readonly decimals?: number;
+  /** Writes a fraction as a percentage: 0.05 is 5%. */
+  readonly percent?: boolean;
+  /** 84000 is 84K with `"thousands"`. */
+  readonly abbreviate?: "thousands" | "millions" | "billions";
+}
 /** What a small chart draws: its kind, its x column, its y column or columns, and a column that splits it. */
 interface SmallChart<TColumn extends string = string> {
   /** What to draw, such as `line`, `bar` or `scatter`, as a layout's `chart.kind` names it. */
@@ -69,7 +88,7 @@ interface RowsChartProps<TRow extends AnyRow = AnyRow> extends ChartOptions<TRow
   /** More of the chart's settings, such as `stacked` bars or a `donut: false` pie. */
   readonly settings?: ChartSettings<NoInfer<TRow>>;
   /** How the engine formats the columns' values, as a layout's `formats` say. */
-  readonly formats?: LayoutFor<NoInfer<TRow>>["formats"];
+  readonly formats?: Partial<Record<ColumnOf<TRow>, ColumnFormat>>;
   /** What the rows are, for the status line and the text alternative: "rows" by default. */
   readonly name?: string;
 }

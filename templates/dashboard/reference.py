@@ -23,6 +23,7 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "reference"
 ANALYTICS = ("Chart", "ParallaxProvider")
+FORMATS_TYPE = 'LayoutFor<NoInfer<TRow>>["formats"]'
 # Named in the package's own prose, but not exported by it.
 ABSENT = re.compile(r"\b(?:DataTable|FilterBar|Sparkline|Timeline|Formatted|Grid|useDataset|parallax)\b", re.I)
 
@@ -43,6 +44,28 @@ interface ChartSettings {
   readonly axis?: "value" | "tenor";
 }
 /** `kind`: "line" | "area" | "bar" | "scatter" | "heatmap" | "histogram" | "pie" | "waterfall" */"""
+
+CHART_FORMATS = """/** `formats`: how one column's numbers are written. */
+interface ColumnFormat {
+  /** 2 unless set. */
+  readonly decimals?: number;
+  /** Writes a fraction as a percentage: 0.05 is 5%. */
+  readonly percent?: boolean;
+  /** 84000 is 84K with `"thousands"`. */
+  readonly abbreviate?: "thousands" | "millions" | "billions";
+}"""
+
+# Tried in the preview's own browser: the types do not say any of this.
+CHART_WORDS = """## Words and numbers on a chart
+
+- **Two or more values side by side** need one row per value and a `series` column with the words for the legend, such
+  as `{ month: "Jan 2026", kind: "Joiners", people: 14 }` with `y="people"` and `series="kind"`. With a list of `y`
+  columns the legend says `sum(joiners)`.
+- **A bar's `x` is shown as it is in the rows**, in their order. Give a month as text, such as `"Jan 2026"`.
+- **A line or an area needs dates**, such as `"2026-01-01"`, or numbers along `x`. It writes the months itself.
+- **Set `formats` for every number**, such as `formats={{ people: { decimals: 0 } }}`. There is no currency sign: put it
+  in the heading, such as `Cost by vendor ($)`.
+"""
 
 ap_index = re.compile(r'^import \{ (.+?) \} from "\./(.+?)\.mjs";$', re.M)
 
@@ -165,7 +188,8 @@ def main() -> None:
         "about": "A line, area, bar, scatter, heatmap, histogram, pie or waterfall chart of rows the page holds.",
         "use": "For every chart: give it the rows, its `kind`, the `x` column and the `y` column or columns.",
         "example": example,
-        "types": f"{CHART_SETTINGS}\n{clean(types)}",
+        "types": f"{CHART_SETTINGS}\n{CHART_FORMATS}\n"
+        + clean(types).replace(FORMATS_TYPE, "Partial<Record<ColumnOf<TRow>, ColumnFormat>>"),
     }
 
     kept = check({name: p["example"] for name, p in pages.items() if p["example"]}, image)
@@ -192,6 +216,8 @@ def main() -> None:
             body += ["Put `ParallaxProvider` around it, as `frontend/src/pages/overdue-chart.tsx` does, and give its parent a height.\n"]
         if name in kept:
             body += ["## Example", "", "```tsx", p["example"].rstrip(), "```", ""]
+        if name == "chart":
+            body += [CHART_WORDS]
         # The prose and the example are above, so the types keep only the notes on props.
         types = re.sub(r"/\*\*(?:(?!\*/).)*?@(?:use|example)(?:(?!\*/).)*?\*/\n?", "", p["types"], flags=re.S)
         body += ["## Props", "", "```ts", types.rstrip(), "```", ""]

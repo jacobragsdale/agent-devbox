@@ -750,6 +750,19 @@ class Suite:
         )
         return "the runner, its port and the app stayed up; no process was left"
 
+    def chart_error(self) -> None:
+        """A line over text is right for the compiler and wrong for the chart, which says so only on the page."""
+        chart = "frontend/src/pages/overdue-chart.tsx"
+        tree = self.edited(chart, 'kind="bar"', 'kind="line"')
+        last, checks = self.shown("chart that cannot draw", tree)
+        expect(last["state"] == "ready", "ready")
+        self.states(checks, page_opens="failed")
+        self.says(
+            checks["page opens"]["detail"],
+            "A chart shows an error in place of its data",
+            "owner",
+        )
+
     def odd_names_and_text(self) -> str:
         """Names the API saves, half a character in a message, and a process whose name is not text."""
         code = (
@@ -1114,6 +1127,7 @@ def main() -> int:
             suite.hanging_tests,
             suite.greedy_and_hostile_tests,
             suite.odd_names_and_text,
+            suite.chart_error,
             suite.built_pages,
             suite.test_rewrites_the_pages,
             suite.very_large_pages,

@@ -6,7 +6,8 @@
 // Prints one JSON object: { path, width, height, elapsed_ms, page_errors, problems, blank, text }. `page_errors` holds
 // console errors, uncaught exceptions, failed requests and responses of 400 or more, as text. `problems` holds the same
 // for a program: { kind: "error", name, message, stack, issues, context }, { kind: "console", text },
-// { kind: "http", status, method, url } or { kind: "request", method, url, reason }. `blank` is true when the page shows
+// { kind: "http", status, method, url }, { kind: "request", method, url, reason } or { kind: "chart", text }, a chart
+// that shows a reason in place of its data. `blank` is true when the page shows
 // no text and no picture; `text` is the start of the text it shows. The page counts as loaded once no request has been
 // in flight for 750 ms, or after --settle-ms, whichever comes first. Exit status 0 when the file was written.
 import { chromium } from "/opt/adb/tools/node_modules/playwright-core/index.mjs";
@@ -72,7 +73,10 @@ function seen() {
     return box.width > 0 && box.height > 0;
   });
   const main = document.querySelector("main")?.innerText.trim();
-  return { blank: text === "" && !visible, text: (main || text).slice(0, 1000) };
+  // Basis UI's charts log nothing when they cannot draw their rows.
+  const alerts = [...document.querySelectorAll('[data-slot="chart"] [role="alert"], [data-slot="grid-error"]')];
+  const charts = alerts.map((alert) => alert.innerText.trim().slice(0, 500)).filter((reason) => reason !== "");
+  return { blank: text === "" && !visible, charts, text: (main || text).slice(0, 1000) };
 }
 
 const shown = { blank: false, text: "" };
@@ -144,7 +148,12 @@ try {
   }
   await page.screenshot({ path: out });
   await Promise.all(reading);
-  Object.assign(shown, await page.evaluate(seen));
+  const { charts, ...rest } = await page.evaluate(seen);
+  Object.assign(shown, rest);
+  for (const text of charts) {
+    note(`chart: ${text}`);
+    problem({ kind: "chart", text });
+  }
 } finally {
   await browser.close();
 }
