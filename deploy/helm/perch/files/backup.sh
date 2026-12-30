@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Dumps the agent-devbox control-plane database into DEST_DIR and keeps the newest dumps.
+# Dumps the perch control-plane database into DEST_DIR and keeps the newest dumps.
 #
 #   backup.sh DEST_DIR          (DATABASE_URL in the environment)
 #
-# Writes adb-<UTC timestamp>.dump (pg_dump custom format, --no-owner) and
-# adb-<UTC timestamp>.dump.sha256 (sha256sum format), then deletes all but the newest
-# ADB_BACKUP_RETAIN dumps (default 14) with their checksums. A dump only gets its final
+# Writes perch-<UTC timestamp>.dump (pg_dump custom format, --no-owner) and
+# perch-<UTC timestamp>.dump.sha256 (sha256sum format), then deletes all but the newest
+# PERCH_BACKUP_RETAIN dumps (default 14) with their checksums. A dump only gets its final
 # name after pg_dump succeeded and pg_restore could read its table of contents, so a
 # failed run never replaces a good dump or counts towards retention.
 #
@@ -13,7 +13,7 @@
 #   DATABASE_URL        required: libpq URL of the database to dump. A password in it is
 #                       percent-encoded and goes to pg_dump through a private PGPASSFILE,
 #                       never on a command line.
-#   ADB_BACKUP_RETAIN   dumps to keep (default 14).
+#   PERCH_BACKUP_RETAIN   dumps to keep (default 14).
 #
 # The chart runs this from a CronJob; docs/apps-operations.md shows how to run it against
 # deploy/compose.yaml.
@@ -29,9 +29,9 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 dest="${1:?DEST_DIR is required}"
-retain="${ADB_BACKUP_RETAIN:-14}"
+retain="${PERCH_BACKUP_RETAIN:-14}"
 if ! [[ "$retain" =~ ^[1-9][0-9]*$ ]]; then
-  echo "$prog: ADB_BACKUP_RETAIN must be a positive integer" >&2
+  echo "$prog: PERCH_BACKUP_RETAIN must be a positive integer" >&2
   exit 2
 fi
 if [ ! -d "$dest" ] || [ ! -w "$dest" ]; then
@@ -45,12 +45,12 @@ cd "${dest:?}"
 
 # Leftovers of an interrupted run are never valid dumps.
 shopt -s nullglob
-for partial in .adb-*.partial; do
+for partial in .perch-*.partial; do
   rm -f -- "${partial:?}"
 done
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-name="adb-${stamp}.dump"
+name="perch-${stamp}.dump"
 if [ -e "$name" ]; then
   echo "$prog: $dest/$name already exists" >&2
   exit 1
@@ -67,7 +67,7 @@ mv -- ".${name}.sha256.partial" "${name}.sha256"
 echo "$prog: wrote $name ($(wc -c <"$name") bytes) and ${name}.sha256"
 
 # Timestamps sort lexically, so the newest dumps are last.
-dumps=(adb-*.dump)
+dumps=(perch-*.dump)
 excess=$((${#dumps[@]} - retain))
 for ((i = 0; i < excess; i++)); do
   old="${dumps[$i]:?}"

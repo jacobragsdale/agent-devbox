@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 
-use agent_devbox_protocol::{
+use chrono::{DateTime, Utc};
+use perch_protocol::{
     AccessScope, AppState, AppStatus, AppSummary, ConfirmationState, ConfirmationView, DraftView,
     ObservedState, ReleaseView, RequestedState, TargetState, PROJECT_BRIEF_PATH,
 };
-use chrono::{DateTime, Utc};
 
 use crate::api_routes::ApiState;
 use crate::apps::app_store_err;
@@ -241,7 +241,7 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
             .map(|(commit, _)| commit.clone())
             .unwrap_or_default();
         format!(
-            "Production went back to release {r}, but the draft did not. Ask whether to keep working on the draft as it is, or to start from release {r} with `agent-devbox restore {commit} --app {slug}`.",
+            "Production went back to release {r}, but the draft did not. Ask whether to keep working on the draft as it is, or to start from release {r} with `perch restore {commit} --app {slug}`.",
             r = prompt.release,
             slug = app.slug,
         )
@@ -251,15 +251,15 @@ pub fn describe(app: &AppRecord, overview: &ReleaseOverview) -> (String, String)
             pending.url, pending.summary
         )
     } else if is_starting(overview) {
-        "Run `agent-devbox status` again in a few seconds, and give out the link once it says that the release is up.".to_string()
+        "Run `perch status` again in a few seconds, and give out the link once it says that the release is up.".to_string()
     } else if overview.draft_ahead_of_latest_release {
         format!(
-            "Ask what to change next. When the person is happy with it: `agent-devbox share <email> --app {slug}` shows it to someone, `agent-devbox publish {slug}` makes it live.",
+            "Ask what to change next. When the person is happy with it: `perch share <email> --app {slug}` shows it to someone, `perch publish {slug}` makes it live.",
             slug = app.slug
         )
     } else if overview.live.is_some() && overview.prod_viewers == 0 {
         format!(
-            "Only the owner can open the live app. For each other person who should use it, run `agent-devbox share <email> --app {slug}` yourself and give the owner the link it answers with. Otherwise ask what to change next.",
+            "Only the owner can open the live app. For each other person who should use it, run `perch share <email> --app {slug}` yourself and give the owner the link it answers with. Otherwise ask what to change next.",
             slug = app.slug
         )
     } else {

@@ -1,4 +1,4 @@
-//! Control plane for `agent-devbox`: the API, the portal and the app gateway check.
+//! Control plane for `perch`: the API, the portal and the app gateway check.
 
 pub mod api_routes;
 pub mod apps;
@@ -10,8 +10,8 @@ pub mod store;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_devbox_protocol::Catalog;
 use axum::Router;
+use perch_protocol::Catalog;
 use tower_http::trace::TraceLayer;
 
 use crate::api_routes::{api_router, ApiState};
@@ -39,10 +39,10 @@ pub async fn build_router_and_tasks(
     let store = Store::connect_and_migrate(&args.database_url).await?;
     let apps = AppStore::from_pool(store.pool().clone());
 
-    if cfg.source == agent_devbox_source::SourceConfig::Memory && !args.dev_auth {
+    if cfg.source == perch_source::SourceConfig::Memory && !args.dev_auth {
         tracing::warn!("--source memory keeps app source in memory; it is lost on restart");
     }
-    let source = agent_devbox_source::build_host(&cfg.source)
+    let source = perch_source::build_host(&cfg.source)
         .await
         .map_err(|e| anyhow::anyhow!("source host: {e}"))?;
     let apps_args = &args.apps;
@@ -99,7 +99,7 @@ pub async fn build_router_and_tasks(
 pub async fn run(cfg: ServerConfig) -> anyhow::Result<()> {
     let (router, maintenance) = build_router_and_tasks(&cfg).await?;
     let listener = tokio::net::TcpListener::bind(cfg.args.listen).await?;
-    tracing::info!(listen = %cfg.args.listen, "agent-devbox-server listening");
+    tracing::info!(listen = %cfg.args.listen, "perch-server listening");
 
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())

@@ -14,9 +14,9 @@ kind: Namespace
 metadata:
   name: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps
-    agent-devbox.io/target: {{ $target }}
+    perch.io/target: {{ $target }}
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest
     pod-security.kubernetes.io/warn: restricted
@@ -26,10 +26,10 @@ metadata:
 apiVersion: v1
 kind: ResourceQuota
 metadata:
-  name: adb-apps-quota
+  name: perch-apps-quota
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps
 spec:
   hard:
@@ -40,10 +40,10 @@ spec:
 apiVersion: v1
 kind: LimitRange
 metadata:
-  name: adb-apps-limits
+  name: perch-apps-limits
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps
 spec:
   limits:
@@ -67,7 +67,7 @@ metadata:
   name: default-deny-all
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps
 spec:
   podSelector: {}
@@ -85,12 +85,12 @@ metadata:
   name: previews
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps
 spec:
   podSelector:
     matchExpressions:
-      - {key: agent-devbox.io/target, operator: In, values: [preview, build]}
+      - {key: perch.io/target, operator: In, values: [preview, build]}
   policyTypes:
     - Ingress
     - Egress
@@ -111,21 +111,21 @@ spec:
               kubernetes.io/metadata.name: {{ default $.Values.namespace $d.namespace }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: agent-devbox
+              app.kubernetes.io/name: perch
               app.kubernetes.io/component: deployer-dev
       ports:
         - protocol: TCP
           port: 9000
 {{- end }}
 ---
-# Target of the /_adb/ Ingress the deployer writes for every app host. It reaches the API.
+# Target of the /_perch/ Ingress the deployer writes for every app host. It reaches the API.
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $auth.name }}
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps-auth
   {{- with $auth.annotations }}
   annotations:
@@ -135,9 +135,9 @@ spec:
   {{- if eq $auth.type "ExternalName" }}
   type: ExternalName
   {{- if $auth.externalName }}
-  externalName: {{ include "agent-devbox.apps.domain" $auth.externalName }}
+  externalName: {{ include "perch.apps.domain" $auth.externalName }}
   {{- else if $.Values.api.enabled }}
-  externalName: {{ include "agent-devbox.apps.apiHost" $ }}
+  externalName: {{ include "perch.apps.apiHost" $ }}
   {{- else }}
   {{- fail "apps.authService.externalName is required when api.enabled is false" }}
   {{- end }}
@@ -160,10 +160,10 @@ metadata:
   name: {{ $auth.name }}-static
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps-auth
     kubernetes.io/service-name: {{ $auth.name }}
-    endpointslice.kubernetes.io/managed-by: agent-devbox-chart
+    endpointslice.kubernetes.io/managed-by: perch-chart
 addressType: IPv4
 ports:
   - name: http
@@ -172,7 +172,7 @@ ports:
 endpoints:
   {{- range $auth.addresses }}
   - addresses:
-      - {{ trimSuffix "/32" (include "agent-devbox.egress" (printf "%s/32" .)) | quote }}
+      - {{ trimSuffix "/32" (include "perch.egress" (printf "%s/32" .)) | quote }}
     conditions:
       ready: true
   {{- end }}

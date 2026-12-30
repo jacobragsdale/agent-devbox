@@ -1,34 +1,34 @@
 {{- if .Values.api.enabled }}
 {{- $apps := .Values.apps }}
-{{- $appKeys := include "agent-devbox.apps.apiSecretItems" . | fromYamlArray }}
+{{- $appKeys := include "perch.apps.apiSecretItems" . | fromYamlArray }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ .Values.api.serviceAccountName }}
   namespace: {{ .Values.namespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: api
 automountServiceAccountToken: false
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: agent-devbox-api
+  name: perch-api
   namespace: {{ .Values.namespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: api
 spec:
   replicas: {{ .Values.api.replicas }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: agent-devbox
+      app.kubernetes.io/name: perch
       app.kubernetes.io/component: api
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: agent-devbox
+        app.kubernetes.io/name: perch
         app.kubernetes.io/component: api
     spec:
       serviceAccountName: {{ .Values.api.serviceAccountName }}
@@ -74,80 +74,80 @@ spec:
             - name: KRB5RCACHEDIR
               value: /tmp
             {{- end }}
-            - name: ADB_DATABASE_URL
+            - name: PERCH_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.api.existingSecret }}
-                  key: ADB_DATABASE_URL
-            - name: ADB_JWT_SECRET
+                  key: PERCH_DATABASE_URL
+            - name: PERCH_JWT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.api.existingSecret }}
-                  key: ADB_JWT_SECRET
+                  key: PERCH_JWT_SECRET
             - name: RUST_LOG
               value: "info"
             {{- if $apps.enabled }}
             # Managed applications (docs/apps-operations.md).
-            - name: ADB_TEMPLATES_DIR
+            - name: PERCH_TEMPLATES_DIR
               value: {{ $apps.api.templatesDir | quote }}
-            - name: ADB_PORTAL_URL
-              value: {{ include "agent-devbox.apps.portalUrl" . | quote }}
-            - name: ADB_AUDIENCE_DIRECTORY
+            - name: PERCH_PORTAL_URL
+              value: {{ include "perch.apps.portalUrl" . | quote }}
+            - name: PERCH_AUDIENCE_DIRECTORY
               value: {{ $apps.api.audienceDirectory | quote }}
             {{- with $apps.api.adminGroup }}
-            - name: ADB_ADMIN_GROUP
+            - name: PERCH_ADMIN_GROUP
               value: {{ . | quote }}
             {{- end }}
             {{- with $apps.api.approverGroup }}
-            - name: ADB_APPROVER_GROUP
+            - name: PERCH_APPROVER_GROUP
               value: {{ . | quote }}
             {{- end }}
-            - name: ADB_APPS_DEV_DOMAIN
-              value: {{ include "agent-devbox.apps.domain" $apps.domains.dev | quote }}
-            - name: ADB_APPS_PROD_DOMAIN
-              value: {{ include "agent-devbox.apps.domain" $apps.domains.prod | quote }}
-            - name: ADB_SOURCE
+            - name: PERCH_APPS_DEV_DOMAIN
+              value: {{ include "perch.apps.domain" $apps.domains.dev | quote }}
+            - name: PERCH_APPS_PROD_DOMAIN
+              value: {{ include "perch.apps.domain" $apps.domains.prod | quote }}
+            - name: PERCH_SOURCE
               value: {{ $apps.api.source | quote }}
-            - name: ADB_BUILDS
+            - name: PERCH_BUILDS
               value: {{ default (ternary "deployer" "pipeline" (eq ($apps.deployer.dev.artifactSource | default "") "pod")) $apps.api.builds | quote }}
             {{- if eq $apps.api.source "local" }}
-            - name: ADB_SOURCE_LOCAL_DIR
+            - name: PERCH_SOURCE_LOCAL_DIR
               value: {{ required "apps.api.sourceLocal.dir is required with source local" $apps.api.sourceLocal.dir | quote }}
             {{- with $apps.api.sourceLocal.buildCommand }}
-            - name: ADB_SOURCE_LOCAL_BUILD_COMMAND
+            - name: PERCH_SOURCE_LOCAL_BUILD_COMMAND
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
             {{- if eq $apps.api.source "github" }}
-            - name: ADB_GITHUB_API_URL
+            - name: PERCH_GITHUB_API_URL
               value: {{ $apps.api.github.apiUrl | quote }}
-            - name: ADB_GITHUB_ORG
+            - name: PERCH_GITHUB_ORG
               value: {{ required "apps.api.github.org is required with source github" $apps.api.github.org | quote }}
-            - name: ADB_GITHUB_PROVISIONING_APP_ID
+            - name: PERCH_GITHUB_PROVISIONING_APP_ID
               value: {{ required "apps.api.github.provisioningAppId is required with source github" $apps.api.github.provisioningAppId | quote }}
-            - name: ADB_GITHUB_PROVISIONING_KEY_PATH
+            - name: PERCH_GITHUB_PROVISIONING_KEY_PATH
               value: /run/secrets/apps/github-provisioning-key.pem
-            - name: ADB_GITHUB_CONTENT_APP_ID
+            - name: PERCH_GITHUB_CONTENT_APP_ID
               value: {{ required "apps.api.github.contentAppId is required with source github" $apps.api.github.contentAppId | quote }}
-            - name: ADB_GITHUB_CONTENT_KEY_PATH
+            - name: PERCH_GITHUB_CONTENT_KEY_PATH
               value: /run/secrets/apps/github-content-key.pem
-            - name: ADB_PIPELINE_REPO
+            - name: PERCH_PIPELINE_REPO
               value: {{ required "apps.api.pipeline.repo is required with source github" $apps.api.pipeline.repo | quote }}
-            - name: ADB_PIPELINE_WORKFLOW
+            - name: PERCH_PIPELINE_WORKFLOW
               value: {{ $apps.api.pipeline.workflow | quote }}
-            - name: ADB_PIPELINE_REF
+            - name: PERCH_PIPELINE_REF
               value: {{ $apps.api.pipeline.ref | quote }}
             {{- end }}
             {{- if $apps.api.secretKeys.deployerTokenDev }}
-            - name: ADB_DEPLOYER_TOKEN_DEV_FILE
+            - name: PERCH_DEPLOYER_TOKEN_DEV_FILE
               value: /run/secrets/apps/deployer-token-dev
             {{- end }}
             {{- if $apps.api.secretKeys.deployerTokenProd }}
-            - name: ADB_DEPLOYER_TOKEN_PROD_FILE
+            - name: PERCH_DEPLOYER_TOKEN_PROD_FILE
               value: /run/secrets/apps/deployer-token-prod
             {{- end }}
             {{- if $apps.api.secretKeys.gatewaySecret }}
-            - name: ADB_GATEWAY_SECRET_FILE
+            - name: PERCH_GATEWAY_SECRET_FILE
               value: /run/secrets/apps/gateway-secret
             {{- end }}
             {{- end }}

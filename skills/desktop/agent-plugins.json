@@ -1,19 +1,19 @@
 {
   "version": 2,
   "source": {
-    "id": "agent-devbox",
-    "name": "Agent Devbox Desktop",
+    "id": "perch",
+    "name": "Perch Desktop",
     "description": "Create, share, publish and roll back small internal web apps."
   },
   "packages": [
     {
-      "id": "agent-devbox",
-      "name": "Agent Devbox Desktop",
-      "description": "Create, share, publish and roll back small internal web apps with the agent-devbox command line.",
+      "id": "perch",
+      "name": "Perch Desktop",
+      "description": "Create, share, publish and roll back small internal web apps with the perch command line.",
       "components": [
         {
           "kind": "skill",
-          "path": "skills/agent-devbox"
+          "path": "skills/perch"
         }
       ]
     }

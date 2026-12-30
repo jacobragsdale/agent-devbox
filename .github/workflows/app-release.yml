@@ -19,12 +19,12 @@
 # fetch has succeeded.
 # scripts/pipeline-check.py holds this file to those rules.
 #
-# PORT: runs-on labels (ephemeral runners; a separate pool for build), vars.ADB_APPS_ORG, vars.ADB_BASIS_UI_URL,
-# vars.ADB_NPM_REGISTRY, vars.ADB_UV_INDEX_URL, vars.ADB_BUILDKIT_IMAGE, and the fetch App's ADB_FETCH_APP_ID and
-# ADB_FETCH_APP_KEY. Where the plan allows, also keep the fetch App's secrets in an environment limited to the
+# PORT: runs-on labels (ephemeral runners; a separate pool for build), vars.PERCH_APPS_ORG, vars.PERCH_BASIS_UI_URL,
+# vars.PERCH_NPM_REGISTRY, vars.PERCH_UV_INDEX_URL, vars.PERCH_BUILDKIT_IMAGE, and the fetch App's PERCH_FETCH_APP_ID and
+# PERCH_FETCH_APP_KEY. Where the plan allows, also keep the fetch App's secrets in an environment limited to the
 # dispatch ref (hardening on top; nothing here relies on it).
 name: app-release
-run-name: adb-release ${{ inputs.release_id }}
+run-name: perch-release ${{ inputs.release_id }}
 
 on:
   workflow_dispatch:
@@ -53,7 +53,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: adb-release-${{ inputs.release_id }}
+  group: perch-release-${{ inputs.release_id }}
   cancel-in-progress: false
 
 jobs:
@@ -94,15 +94,15 @@ jobs:
 
       - name: Mint a read-only token for the app repository
         env:
-          APP_CLIENT_ID: ${{ secrets.ADB_FETCH_APP_ID }}
-          APP_KEY: ${{ secrets.ADB_FETCH_APP_KEY }}
-          ORG: ${{ vars.ADB_APPS_ORG }}
+          APP_CLIENT_ID: ${{ secrets.PERCH_FETCH_APP_ID }}
+          APP_KEY: ${{ secrets.PERCH_FETCH_APP_KEY }}
+          ORG: ${{ vars.PERCH_APPS_ORG }}
           REPO_ID: ${{ inputs.repo_id }}
           API: ${{ github.api_url }}
         run: |
           set -euo pipefail
           umask 077
-          [[ "$ORG" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || { echo "::error::vars.ADB_APPS_ORG is not set"; exit 1; }
+          [[ "$ORG" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || { echo "::error::vars.PERCH_APPS_ORG is not set"; exit 1; }
           b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
           key="$RUNNER_TEMP/app-key.pem"
           printf '%s\n' "$APP_KEY" > "$key"
@@ -132,7 +132,7 @@ jobs:
           APP_ID: ${{ inputs.app_id }}
           REPO_ID: ${{ inputs.repo_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
-          ORG: ${{ vars.ADB_APPS_ORG }}
+          ORG: ${{ vars.PERCH_APPS_ORG }}
           API: ${{ github.api_url }}
         run: |
           set -euo pipefail
@@ -145,8 +145,8 @@ jobs:
           full_name=$(jq -r .full_name <<<"$repo")
           [ "${owner,,}" = "${ORG,,}" ] || { echo "::error::repository $REPO_ID is not in $ORG"; exit 1; }
           property=$(gh_api "$API/repos/$full_name/properties/values" \
-            | jq -r '[.[] | select(.property_name == "adb-app-id") | .value][0] // ""')
-          [ "$property" = "$APP_ID" ] || { echo "::error::repository $REPO_ID is not app $APP_ID (adb-app-id is '$property')"; exit 1; }
+            | jq -r '[.[] | select(.property_name == "perch-app-id") | .value][0] // ""')
+          [ "$property" = "$APP_ID" ] || { echo "::error::repository $REPO_ID is not app $APP_ID (perch-app-id is '$property')"; exit 1; }
           commit=$(gh_api "$API/repositories/$REPO_ID/commits/$SOURCE_COMMIT" | jq -r .sha)
           [ "$commit" = "$SOURCE_COMMIT" ] || { echo "::error::commit $SOURCE_COMMIT is not in repository $REPO_ID"; exit 1; }
           echo "Repository $REPO_ID is app $APP_ID; commit $SOURCE_COMMIT is in it."
@@ -217,7 +217,7 @@ jobs:
 
       - name: Fetch the Basis UI tarball
         env:
-          BASIS_UI_URL: ${{ vars.ADB_BASIS_UI_URL }}
+          BASIS_UI_URL: ${{ vars.PERCH_BASIS_UI_URL }}
         run: |
           set -euo pipefail
           sums="$RUNNER_TEMP/platform/templates/dashboard/vendor.sha256"
@@ -232,18 +232,18 @@ jobs:
           RELEASE_ID: ${{ inputs.release_id }}
           REPO_ID: ${{ inputs.repo_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
-          ADB_TEMPLATE_VERSION: ${{ inputs.template_version }}
-          ADB_NPM_REGISTRY: ${{ vars.ADB_NPM_REGISTRY }}
-          ADB_UV_INDEX_URL: ${{ vars.ADB_UV_INDEX_URL }}
-          ADB_BUILDKIT_IMAGE: ${{ vars.ADB_BUILDKIT_IMAGE }}
+          PERCH_TEMPLATE_VERSION: ${{ inputs.template_version }}
+          PERCH_NPM_REGISTRY: ${{ vars.PERCH_NPM_REGISTRY }}
+          PERCH_UV_INDEX_URL: ${{ vars.PERCH_UV_INDEX_URL }}
+          PERCH_BUILDKIT_IMAGE: ${{ vars.PERCH_BUILDKIT_IMAGE }}
         run: |
           set -euo pipefail
           # Empty repository variables fall back to build.sh's defaults.
-          for var in ADB_NPM_REGISTRY ADB_UV_INDEX_URL ADB_BUILDKIT_IMAGE; do
+          for var in PERCH_NPM_REGISTRY PERCH_UV_INDEX_URL PERCH_BUILDKIT_IMAGE; do
             [ -n "${!var}" ] || unset "$var"
           done
           name=$(awk '{print $2}' "$RUNNER_TEMP/platform/templates/dashboard/vendor.sha256")
-          ADB_BASIS_UI_TGZ="$RUNNER_TEMP/vendor/$name" "$RUNNER_TEMP/platform/pipeline/recipe/build.sh" \
+          PERCH_BASIS_UI_TGZ="$RUNNER_TEMP/vendor/$name" "$RUNNER_TEMP/platform/pipeline/recipe/build.sh" \
             "$RUNNER_TEMP/tree" "$APP_ID" "$RELEASE_ID" "$REPO_ID" "$SOURCE_COMMIT" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUNNER_TEMP/out"
 

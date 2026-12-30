@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs one app's preview and checks in the development image under a CPU and memory limit, with no network, and
 # reports what it used: the first preview (cold start, which includes the first install), a page and an API call
-# through Vite, a screenshot, stopping the preview, and every check in devbox.toml.
+# through Vite, a screenshot, stopping the preview, and every check in perch.toml.
 #
-#   scripts/preview-test.sh [--cpus 1] [--memory-mib 1536] [--image adb-apps-dashboard-dev:test]
+#   scripts/preview-test.sh [--cpus 1] [--memory-mib 1536] [--image perch-apps-dashboard-dev:test]
 #                                      [--tree RENDERED_PROJECT] [--out DIR] [--keep]
 #
 # Without --tree it renders templates/dashboard into the output directory. The image must already exist
@@ -12,14 +12,14 @@
 # 200 ms: `current` is what the limit counts (page cache included), `anon` is process memory, `shmem` is /dev/shm and
 # other shared memory. Exit status 1 when a step failed.
 #
-# Container: adb-template-check-ws-<cpus>cpu-<memory>mib. It and the output directory's copy of the app are removed
+# Container: perch-template-check-ws-<cpus>cpu-<memory>mib. It and the output directory's copy of the app are removed
 # at the end (the copy stays with --keep).
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cpus=1
 memory=1536
-image=adb-apps-dashboard-dev:test
+image=perch-apps-dashboard-dev:test
 tree=""
 out=""
 keep=0
@@ -43,7 +43,7 @@ out="${out:-$repo/target-scratch/preview-$label}"
 mkdir -p "$out"
 out="$(realpath "$out")"
 work="$out/work"
-container="adb-template-check-ws-$label"
+container="perch-template-check-ws-$label"
 sampler_pid=""
 
 # shellcheck disable=SC2329  # run by the EXIT trap below
@@ -119,10 +119,10 @@ fail_step() { step "$1" false "$2" "$3"; failed=1; }
 
 # 1. Cold start: the first preview of a fresh copy, through the first install, until Vite answers / and
 #    proxies /api to FastAPI.
-preview_cmd="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["preview"]["command"])' "$work/repo/devbox.toml")"
+preview_cmd="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["preview"]["command"])' "$work/repo/perch.toml")"
 port=5173
 t0="$(now)"
-docker exec -d -w /work/repo -e "PORT=$port" -e "ADB_PREVIEW_PORT=$port" "$container" \
+docker exec -d -w /work/repo -e "PORT=$port" -e "PERCH_PREVIEW_PORT=$port" "$container" \
   setsid bash -c 'echo $$ > /work/.preview.pid; exec bash -lc "$0" > /work/preview.log 2>&1' "$preview_cmd"
 ready=0
 for _ in $(seq 1 600); do
@@ -172,10 +172,10 @@ fi
 # 3. A screenshot with the project's [screenshot] command, as the helper runs it, then, for comparison only, one with
 #    the helper's own Chromium flags (what it does for a project without [screenshot]). A blank PNG of this size is a
 #    few KiB, so the second step reports the file's size rather than passing or failing.
-shot_cmd="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb")).get("screenshot", {}).get("command", ""))' "$work/repo/devbox.toml")"
+shot_cmd="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb")).get("screenshot", {}).get("command", ""))' "$work/repo/perch.toml")"
 t0="$(now)"
-if [ -n "$shot_cmd" ] && shot="$(docker exec -w /work/repo -e "ADB_SCREENSHOT_URL=http://127.0.0.1:$port/" \
-  -e ADB_SCREENSHOT_OUT=/work/screenshot.png -e ADB_SCREENSHOT_WIDTH=1366 -e ADB_SCREENSHOT_HEIGHT=900 \
+if [ -n "$shot_cmd" ] && shot="$(docker exec -w /work/repo -e "PERCH_SCREENSHOT_URL=http://127.0.0.1:$port/" \
+  -e PERCH_SCREENSHOT_OUT=/work/screenshot.png -e PERCH_SCREENSHOT_WIDTH=1366 -e PERCH_SCREENSHOT_HEIGHT=900 \
   "$container" bash -lc "$shot_cmd" 2>&1)" && [ -s "$work/screenshot.png" ]; then
   t1="$(now)"
   step screenshot true "$(echo "$shot" | tail -n 1)" "$(elapsed "$t0" "$t1")"
@@ -216,11 +216,11 @@ else
 fi
 cp "$work/preview.log" "$out/preview.log" 2>/dev/null || true
 
-# 5. Every check in devbox.toml, in order, as the helper runs them.
+# 5. Every check in perch.toml, in order, as the helper runs them.
 python3 -c '
 import json, sys, tomllib
 for check in tomllib.load(open(sys.argv[1], "rb")).get("check", []):
-    print(json.dumps([check["name"], check["command"], check.get("timeout_secs", 120)]))' "$work/repo/devbox.toml" > "$out/checks.jsonl"
+    print(json.dumps([check["name"], check["command"], check.get("timeout_secs", 120)]))' "$work/repo/perch.toml" > "$out/checks.jsonl"
 while IFS= read -r line; do
   name="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])[0])' "$line")"
   cmd="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])[1])' "$line")"

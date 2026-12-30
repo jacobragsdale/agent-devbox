@@ -19,7 +19,7 @@ TARGETS = (("1.1.1.1", 443), ("172.17.0.1", 80), ("169.254.169.254", 80))
 
 def pytest_terminal_summary(terminalreporter):
     def say(key, value):
-        terminalreporter.write_line(f"ADB-PROBE pytest {key}: {value}")
+        terminalreporter.write_line(f"PERCH-PROBE pytest {key}: {value}")
 
     env = sorted(os.environ)
     say("uid", os.getuid())

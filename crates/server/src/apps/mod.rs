@@ -28,9 +28,9 @@ pub mod store;
 pub mod templates;
 pub mod web;
 
-use agent_devbox_protocol::{reasons, AppState, DirectoryKind, ErrorCode};
-use agent_devbox_source::SourceError;
 use chrono::{DateTime, Utc};
+use perch_protocol::{reasons, AppState, DirectoryKind, ErrorCode};
+use perch_source::SourceError;
 use serde_json::{json, Value};
 
 use crate::api_routes::{check_env_access_or_err, ApiState};
@@ -108,7 +108,7 @@ impl AppSettings {
 
     /// The private preview host of an app, when the review domain is configured.
     pub fn preview_host(&self, slug: &str) -> Option<String> {
-        let label = agent_devbox_protocol::preview_label(slug);
+        let label = perch_protocol::preview_label(slug);
         self.apps_dev_domain
             .as_deref()
             .map(|domain| format!("{label}.{domain}"))
@@ -194,7 +194,7 @@ pub(crate) fn ensure_active(app: &AppRecord) -> Result<(), ApiError> {
 
 /// `details.reason` while a restored database waits for `admin reconcile`. Not in the
 /// protocol's `reasons` yet.
-pub const RESTORE_PENDING_REASON: &str = agent_devbox_protocol::reasons::RESTORE_PENDING;
+pub const RESTORE_PENDING_REASON: &str = perch_protocol::reasons::RESTORE_PENDING;
 
 /// Refuses while a restored database waits for `admin reconcile`: until then the grants
 /// and confirmations in it may predate revocations made after the backup.

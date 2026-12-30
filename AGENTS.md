@@ -1,6 +1,6 @@
-# agent-devbox: contributor guide (human or agent)
+# perch: contributor guide (human or agent)
 
-`agent-devbox` lets people who are not developers build, share and publish small internal web apps with their own AI agent. [README.md](README.md) has the layout, the commands and the checks. Read [docs/apps.md](docs/apps.md) before you change how apps are saved, built, released or viewed.
+`perch` lets people who are not developers build, share and publish small internal web apps with their own AI agent. [README.md](README.md) has the layout, the commands and the checks. Read [docs/apps.md](docs/apps.md) before you change how apps are saved, built, released or viewed.
 
 ## Build and verify
 
@@ -13,7 +13,7 @@ cargo fmt --all --check
 CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
 CARGO_BUILD_JOBS=2 cargo test --locked --workspace -- --test-threads=4
 # Windows. `sspi.rs` compiles only here:
-CARGO_BUILD_JOBS=2 cargo check --locked -p agent-devbox-cli --target x86_64-pc-windows-gnu
+CARGO_BUILD_JOBS=2 cargo check --locked -p perch-cli --target x86_64-pc-windows-gnu
 ```
 
 The server's stores are PostgreSQL only, so its tests need `TEST_DATABASE_URL`, a server on which they may create databases. `check.sh` starts a disposable one in Docker when it is unset. Nothing is deployed yet, so the schema is one file, `crates/server/migrations/0001_initial.sql`: edit it in place. From the first deployment on, never edit a migration: add the next one.

@@ -1,4 +1,4 @@
-use agent_devbox_protocol::{Envelope, ErrorBody, ErrorCode, ExitCode};
+use perch_protocol::{Envelope, ErrorBody, ErrorCode, ExitCode};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, thiserror::Error)]

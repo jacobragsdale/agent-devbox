@@ -1,4 +1,4 @@
-// Tells adb-preview how the page tests go, one JSON object a line, in the file named by ADB_PREVIEW_TESTS.
+// Tells perch-preview how the page tests go, one JSON object a line, in the file named by PERCH_PREVIEW_TESTS.
 //
 //   {"event":"start","file":F,"test":T}
 //   {"event":"result","file":F,"test":T,"state":"passed|failed|skipped","errors":[E],"stderr":"..."}
@@ -13,7 +13,7 @@ const MAX_TEXT = 100_000;
 const clip = (text) => String(text ?? "").slice(0, MAX_TEXT);
 
 function write(line) {
-  appendFileSync(process.env.ADB_PREVIEW_TESTS, `${JSON.stringify(line)}\n`);
+  appendFileSync(process.env.PERCH_PREVIEW_TESTS, `${JSON.stringify(line)}\n`);
 }
 
 function described(error) {

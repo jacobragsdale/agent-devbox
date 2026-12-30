@@ -226,7 +226,7 @@ CREATE INDEX idx_used_tokens_expires_at ON used_tokens (expires_at);
 -- `restore.sh` inserts `restore_pending` after restoring a dump; `admin reconcile` deletes
 -- it once the after-restore pass has finished. While it is set no grant gives access and
 -- no confirmation can be created or decided.
-CREATE TABLE adb_control_flags (
+CREATE TABLE perch_control_flags (
     name    TEXT PRIMARY KEY,
     set_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

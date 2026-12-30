@@ -1,4 +1,4 @@
-//! `agent-devbox-deployer`: one narrowly authorized process per target cluster.
+//! `perch-deployer`: one narrowly authorized process per target cluster.
 //!
 //! It asks the API what should run, applies fixed manifests and reports what it observes.
 //! The API never holds this target's cluster or registry credentials.
@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use agent_devbox_deployer::config::Args;
+use perch_deployer::config::Args;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -25,14 +25,12 @@ async fn main() -> ExitCode {
     let settings = match Args::parse().into_settings() {
         Ok(settings) => settings,
         Err(e) => {
-            eprintln!("agent-devbox-deployer: {e:#}");
+            eprintln!("perch-deployer: {e:#}");
             return ExitCode::from(2);
         }
     };
-    agent_devbox_deployer::run(settings)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %format!("{e:#}"), "deployer failed");
-            ExitCode::FAILURE
-        })
+    perch_deployer::run(settings).await.unwrap_or_else(|e| {
+        tracing::error!(error = %format!("{e:#}"), "deployer failed");
+        ExitCode::FAILURE
+    })
 }

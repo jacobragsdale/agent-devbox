@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end check of the preview runner (examples/apps-dashboard/adb-preview) in the development image.
+"""End-to-end check of the preview runner (examples/apps-dashboard/perch-preview) in the development image.
 
-    scripts/preview-runner-test.py [--image adb-apps-dashboard-dev:loop] [--only NAME,...] [--mount] [--details] [--keep]
+    scripts/preview-runner-test.py [--image perch-apps-dashboard-dev:loop] [--only NAME,...] [--mount] [--details] [--keep]
 
 It builds nothing. It starts the image as a cluster does: 2 CPUs, 1536 MiB, no network, every capability dropped, a
 read-only root, and only /work and /tmp writable. Since the container has no network, a small client inside it (`docker
@@ -10,7 +10,7 @@ checks each report, what the address shows, and what is left behind. It prints t
 the build (`ready`, or `failed`) and to `finished`, and the container's peak memory.
 
 --only runs the named cases (the first apply always runs), --mount uses this checkout's runner in place of the image's,
---details prints every report's texts, --keep leaves the containers. Containers: adb-loop-runner and adb-loop-fresh, with
+--details prints every report's texts, --keep leaves the containers. Containers: perch-loop-runner and perch-loop-fresh, with
 their anonymous volumes; both are removed by name at the start and at the end. Exit status 1 when a case failed.
 """
 
@@ -34,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRATCH = ROOT / "target-scratch" / "preview-runner-test"
 SOURCE = ROOT / "examples" / "apps-dashboard"
-RUNNER, FRESH = "adb-loop-runner", "adb-loop-fresh"
+RUNNER, FRESH = "perch-loop-runner", "perch-loop-fresh"
 CHECKS = ["page build", "types", "page tests", "API tests", "page opens"]
 # Long enough for every suite here on a busy machine, short enough to wait for a hanging one.
 CHECK_SECONDS = 20
@@ -102,24 +102,24 @@ class Container:
             run += ["--tmpfs", "/work:size=1g,uid=0,gid=1000,mode=2775"]
         else:
             run += ["--mount", "type=volume,destination=/work"]
-        run += ["--env", f"ADB_PREVIEW_CHECK_SECONDS={CHECK_SECONDS}"]
+        run += ["--env", f"PERCH_PREVIEW_CHECK_SECONDS={CHECK_SECONDS}"]
         # Neither may reach the app.
         run += ["--env", "HTTPS_PROXY=http://proxy.example.com:3128"]
         run += ["--env", "SOME_SECRET=not-for-the-app"]
         if second:
             file = SCRATCH / "token"
             file.write_text(self.token)
-            run += ["--volume", f"{file}:/run/adb/token:ro"]
-            run += ["--env", "ADB_PREVIEW_TOKEN_FILE=/run/adb/token"]
+            run += ["--volume", f"{file}:/run/perch/token:ro"]
+            run += ["--env", "PERCH_PREVIEW_TOKEN_FILE=/run/perch/token"]
         else:
             digest = hashlib.sha256(self.token.encode()).hexdigest()
-            run += ["--env", f"ADB_PREVIEW_TOKEN_SHA256={digest}"]
+            run += ["--env", f"PERCH_PREVIEW_TOKEN_SHA256={digest}"]
         if args.mount:
-            for name_ in ("adb-preview", "adb-screenshot"):
+            for name_ in ("perch-preview", "perch-screenshot"):
                 run += ["--volume", f"{SOURCE / name_}:/usr/local/bin/{name_}:ro"]
-            run += ["--volume", f"{SOURCE / 'preview'}:/usr/local/lib/adb-preview:ro"]
+            run += ["--volume", f"{SOURCE / 'preview'}:/usr/local/lib/perch-preview:ro"]
         started = time.monotonic()
-        docker(*run, args.image, "adb-preview")
+        docker(*run, args.image, "perch-preview")
         self.waiting: dict[int, tuple[threading.Event, list]] = {}
         self.count, self.lock = 0, threading.Lock()
         self.open_client()
@@ -404,15 +404,15 @@ class Suite:
         """The runner refuses to start without a usable token."""
         image = self.args.image
         mount = (
-            ["--volume", f"{SOURCE / 'adb-preview'}:/usr/local/bin/adb-preview:ro"]
+            ["--volume", f"{SOURCE / 'perch-preview'}:/usr/local/bin/perch-preview:ro"]
             if self.args.mount
             else []
         )
         for variables in (
             [],
-            ["ADB_PREVIEW_TOKEN_SHA256=" + "A" * 64],
-            ["ADB_PREVIEW_TOKEN_SHA256="],
-            ["ADB_PREVIEW_TOKEN_FILE=/none"],
+            ["PERCH_PREVIEW_TOKEN_SHA256=" + "A" * 64],
+            ["PERCH_PREVIEW_TOKEN_SHA256="],
+            ["PERCH_PREVIEW_TOKEN_FILE=/none"],
         ):
             env = [part for v in variables for part in ("--env", v)]
             done = sp.run(
@@ -427,7 +427,7 @@ class Suite:
                     *env,
                     *mount,
                     image,
-                    "adb-preview",
+                    "perch-preview",
                 ],
                 check=False,
                 capture_output=True,
@@ -436,7 +436,7 @@ class Suite:
             )
             expect(
                 done.returncode == 1
-                and "ADB_PREVIEW_TOKEN" in done.stderr
+                and "PERCH_PREVIEW_TOKEN" in done.stderr
                 or "cannot read the token" in done.stderr,
                 f"{variables} is refused, not {done.returncode} {done.stderr}",
             )
@@ -463,7 +463,7 @@ class Suite:
         status, page = self.box.http("GET", 8080, "/milestones/MS-1001")
         expect(status == 200 and b'id="root"' in page, "a deep link opens the app")
         writable = self.box.shell(
-            "for d in / /opt/adb-deps /usr/local/lib /home /var/tmp /run; do test -w $d && echo $d; done; true"
+            "for d in / /opt/perch-deps /usr/local/lib /home /var/tmp /run; do test -w $d && echo $d; done; true"
         )
         expect(not writable.strip(), f"the root is read-only, but for {writable}")
         return f"picture {len(picture) // 1024} KiB"
@@ -989,7 +989,7 @@ class Suite:
         ]
         expect(
             "APP_STATIC_DIR" in names
-            and not [n for n in names if re.search("PROXY|SECRET|TOKEN|ADB_", n)],
+            and not [n for n in names if re.search("PROXY|SECRET|TOKEN|PERCH_", n)],
             f"the app's variables are a release's, not {names}",
         )
         docker("exec", box.name, "kill", "-9", *served)
@@ -1101,7 +1101,7 @@ class Meter(threading.Thread):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--image", default="adb-apps-dashboard-dev:loop")
+    parser.add_argument("--image", default="perch-apps-dashboard-dev:loop")
     parser.add_argument("--only", type=lambda text: set(text.split(",")), default=set())
     parser.add_argument("--mount", action="store_true")
     parser.add_argument("--details", action="store_true")

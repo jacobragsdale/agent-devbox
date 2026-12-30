@@ -22,12 +22,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{is_valid_project_path, stamps, DRAFT_BRANCH, RELEASED_BRANCH};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use perch_protocol::{is_valid_project_path, stamps, DRAFT_BRANCH, RELEASED_BRANCH};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -43,19 +43,19 @@ use crate::objects::{
 use crate::tree_cache::{self, Tree, TreeCache, MAX_CACHED_TREE_ENTRIES};
 
 const API_VERSION: &str = "2022-11-28";
-const USER_AGENT: &str = "agent-devbox";
+const USER_AGENT: &str = "perch";
 
 /// Branch holding the one commit GitHub needs before its Git Data API works on a new
 /// repository (it answers 409 on an empty one). Never `draft` or `main`.
-pub const INIT_BRANCH: &str = "adb-init";
-const INIT_PATH: &str = ".adb-init";
-pub const INIT_MESSAGE: &str = "agent-devbox: initialize repository";
+pub const INIT_BRANCH: &str = "perch-init";
+const INIT_PATH: &str = ".perch-init";
+pub const INIT_MESSAGE: &str = "perch: initialize repository";
 // PORT: an address the organization accepts as a commit identity.
-const INIT_EMAIL: &str = "agent-devbox@example.com";
+const INIT_EMAIL: &str = "perch@example.com";
 const INIT_DATE: &str = "2000-01-01T00:00:00Z";
 
-/// The platform workflow sets `run-name: adb-release <release_id>`.
-pub const RUN_TITLE_PREFIX: &str = "adb-release ";
+/// The platform workflow sets `run-name: perch-release <release_id>`.
+pub const RUN_TITLE_PREFIX: &str = "perch-release ";
 const RUN_PAGE_SIZE: usize = 50;
 // PORT: tune. How many pages of recent runs `find_build` scans before deciding a release
 // has no run. Too few would let `dispatch_build` start a second build for an old release.
@@ -770,7 +770,7 @@ impl GitHubHost {
         }))
     }
 
-    /// The one repository whose own `adb-app-id` property equals `app_id`.
+    /// The one repository whose own `perch-app-id` property equals `app_id`.
     async fn find_stamped(&self, token: &str, app_id: &str) -> Result<Option<u64>, SourceError> {
         // PORT: verify — `props.<name>:<value>` qualifier syntax of `repository_query`.
         let q = format!("props.{}:{app_id}", stamps::REPO_APP_ID);
@@ -984,10 +984,10 @@ impl GitHubHost {
         if branches.ok() && !branches.json::<Vec<Value>>("branches")?.is_empty() {
             return Ok(None);
         }
-        let ident = json!({ "name": "agent-devbox", "email": INIT_EMAIL, "date": INIT_DATE });
+        let ident = json!({ "name": "perch", "email": INIT_EMAIL, "date": INIT_DATE });
         let mut body = json!({
             "message": INIT_MESSAGE,
-            "content": B64.encode(b"agent-devbox\n"),
+            "content": B64.encode(b"perch\n"),
             "author": ident,
             "committer": ident,
             "branch": INIT_BRANCH,

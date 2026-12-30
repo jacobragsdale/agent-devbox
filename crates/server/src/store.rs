@@ -73,7 +73,7 @@ impl Store {
     /// transaction under an advisory lock, so replicas starting together apply it once.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS _adb_schema_migrations (
+            "CREATE TABLE IF NOT EXISTS _perch_schema_migrations (
                 version BIGINT PRIMARY KEY,
                 name TEXT NOT NULL,
                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -89,14 +89,14 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
             let applied: Option<(i64,)> =
-                sqlx::query_as("SELECT version FROM _adb_schema_migrations WHERE version = $1")
+                sqlx::query_as("SELECT version FROM _perch_schema_migrations WHERE version = $1")
                     .bind(version)
                     .fetch_optional(&mut *tx)
                     .await?;
             if applied.is_none() {
                 sqlx::raw_sql(sql).execute(&mut *tx).await?;
                 sqlx::query(
-                    "INSERT INTO _adb_schema_migrations (version, name) VALUES ($1, $2) \
+                    "INSERT INTO _perch_schema_migrations (version, name) VALUES ($1, $2) \
                      ON CONFLICT (version) DO NOTHING",
                 )
                 .bind(version)
@@ -164,4 +164,4 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[(
 )];
 
 /// Arbitrary constant shared by every API replica.
-const MIGRATION_LOCK_KEY: i64 = 0x0adb_5c4e_3a00;
+const MIGRATION_LOCK_KEY: i64 = 0x5045_5243_4800;

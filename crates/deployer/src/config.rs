@@ -1,11 +1,11 @@
-//! Command line and environment configuration. Every flag has an `ADB_DEPLOYER_*` variable.
+//! Command line and environment configuration. Every flag has a `PERCH_DEPLOYER_*` variable.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use agent_devbox_protocol::Target;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
+use perch_protocol::Target;
 
 use crate::artifacts::{Pipeline, DEFAULT_PIPELINE_REF, DEFAULT_PIPELINE_WORKFLOW};
 use crate::converge::DEFAULT_MAX_REMOVALS_PER_PASS;
@@ -39,7 +39,7 @@ pub enum ArtifactSourceKind {
 }
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
-pub const DEFAULT_WORK_DIR: &str = "/var/tmp/agent-devbox-deployer";
+pub const DEFAULT_WORK_DIR: &str = "/var/tmp/perch-deployer";
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_RUNNER_URL: &str = "http://{name}.{namespace}.svc:9000";
 /// Request and limit: the project, its built pages and the runner's caches.
@@ -49,125 +49,137 @@ const MAX_ARTIFACT_BYTES_LIMIT: u64 = u32::MAX as u64;
 
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "agent-devbox-deployer",
+    name = "perch-deployer",
     about = "Applies fixed manifests for managed apps on one target and reports what runs"
 )]
 pub struct Args {
     /// Target this deployer serves. It holds that target's rights only.
-    #[arg(long, env = "ADB_DEPLOYER_TARGET", value_enum)]
+    #[arg(long, env = "PERCH_DEPLOYER_TARGET", value_enum)]
     pub target: TargetArg,
 
-    /// Management API base URL, such as `https://devbox.example.com`.
-    #[arg(long, env = "ADB_DEPLOYER_API_URL")]
+    /// Management API base URL, such as `https://perch.example.com`.
+    #[arg(long, env = "PERCH_DEPLOYER_API_URL")]
     pub api_url: String,
 
     /// File holding the deployer bearer token. Re-read on every request so rotation works.
-    #[arg(long, env = "ADB_DEPLOYER_TOKEN_FILE")]
+    #[arg(long, env = "PERCH_DEPLOYER_TOKEN_FILE")]
     pub token_file: PathBuf,
 
     /// Namespace whose Deployments, Services, NetworkPolicies and Ingresses this deployer owns.
-    #[arg(long, env = "ADB_DEPLOYER_NAMESPACE")]
+    #[arg(long, env = "PERCH_DEPLOYER_NAMESPACE")]
     pub namespace: String,
 
     /// Registry and path prefix that serves this target, such as `registry.example.com/apps`.
     /// Image repositories are `<registry>/<app_id>`.
-    #[arg(long, env = "ADB_DEPLOYER_REGISTRY")]
+    #[arg(long, env = "PERCH_DEPLOYER_REGISTRY")]
     pub registry: String,
 
     /// Containers auth file for `--registry` (push on dev, copy destination on prod).
-    #[arg(long, env = "ADB_DEPLOYER_REGISTRY_AUTHFILE")]
+    #[arg(long, env = "PERCH_DEPLOYER_REGISTRY_AUTHFILE")]
     pub registry_authfile: Option<PathBuf>,
 
     /// Lab only: talk to `--registry` without TLS verification.
-    #[arg(long, env = "ADB_DEPLOYER_INSECURE_REGISTRY", default_value_t = false)]
+    #[arg(
+        long,
+        env = "PERCH_DEPLOYER_INSECURE_REGISTRY",
+        default_value_t = false
+    )]
     pub insecure_registry: bool,
 
     /// Prod only: the dev registry images are copied from by digest.
-    #[arg(long, env = "ADB_DEPLOYER_SOURCE_REGISTRY")]
+    #[arg(long, env = "PERCH_DEPLOYER_SOURCE_REGISTRY")]
     pub source_registry: Option<String>,
 
     /// Containers auth file for `--source-registry` (read access only).
-    #[arg(long, env = "ADB_DEPLOYER_SOURCE_REGISTRY_AUTHFILE")]
+    #[arg(long, env = "PERCH_DEPLOYER_SOURCE_REGISTRY_AUTHFILE")]
     pub source_registry_authfile: Option<PathBuf>,
 
     /// Lab only: talk to `--source-registry` without TLS verification.
     #[arg(
         long,
-        env = "ADB_DEPLOYER_INSECURE_SOURCE_REGISTRY",
+        env = "PERCH_DEPLOYER_INSECURE_SOURCE_REGISTRY",
         default_value_t = false
     )]
     pub insecure_source_registry: bool,
 
     /// `skopeo` binary used for every registry operation.
-    #[arg(long, env = "ADB_DEPLOYER_SKOPEO_PATH", default_value = "skopeo")]
+    #[arg(long, env = "PERCH_DEPLOYER_SKOPEO_PATH", default_value = "skopeo")]
     pub skopeo_path: PathBuf,
 
     /// Upper bound for one `skopeo` invocation.
-    #[arg(long, env = "ADB_DEPLOYER_SKOPEO_TIMEOUT_SECS", default_value_t = 1800)]
+    #[arg(
+        long,
+        env = "PERCH_DEPLOYER_SKOPEO_TIMEOUT_SECS",
+        default_value_t = 1800
+    )]
     pub skopeo_timeout_secs: u64,
 
     /// Dev only: where build artifacts come from. Without it the dev deployer serves only
     /// releases whose digest the API already knows.
-    #[arg(long, env = "ADB_DEPLOYER_ARTIFACT_SOURCE", value_enum)]
+    #[arg(long, env = "PERCH_DEPLOYER_ARTIFACT_SOURCE", value_enum)]
     pub artifact_source: Option<ArtifactSourceKind>,
 
     /// Directory for `--artifact-source dir`.
-    #[arg(long, env = "ADB_DEPLOYER_ARTIFACT_DIR")]
+    #[arg(long, env = "PERCH_DEPLOYER_ARTIFACT_DIR")]
     pub artifact_dir: Option<PathBuf>,
 
     /// GitHub REST base URL. PORT: GitHub Enterprise Server uses `https://<host>/api/v3`.
-    #[arg(long, env = "ADB_DEPLOYER_GITHUB_API_URL", default_value = DEFAULT_GITHUB_API_URL)]
+    #[arg(long, env = "PERCH_DEPLOYER_GITHUB_API_URL", default_value = DEFAULT_GITHUB_API_URL)]
     pub github_api_url: String,
 
     /// Token with read access to Actions on the pipeline repository only.
-    #[arg(long, env = "ADB_DEPLOYER_GITHUB_TOKEN_FILE")]
+    #[arg(long, env = "PERCH_DEPLOYER_GITHUB_TOKEN_FILE")]
     pub github_token_file: Option<PathBuf>,
 
     /// `owner/name` of the repository that runs the platform build workflow.
-    #[arg(long, env = "ADB_DEPLOYER_PIPELINE_REPO")]
+    #[arg(long, env = "PERCH_DEPLOYER_PIPELINE_REPO")]
     pub pipeline_repo: Option<String>,
 
     /// The only workflow in `--pipeline-repo` whose runs are imported.
-    #[arg(long, env = "ADB_DEPLOYER_PIPELINE_WORKFLOW", default_value = DEFAULT_PIPELINE_WORKFLOW)]
+    #[arg(long, env = "PERCH_DEPLOYER_PIPELINE_WORKFLOW", default_value = DEFAULT_PIPELINE_WORKFLOW)]
     pub pipeline_workflow: String,
 
     /// Branch an imported run must have been dispatched on (GitHub's `head_branch`).
-    #[arg(long, env = "ADB_DEPLOYER_PIPELINE_REF", default_value = DEFAULT_PIPELINE_REF)]
+    #[arg(long, env = "PERCH_DEPLOYER_PIPELINE_REF", default_value = DEFAULT_PIPELINE_REF)]
     pub pipeline_ref: String,
 
     /// Largest artifact download accepted, in bytes (zip and unpacked `image.tar`). Below
     /// 4 GiB: zip64 artifacts are refused.
-    #[arg(long, env = "ADB_DEPLOYER_MAX_ARTIFACT_BYTES", default_value_t = DEFAULT_MAX_ARTIFACT_BYTES)]
+    #[arg(long, env = "PERCH_DEPLOYER_MAX_ARTIFACT_BYTES", default_value_t = DEFAULT_MAX_ARTIFACT_BYTES)]
     pub max_artifact_bytes: u64,
 
     /// Seconds between passes in loop mode.
-    #[arg(long, env = "ADB_DEPLOYER_INTERVAL_SECS", default_value_t = 15)]
+    #[arg(long, env = "PERCH_DEPLOYER_INTERVAL_SECS", default_value_t = 15)]
     pub interval_secs: u64,
 
     /// Most running Deployments (replicas at least 1, ready or not) one pass removes for
     /// explicit `absent` entries and expired dev reviews. The rest wait for later passes. A
     /// prod release replaced by the app's newer serving release does not count.
-    #[arg(long, env = "ADB_DEPLOYER_MAX_REMOVALS_PER_PASS", default_value_t = DEFAULT_MAX_REMOVALS_PER_PASS)]
+    #[arg(long, env = "PERCH_DEPLOYER_MAX_REMOVALS_PER_PASS", default_value_t = DEFAULT_MAX_REMOVALS_PER_PASS)]
     pub max_removals_per_pass: usize,
 
     /// Converge once and exit, non-zero if any step failed. Moves no images.
-    #[arg(long, env = "ADB_DEPLOYER_ONCE", default_value_t = false)]
+    #[arg(long, env = "PERCH_DEPLOYER_ONCE", default_value_t = false)]
     pub once: bool,
 
     /// Scratch space for downloads and `skopeo` temporary files. Never the RAM-backed `/tmp`.
-    #[arg(long, env = "ADB_DEPLOYER_WORK_DIR", default_value = DEFAULT_WORK_DIR)]
+    #[arg(long, env = "PERCH_DEPLOYER_WORK_DIR", default_value = DEFAULT_WORK_DIR)]
     pub work_dir: PathBuf,
 
-    #[arg(long, env = "ADB_DEPLOYER_CPU_REQUEST", default_value = "100m")]
+    #[arg(long, env = "PERCH_DEPLOYER_CPU_REQUEST", default_value = "100m")]
     pub cpu_request: String,
-    #[arg(long, env = "ADB_DEPLOYER_MEMORY_REQUEST", default_value = "128Mi")]
+    #[arg(long, env = "PERCH_DEPLOYER_MEMORY_REQUEST", default_value = "128Mi")]
     pub memory_request: String,
-    #[arg(long, env = "ADB_DEPLOYER_CPU_LIMIT", default_value = "500m")]
+    #[arg(long, env = "PERCH_DEPLOYER_CPU_LIMIT", default_value = "500m")]
     pub cpu_limit: String,
-    #[arg(long, env = "ADB_DEPLOYER_MEMORY_LIMIT", default_value = "384Mi")]
+    #[arg(long, env = "PERCH_DEPLOYER_MEMORY_LIMIT", default_value = "384Mi")]
     pub memory_limit: String,
     /// Request and limit for ephemeral storage (includes the 64Mi `/tmp` scratch volume).
-    #[arg(long, env = "ADB_DEPLOYER_EPHEMERAL_STORAGE", default_value = "128Mi")]
+    #[arg(
+        long,
+        env = "PERCH_DEPLOYER_EPHEMERAL_STORAGE",
+        default_value = "128Mi"
+    )]
     pub ephemeral_storage: String,
 
     /// Dev only: `template=image`, the development image that previews of that template run in,
@@ -175,7 +187,7 @@ pub struct Args {
     /// this deployer runs no previews.
     #[arg(
         long = "preview-image",
-        env = "ADB_DEPLOYER_PREVIEW_IMAGES",
+        env = "PERCH_DEPLOYER_PREVIEW_IMAGES",
         value_delimiter = ','
     )]
     pub preview_images: Vec<String>,
@@ -185,29 +197,33 @@ pub struct Args {
     /// comma-separated.
     #[arg(
         long = "runtime-image",
-        env = "ADB_DEPLOYER_RUNTIME_IMAGES",
+        env = "PERCH_DEPLOYER_RUNTIME_IMAGES",
         value_delimiter = ','
     )]
     pub runtime_images: Vec<String>,
 
     /// Where a preview's runner answers. `{name}` stands for its Service, `{namespace}` for
     /// `--namespace`.
-    #[arg(long, env = "ADB_DEPLOYER_PREVIEW_RUNNER_URL", default_value = DEFAULT_RUNNER_URL)]
+    #[arg(long, env = "PERCH_DEPLOYER_PREVIEW_RUNNER_URL", default_value = DEFAULT_RUNNER_URL)]
     pub preview_runner_url: String,
 
-    #[arg(long, env = "ADB_DEPLOYER_PREVIEW_CPU_REQUEST", default_value = "250m")]
+    #[arg(
+        long,
+        env = "PERCH_DEPLOYER_PREVIEW_CPU_REQUEST",
+        default_value = "250m"
+    )]
     pub preview_cpu_request: String,
     #[arg(
         long,
-        env = "ADB_DEPLOYER_PREVIEW_MEMORY_REQUEST",
+        env = "PERCH_DEPLOYER_PREVIEW_MEMORY_REQUEST",
         default_value = "512Mi"
     )]
     pub preview_memory_request: String,
-    #[arg(long, env = "ADB_DEPLOYER_PREVIEW_CPU_LIMIT", default_value = "2")]
+    #[arg(long, env = "PERCH_DEPLOYER_PREVIEW_CPU_LIMIT", default_value = "2")]
     pub preview_cpu_limit: String,
     #[arg(
         long,
-        env = "ADB_DEPLOYER_PREVIEW_MEMORY_LIMIT",
+        env = "PERCH_DEPLOYER_PREVIEW_MEMORY_LIMIT",
         default_value = "1536Mi"
     )]
     pub preview_memory_limit: String,
@@ -215,52 +231,52 @@ pub struct Args {
     /// Image pull secret for app pods. Repeatable; the environment form is comma-separated.
     #[arg(
         long = "image-pull-secret",
-        env = "ADB_DEPLOYER_IMAGE_PULL_SECRETS",
+        env = "PERCH_DEPLOYER_IMAGE_PULL_SECRETS",
         value_delimiter = ','
     )]
     pub image_pull_secrets: Vec<String>,
 
     /// Namespace of the forward-auth proxy, the only peer allowed to reach app pods.
-    #[arg(long, env = "ADB_DEPLOYER_GATEWAY_NAMESPACE")]
+    #[arg(long, env = "PERCH_DEPLOYER_GATEWAY_NAMESPACE")]
     pub gateway_namespace: String,
 
     /// `key=value` pod label of the gateway inside `--gateway-namespace`. Required: app pods
     /// admit traffic only from pods with this label.
-    #[arg(long, env = "ADB_DEPLOYER_GATEWAY_POD_LABEL")]
+    #[arg(long, env = "PERCH_DEPLOYER_GATEWAY_POD_LABEL")]
     pub gateway_pod_label: String,
 
     /// Domain app hosts live under, such as `apps.example.com`. A desired entry whose host is
     /// not exactly one label under it is refused.
-    #[arg(long, env = "ADB_DEPLOYER_APPS_DOMAIN")]
+    #[arg(long, env = "PERCH_DEPLOYER_APPS_DOMAIN")]
     pub apps_domain: String,
 
     /// `ingressClassName` for app Ingresses. Omitted means the cluster default class.
-    #[arg(long, env = "ADB_DEPLOYER_INGRESS_CLASS")]
+    #[arg(long, env = "PERCH_DEPLOYER_INGRESS_CLASS")]
     pub ingress_class: Option<String>,
 
     /// `key=value` annotation for every app Ingress, the `/` route (forward auth, cookie
-    /// and header stripping). Never applied to `/_adb/`. Repeatable on the command line;
+    /// and header stripping). Never applied to `/_perch/`. Repeatable on the command line;
     /// the environment form carries one annotation.
-    #[arg(long = "ingress-annotation", env = "ADB_DEPLOYER_INGRESS_ANNOTATION")]
+    #[arg(long = "ingress-annotation", env = "PERCH_DEPLOYER_INGRESS_ANNOTATION")]
     pub ingress_annotations: Vec<String>,
 
-    /// `key=value` annotation for every `/_adb/` Ingress, the sign-in callback route to the
+    /// `key=value` annotation for every `/_perch/` Ingress, the sign-in callback route to the
     /// API. Repeatable on the command line; the environment form carries one annotation.
     #[arg(
         long = "auth-ingress-annotation",
-        env = "ADB_DEPLOYER_AUTH_INGRESS_ANNOTATION"
+        env = "PERCH_DEPLOYER_AUTH_INGRESS_ANNOTATION"
     )]
     pub auth_ingress_annotations: Vec<String>,
 
-    /// Service in this namespace that reaches the API, used for `/_adb/` on app origins.
-    #[arg(long, env = "ADB_DEPLOYER_AUTH_SERVICE_NAME")]
+    /// Service in this namespace that reaches the API, used for `/_perch/` on app origins.
+    #[arg(long, env = "PERCH_DEPLOYER_AUTH_SERVICE_NAME")]
     pub auth_service_name: String,
 
-    #[arg(long, env = "ADB_DEPLOYER_AUTH_SERVICE_PORT", default_value_t = 80)]
+    #[arg(long, env = "PERCH_DEPLOYER_AUTH_SERVICE_PORT", default_value_t = 80)]
     pub auth_service_port: u16,
 
     /// TLS secret for app hosts (a wildcard certificate for the apps site).
-    #[arg(long, env = "ADB_DEPLOYER_TLS_SECRET")]
+    #[arg(long, env = "PERCH_DEPLOYER_TLS_SECRET")]
     pub tls_secret: Option<String>,
 }
 
@@ -536,8 +552,8 @@ fn parse_annotations(raw: &[String], flag: &str) -> Result<BTreeMap<String, Stri
     let mut annotations = BTreeMap::new();
     for item in raw {
         let (k, v) = parse_key_value(item).context(flag.to_string())?;
-        if k.starts_with("agent-devbox.io/") {
-            bail!("{flag} must not set the deployer's own agent-devbox.io/ keys");
+        if k.starts_with("perch.io/") {
+            bail!("{flag} must not set the deployer's own perch.io/ keys");
         }
         annotations.insert(k, v);
     }
@@ -655,21 +671,21 @@ mod tests {
 
     fn base_args() -> Vec<&'static str> {
         vec![
-            "agent-devbox-deployer",
+            "perch-deployer",
             "--target",
             "dev",
             "--api-url",
-            "https://devbox.example.com",
+            "https://perch.example.com",
             "--token-file",
             "/var/run/secrets/deployer/token",
             "--namespace",
-            "adb-apps-dev",
+            "perch-apps-dev",
             "--registry",
             "registry.example.com/apps",
             "--gateway-namespace",
             "traefik",
             "--auth-service-name",
-            "adb-api",
+            "perch-api",
             "--gateway-pod-label",
             "app.kubernetes.io/name=traefik",
             "--apps-domain",
@@ -704,7 +720,7 @@ mod tests {
         assert_eq!(s.manifests.resources.cpu_limit, "500m");
         assert_eq!(s.manifests.resources.memory_limit, "384Mi");
         assert_eq!(s.manifests.resources.ephemeral_storage, "128Mi");
-        assert_eq!(s.manifests.namespace, "adb-apps-dev");
+        assert_eq!(s.manifests.namespace, "perch-apps-dev");
         assert_eq!(s.manifests.auth_service_port, 80);
         assert!(s.artifacts.is_none());
         assert!(!s.registry.insecure);
@@ -811,11 +827,8 @@ mod tests {
             vec!["--work-dir", "/tmp/deployer"],
             vec!["--artifact-source", "github"],
             vec!["--artifact-source", "dir"],
-            vec!["--ingress-annotation", "agent-devbox.io/revision=9"],
-            vec![
-                "--auth-ingress-annotation",
-                "agent-devbox.io/release-number=1",
-            ],
+            vec!["--ingress-annotation", "perch.io/revision=9"],
+            vec!["--auth-ingress-annotation", "perch.io/release-number=1"],
             vec!["--auth-ingress-annotation", "novalue"],
             vec!["--ingress-annotation", "novalue"],
             vec!["--memory-limit", "lots"],
@@ -854,18 +867,18 @@ mod tests {
         let mut argv = base_args();
         argv.extend([
             "--ingress-annotation",
-            "example.com/auth-url=https://devbox.example.com/gateway/v1/authz?a=b",
+            "example.com/auth-url=https://perch.example.com/gateway/v1/authz?a=b",
             "--ingress-annotation",
-            "traefik.ingress.kubernetes.io/router.middlewares=adb-forward-auth@kubernetescrd",
+            "traefik.ingress.kubernetes.io/router.middlewares=perch-forward-auth@kubernetescrd",
             "--auth-ingress-annotation",
-            "traefik.ingress.kubernetes.io/router.middlewares=adb-callback@kubernetescrd",
+            "traefik.ingress.kubernetes.io/router.middlewares=perch-callback@kubernetescrd",
             "--max-removals-per-pass",
             "0",
         ]);
         let s = Args::try_parse_from(argv).unwrap().into_settings().unwrap();
         assert_eq!(
             s.manifests.ingress_annotations["example.com/auth-url"],
-            "https://devbox.example.com/gateway/v1/authz?a=b"
+            "https://perch.example.com/gateway/v1/authz?a=b"
         );
         // The two annotation flags never mix.
         assert_eq!(s.manifests.ingress_annotations.len(), 2);
@@ -873,7 +886,7 @@ mod tests {
         assert_eq!(
             s.manifests.auth_ingress_annotations
                 ["traefik.ingress.kubernetes.io/router.middlewares"],
-            "adb-callback@kubernetescrd"
+            "perch-callback@kubernetescrd"
         );
         assert_eq!(s.max_removals_per_pass, 0);
         assert_eq!(

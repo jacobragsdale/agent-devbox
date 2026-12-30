@@ -9,16 +9,16 @@
 //! and API clients; they do not prove that a person clicked, since a program holding the
 //! person's Kerberos credentials can send the same headers.
 
-use agent_devbox_protocol::{
-    app_routes, AccessScope, AppRole, AppState, ConfirmationKind, ConfirmationState, ErrorCode,
-    PrincipalKind,
-};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use chrono::{DateTime, Duration, Utc};
+use perch_protocol::{
+    app_routes, AccessScope, AppRole, AppState, ConfirmationKind, ConfirmationState, ErrorCode,
+    PrincipalKind,
+};
 use serde::Deserialize;
 
 use crate::api_routes::{authenticate, ApiState};
@@ -36,7 +36,7 @@ use crate::error::ApiError;
 
 /// Prefix of the CSRF cookies; each subject (a confirmation, the admin page) has its own,
 /// so two open pages do not overwrite each other's token.
-pub const CSRF_COOKIE_PREFIX: &str = "__Host-adb-csrf-";
+pub const CSRF_COOKIE_PREFIX: &str = "__Host-perch-csrf-";
 const ADMIN_PAUSE: &str = "/portal/admin/apps/{app}/pause";
 const ADMIN_RESUME: &str = "/portal/admin/apps/{app}/resume";
 const ADMIN_FORM_TTL_MINUTES: i64 = 15;
@@ -112,7 +112,7 @@ fn row(label: &str, value_html: &str) -> String {
 fn csrf_mac(state: &ApiState, subject: &str, actor: &str, exp: i64) -> String {
     hex::encode(hmac_sha256(
         state.jwt_secret.as_bytes(),
-        format!("adb-csrf|{subject}|{actor}|{exp}").as_bytes(),
+        format!("perch-csrf|{subject}|{actor}|{exp}").as_bytes(),
     ))
 }
 
@@ -476,7 +476,7 @@ async fn render_admin(state: &ApiState, caller: &CallerIdentity) -> Result<Respo
     let mut body = String::new();
     if let Some(since) = list.restore_pending_since {
         body.push_str(&format!(
-            "<p class=\"warn\" id=\"restore-pending\">The database was restored from a backup ({}). Only owners can open their apps, and no confirmation can be made, until you run <code>agent-devbox admin reconcile</code>.</p>",
+            "<p class=\"warn\" id=\"restore-pending\">The database was restored from a backup ({}). Only owners can open their apps, and no confirmation can be made, until you run <code>perch admin reconcile</code>.</p>",
             html_escape(&when(since))
         ));
     }
@@ -548,7 +548,7 @@ async fn render_admin(state: &ApiState, caller: &CallerIdentity) -> Result<Respo
     body.push_str("</table>");
 
     if !list.needs_reconcile.is_empty() {
-        body.push_str("<h2>Deployments the database does not know</h2><p>Run <code>agent-devbox admin reconcile</code>.</p><table><tr><th>Target</th><th>App</th><th>Release</th><th>Revision</th><th>State</th></tr>");
+        body.push_str("<h2>Deployments the database does not know</h2><p>Run <code>perch admin reconcile</code>.</p><table><tr><th>Target</th><th>App</th><th>Release</th><th>Revision</th><th>State</th></tr>");
         for u in &list.needs_reconcile {
             body.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:?}</td></tr>",

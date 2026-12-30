@@ -3,16 +3,16 @@ ingress:
   className: traefik
 apps:
   enabled: true
-  managementHost: devbox.contoso.internal
+  managementHost: perch.contoso.internal
   domains:
     dev: contoso-apps-dev.internal
     prod: contoso-apps.internal
   api:
     source: local
     sourceLocal:
-      dir: /var/lib/agent-devbox/source
-      buildCommand: /opt/agent-devbox/pipeline/local-build.sh
-      existingClaim: adb-source
+      dir: /var/lib/perch/source
+      buildCommand: /opt/perch/pipeline/local-build.sh
+      existingClaim: perch-source
     adminGroup: 11111111-1111-1111-1111-111111111111
     approverGroup: 22222222-2222-2222-2222-222222222222
   deployer:
@@ -34,7 +34,7 @@ apps:
           dashboard: registry.contoso.internal:5000/apps-dev/dashboard-dev@sha256:0000000000000000000000000000000000000000000000000000000000000000
       artifactSource: dir
       artifactDir:
-        existingClaim: adb-artifacts
+        existingClaim: perch-artifacts
     prod:
       enabled: true
       registry: registry.contoso.internal:5000/apps-prod

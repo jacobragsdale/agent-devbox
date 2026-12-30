@@ -1,24 +1,24 @@
-# Local PostgreSQL 16 for agent-devbox development and integration tests.
+# Local PostgreSQL 16 for perch development and integration tests.
 # Uses an explicit container name to stay isolated from all other containers on the host.
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: agent-devbox-postgres
+    container_name: perch-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: agent_devbox
-      POSTGRES_USER: devbox
-      POSTGRES_PASSWORD: devbox
+      POSTGRES_DB: perch
+      POSTGRES_USER: perch
+      POSTGRES_PASSWORD: perch
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - agent-devbox-pgdata:/var/lib/postgresql/data
+      - perch-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U devbox -d agent_devbox"]
+      test: ["CMD-SHELL", "pg_isready -U perch -d perch"]
       interval: 5s
       timeout: 3s
       retries: 10
 
 volumes:
-  agent-devbox-pgdata:
-    name: agent-devbox-pgdata
+  perch-pgdata:
+    name: perch-pgdata

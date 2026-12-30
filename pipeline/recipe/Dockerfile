@@ -16,7 +16,7 @@
 #              Basis UI tarball.
 #
 # The project is built at /work/repo, where the development image keeps it: the pnpm lockfile names the Basis UI tarball by a
-# path relative to frontend/, /opt/adb/vendor/basis-ui-<version>.tgz.
+# path relative to frontend/, /opt/perch/vendor/basis-ui-<version>.tgz.
 #
 # PORT: the three images and NPM_REGISTRY / UV_INDEX_URL point at internal mirrors at work.
 # The syntax line pins the Dockerfile frontend by digest: it is what honours RUN --network=none.
@@ -31,12 +31,12 @@ FROM ${UV_IMAGE} AS uv
 # --- verify -------------------------------------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS verify
 COPY --from=recipe frozen.sha256 vendor.sha256 /recipe/
-COPY --from=recipe basis-ui-*.tgz /opt/adb/vendor/
+COPY --from=recipe basis-ui-*.tgz /opt/perch/vendor/
 WORKDIR /work/repo
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml frontend/
 COPY backend/pyproject.toml backend/uv.lock backend/
 RUN sha256sum --check --strict /recipe/frozen.sha256 \
- && cd /opt/adb/vendor && sha256sum --check --strict /recipe/vendor.sha256
+ && cd /opt/perch/vendor && sha256sum --check --strict /recipe/vendor.sha256
 
 # --- frontend -----------------------------------------------------------------------------------------------------
 FROM ${NODE_IMAGE} AS frontend-deps
@@ -44,7 +44,7 @@ ARG PNPM_VERSION=12.18.0
 ARG NPM_REGISTRY=https://registry.npmjs.org/
 RUN npm install --global --no-fund --no-audit --registry "${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
  && mkdir -p /checks /work/repo && chown node:node /checks /work/repo
-COPY --from=verify /opt/adb/vendor/ /opt/adb/vendor/
+COPY --from=verify /opt/perch/vendor/ /opt/perch/vendor/
 COPY --from=verify --chown=node:node /work/repo/frontend/ /work/repo/frontend/
 USER node
 WORKDIR /work/repo/frontend
@@ -110,9 +110,9 @@ ENV PATH=/app/.venv/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONUNBUFFERED=1 \
     APP_STATIC_DIR=/app/frontend/dist
 LABEL org.opencontainers.image.revision="${SOURCE_COMMIT}" \
-      io.agent-devbox.app-id="${APP_ID}" \
-      io.agent-devbox.release-id="${RELEASE_ID}" \
-      io.agent-devbox.recipe-version="${RECIPE_VERSION}"
+      io.perch.app-id="${APP_ID}" \
+      io.perch.release-id="${RELEASE_ID}" \
+      io.perch.recipe-version="${RECIPE_VERSION}"
 USER 10001:10001
 WORKDIR /app/backend
 EXPOSE 8000

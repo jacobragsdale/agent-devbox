@@ -5,8 +5,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --locked --release -p agent-devbox-deployer && \
-    cp target/release/agent-devbox-deployer /deployer
+    cargo build --locked --release -p perch-deployer && \
+    cp target/release/perch-deployer /deployer
 
 # trixie for a current skopeo (--preserve-digests, --retry-times, --no-tags). The binary
 # links only glibc, which stays compatible with the older bookworm build stage.
@@ -19,7 +19,7 @@ RUN apt-get update && \
     if [ ! -f /etc/containers/policy.json ]; then \
       printf '%s\n' '{"default":[{"type":"insecureAcceptAnything"}]}' > /etc/containers/policy.json; \
     fi && \
-    mkdir -p /var/tmp/agent-devbox-deployer && chown 1000:1000 /var/tmp/agent-devbox-deployer
-COPY --from=build /deployer /usr/local/bin/agent-devbox-deployer
+    mkdir -p /var/tmp/perch-deployer && chown 1000:1000 /var/tmp/perch-deployer
+COPY --from=build /deployer /usr/local/bin/perch-deployer
 USER 1000:1000
-ENTRYPOINT ["/usr/local/bin/agent-devbox-deployer"]
+ENTRYPOINT ["/usr/local/bin/perch-deployer"]

@@ -20,7 +20,7 @@ frozen = [
 ]
 managed = [
   ".gitignore",
-  "devbox.toml",
+  "perch.toml",
   "scripts/dev.sh",
   "backend/app/__init__.py",
   "frontend/index.html",

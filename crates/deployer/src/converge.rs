@@ -15,14 +15,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use agent_devbox_protocol::{
-    stamps, DesiredDeployment, DesiredState, ObservedDeployment, ObservedReport, ObservedState,
-    Target,
-};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Pod;
+use perch_protocol::{
+    stamps, DesiredDeployment, DesiredState, ObservedDeployment, ObservedReport, ObservedState,
+    Target,
+};
 
 use crate::cluster::{Cluster, Kind, Object};
 use crate::manifests::{
@@ -234,7 +234,7 @@ fn keep_release(keep: &mut BTreeSet<(Kind, String)>, name: &str) {
 }
 
 /// The release or app Ingress an object belongs to: its own name, or the app Ingress name
-/// for the `/_adb/` Ingress that accompanies it.
+/// for the `/_perch/` Ingress that accompanies it.
 fn base_name(name: &str) -> &str {
     name.strip_suffix(AUTH_INGRESS_SUFFIX).unwrap_or(name)
 }
@@ -1183,7 +1183,7 @@ mod tests {
                 .and_then(|i| i.annotation(stamps::ANN_RELEASE).map(str::to_string))
         }
 
-        /// The app Ingress and its `/_adb/` Ingress both stamp `release`.
+        /// The app Ingress and its `/_perch/` Ingress both stamp `release`.
         fn routes_to(&self, ingress: &str, release: &str) {
             assert_eq!(
                 self.ingress_release(ingress).as_deref(),
@@ -1221,7 +1221,7 @@ mod tests {
                 "NetworkPolicy app-abc-r1",
                 "Service app-abc-r1",
                 "Deployment app-abc-r1",
-                "Ingress app-abc-r1-adb",
+                "Ingress app-abc-r1-perch",
                 "Ingress app-abc-r1",
             ]
         );
@@ -1379,7 +1379,7 @@ mod tests {
         let report = h.pass(std::slice::from_ref(&r2)).await;
         assert_eq!(
             report.applied,
-            vec!["Ingress app-abc-adb", "Ingress app-abc"]
+            vec!["Ingress app-abc-perch", "Ingress app-abc"]
         );
         h.routes_to("app-abc", "2");
         // The proxy may still send requests to the old release, so it stays for this pass.
@@ -1402,7 +1402,7 @@ mod tests {
         // Prod routes the app host through one pair of Ingresses named after the app.
         assert_eq!(
             h.cluster.names(Kind::Ingress),
-            vec!["app-abc", "app-abc-adb"]
+            vec!["app-abc", "app-abc-perch"]
         );
     }
 
@@ -1474,8 +1474,8 @@ mod tests {
             h.pass(std::slice::from_ref(&d)).await;
             h.cluster.mark_ready("app-abc-r1");
             let routes = match target {
-                Target::Dev => vec!["app-abc-r1", "app-abc-r1-adb"],
-                Target::Prod => vec!["app-abc", "app-abc-adb"],
+                Target::Dev => vec!["app-abc-r1", "app-abc-r1-perch"],
+                Target::Prod => vec!["app-abc", "app-abc-perch"],
             };
             assert_eq!(h.cluster.names(Kind::Ingress), routes);
 
@@ -1530,7 +1530,7 @@ mod tests {
         }
         assert_eq!(
             h.cluster.names(Kind::Ingress),
-            vec!["app-abc-r3", "app-abc-r3-adb"]
+            vec!["app-abc-r3", "app-abc-r3-perch"]
         );
     }
 
@@ -1574,9 +1574,15 @@ mod tests {
         let report = h.pass(&[current, desired("abc", 2, 6)]).await;
         assert!(report.refused.is_empty(), "{report:?}");
         assert!(h.cluster.deployment("app-abc-r1").is_none());
-        assert!(h.cluster.object(Kind::Ingress, "app-abc-r1-adb").is_none());
+        assert!(h
+            .cluster
+            .object(Kind::Ingress, "app-abc-r1-perch")
+            .is_none());
         assert!(h.cluster.deployment("app-abc-r2").is_some());
-        assert!(h.cluster.object(Kind::Ingress, "app-abc-r2-adb").is_some());
+        assert!(h
+            .cluster
+            .object(Kind::Ingress, "app-abc-r2-perch")
+            .is_some());
     }
 
     #[tokio::test]
@@ -1646,7 +1652,10 @@ mod tests {
         assert_eq!(report.unlisted, vec!["app-abc-r1"]);
         assert!(h.cluster.deployment("app-xyz-r1").is_none());
         assert!(h.cluster.object(Kind::Ingress, "app-xyz-r1").is_none());
-        assert!(h.cluster.object(Kind::Ingress, "app-xyz-r1-adb").is_none());
+        assert!(h
+            .cluster
+            .object(Kind::Ingress, "app-xyz-r1-perch")
+            .is_none());
         assert!(h.cluster.deployment("app-abc-r1").is_some());
     }
 

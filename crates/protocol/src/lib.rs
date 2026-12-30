@@ -1,5 +1,5 @@
 //! Shared wire types, `envs.toml` catalog schema and validation, exit codes and secret
-//! redaction for `agent-devbox`.
+//! redaction for `perch`.
 
 pub mod api;
 pub mod apps;

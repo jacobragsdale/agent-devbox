@@ -9,12 +9,12 @@ evals/run.py --only undo --runs 5         # one, five times
 evals/show.py <results>/<scenario>-1/chat-1.jsonl [--long]
 ```
 
-It needs Docker, `bwrap`, a signed-in `claude`, and the development image as `adb-evals-app:1` (`ADB_EVALS_IMAGE` names another). A full round with Haiku costs about 0.30 USD. Results go to `~/.cache/agent-devbox-evals/<label>/`: each chat, each picture the browser took, and `results.json`.
+It needs Docker, `bwrap`, a signed-in `claude`, and the development image as `perch-evals-app:1` (`PERCH_EVALS_IMAGE` names another). A full round with Haiku costs about 0.30 USD. Results go to `~/.cache/perch-evals/<label>/`: each chat, each picture the browser took, and `results.json`.
 
 ## How it works
 
 - **`lab.py`** runs the service on this machine: PostgreSQL, the real API and CLI, Traefik with the real sign-in, and one container per preview and release with the real preview runner. It stands in for the deployer and the cluster, which `scripts/apps-cluster-e2e.py` tests. Each parallel job has a lab of its own.
-- **`run.py`** starts the agent in a sandbox that looks like a work computer: the skill, the `agent-devbox` command, a shell and nothing else. No Python, Node, Git or files of yours. It sees only the sign-in file of your Claude folder.
+- **`run.py`** starts the agent in a sandbox that looks like a work computer: the skill, the `perch` command, a shell and nothing else. No Python, Node, Git or files of yours. It sees only the sign-in file of your Claude folder.
 - **`scenarios.py`** holds the conversations. The person writes the way people do: short, vague, one wish at a time. They come back in a new chat, on another computer, change their mind, or ask for something the service must refuse.
 - **`browse.mjs`** opens links as one of the people, in a real browser that can reach only the lab.
 

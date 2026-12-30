@@ -1,6 +1,6 @@
 //! Hints for reasons whose way out is in this client rather than in the server's message.
 
-use agent_devbox_protocol::reasons;
+use perch_protocol::reasons;
 use serde_json::Value;
 
 use crate::error::CliError;
@@ -11,7 +11,7 @@ const MAX_CANDIDATES: usize = 20;
 fn hint_for(reason: &str) -> Option<&'static str> {
     Some(match reason {
         reasons::AMBIGUOUS_NAME => "Several people or groups have that display name. Use the email address or directory ID of the one that is meant; ask the person if unsure.",
-        reasons::RESTORE_PENDING => "The service was restored from a backup. Retrying will not help until an administrator runs `agent-devbox admin reconcile --after-restore`.",
+        reasons::RESTORE_PENDING => "The service was restored from a backup. Retrying will not help until an administrator runs `perch admin reconcile --after-restore`.",
         _ => return None,
     })
 }
@@ -62,7 +62,7 @@ pub fn explain(mut err: CliError) -> CliError {
 #[test]
 fn known_reasons_get_this_clients_hint_and_others_keep_the_senders() {
     let api_error = |details: Value| CliError {
-        code: agent_devbox_protocol::ErrorCode::InvalidInput,
+        code: perch_protocol::ErrorCode::InvalidInput,
         message: "server said no".into(),
         hint: Some("server hint".into()),
         details: Some(details),

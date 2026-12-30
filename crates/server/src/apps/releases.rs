@@ -5,17 +5,17 @@
 //! of an imported image makes it `built`. Production only ever serves a digest that a
 //! review served first and that the owner confirmed in the browser.
 
-use agent_devbox_protocol::{
+use axum::extract::{Path, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use perch_protocol::{
     app_routes, limits, reasons, BuildEvidence, BuildStatus, BuiltOutcome, ConfirmationKind,
     ConfirmationRequired, ErrorCode, ReleaseCreateRequest, ReleaseListResponse,
     ReleasePromoteRequest, ReleaseView, RequestedState, RollbackRequest, TargetState,
     RELEASED_BRANCH,
 };
-use agent_devbox_source::{BuildDispatch, BuildRunState, RefAdvance};
-use axum::extract::{Path, State};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use chrono::{Duration, Utc};
+use perch_source::{BuildDispatch, BuildRunState, RefAdvance};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -354,7 +354,7 @@ pub fn bounded_detail(raw: &str) -> String {
     cut
 }
 
-fn build_failure_message(run: &agent_devbox_source::BuildRun) -> String {
+fn build_failure_message(run: &perch_source::BuildRun) -> String {
     match run.message.as_deref().map(bounded_detail) {
         Some(reason) if !reason.is_empty() => format!(
             "build run {} attempt {} failed: {} ({})",
@@ -794,7 +794,7 @@ pub async fn promote(
         id: input.confirmation_id,
         app: &app,
         kind: ConfirmationKind::Release,
-        required_role: agent_devbox_protocol::AppRole::Owner,
+        required_role: perch_protocol::AppRole::Owner,
         requested_by: caller,
         summary,
         payload: json!({
@@ -924,7 +924,7 @@ pub async fn rollback(
         id: input.confirmation_id,
         app: &app,
         kind: ConfirmationKind::Rollback,
-        required_role: agent_devbox_protocol::AppRole::Owner,
+        required_role: perch_protocol::AppRole::Owner,
         requested_by: caller,
         summary,
         payload: json!({
@@ -1023,7 +1023,7 @@ mod tests {
 
     #[test]
     fn a_failed_build_says_why() {
-        let mut run = agent_devbox_source::BuildRun {
+        let mut run = perch_source::BuildRun {
             release_id: "rel".into(),
             run_id: 7,
             run_attempt: 2,

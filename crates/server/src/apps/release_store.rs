@@ -5,12 +5,12 @@
 //! applied only while every value it is bound to is unchanged, a deployer report never
 //! moves a release back past a newer request, and a target's revision only rises.
 
-use agent_devbox_protocol::{
+use chrono::{DateTime, Utc};
+use perch_protocol::{
     AccessScope, AppRole, AppState, BuildStatus, ConfirmationKind, ConfirmationState,
     ObservedState, PrincipalKind, RequestedState, Target,
 };
-use agent_devbox_source::BuildRunState;
-use chrono::{DateTime, Utc};
+use perch_source::BuildRunState;
 use serde_json::Value;
 use uuid::Uuid;
 

@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use agent_devbox_protocol::{stamps, DesiredDeployment, Target};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, HTTPGetAction,
@@ -19,10 +18,11 @@ use k8s_openapi::api::networking::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use perch_protocol::{stamps, DesiredDeployment, Target};
 
 pub type Labels = BTreeMap<String, String>;
 
-pub const FIELD_MANAGER: &str = "agent-devbox-deployer";
+pub const FIELD_MANAGER: &str = "perch-deployer";
 /// Port every app template listens on.
 pub const APP_PORT: i32 = 8000;
 pub const SERVICE_PORT: i32 = 80;
@@ -30,17 +30,17 @@ pub const APP_UID: i64 = 10001;
 pub const TMP_SIZE_LIMIT: &str = "64Mi";
 pub const PROGRESS_DEADLINE_SECS: i32 = 300;
 /// Prefix of the sign-in callback routes the API serves on every app origin.
-pub const ADB_PATH_PREFIX: &str = "/_adb/";
-/// Suffix of the Ingress for `/_adb/`. App IDs are alphanumeric, so no app Ingress or
+pub const PERCH_PATH_PREFIX: &str = "/_perch/";
+/// Suffix of the Ingress for `/_perch/`. App IDs are alphanumeric, so no app Ingress or
 /// release name ends with it.
-pub const AUTH_INGRESS_SUFFIX: &str = "-adb";
+pub const AUTH_INGRESS_SUFFIX: &str = "-perch";
 
 /// Standard label naming one release's objects; selectors use it with the target label.
 pub const LABEL_INSTANCE: &str = "app.kubernetes.io/instance";
 pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 /// `serve` or `paused`: the requested state stamped with the revision, so a request at an
 /// already stamped revision can be compared without trusting live replicas.
-pub const ANN_STATE: &str = "agent-devbox.io/desired-state";
+pub const ANN_STATE: &str = "perch.io/desired-state";
 pub const STATE_SERVE: &str = "serve";
 pub const STATE_PAUSED: &str = "paused";
 
@@ -81,7 +81,7 @@ pub struct ManifestConfig {
     pub ingress_class: Option<String>,
     /// Annotations of the app Ingress (`/`) only.
     pub ingress_annotations: BTreeMap<String, String>,
-    /// Annotations of the `/_adb/` Ingress only.
+    /// Annotations of the `/_perch/` Ingress only.
     pub auth_ingress_annotations: BTreeMap<String, String>,
     pub auth_service_name: String,
     pub auth_service_port: u16,
@@ -506,7 +506,7 @@ pub fn build_network_policy(cfg: &ManifestConfig, d: &DesiredDeployment) -> Netw
     }
 }
 
-/// Name of the Ingress that carries `/_adb/` next to the app Ingress `app_ingress`.
+/// Name of the Ingress that carries `/_perch/` next to the app Ingress `app_ingress`.
 pub fn auth_ingress_name(app_ingress: &str) -> String {
     format!("{app_ingress}{AUTH_INGRESS_SUFFIX}")
 }
@@ -528,10 +528,10 @@ pub fn build_ingresses(
     ingress_pair(cfg, &d.host, name, &release, &labels, &annotations)
 }
 
-/// `/` of `host` goes to `service` through the gateway, and `/_adb/` to the API.
+/// `/` of `host` goes to `service` through the gateway, and `/_perch/` to the API.
 ///
 /// They are separate objects because the gateway's annotations (forward auth, replacing the
-/// upstream `Cookie`, dropping `Set-Cookie`) would break the sign-in callback on `/_adb/`.
+/// upstream `Cookie`, dropping `Set-Cookie`) would break the sign-in callback on `/_perch/`.
 /// Both carry the same stamps, so they are switched and removed together.
 pub(crate) fn ingress_pair(
     cfg: &ManifestConfig,
@@ -563,7 +563,7 @@ pub(crate) fn ingress_pair(
         ),
         ingress(
             auth_ingress_name(name),
-            ADB_PATH_PREFIX,
+            PERCH_PATH_PREFIX,
             auth_service,
             &cfg.auth_ingress_annotations,
         ),
@@ -630,7 +630,7 @@ pub(crate) mod tests {
     pub(crate) fn config(target: Target) -> ManifestConfig {
         ManifestConfig {
             target,
-            namespace: format!("adb-apps-{}", target.as_str()),
+            namespace: format!("perch-apps-{}", target.as_str()),
             registry: "registry.example.com/apps".into(),
             resources: Resources::default(),
             image_pull_secrets: vec![],
@@ -640,13 +640,13 @@ pub(crate) mod tests {
             ingress_class: Some("traefik".into()),
             ingress_annotations: BTreeMap::from([(
                 "traefik.ingress.kubernetes.io/router.middlewares".to_string(),
-                "adb-forward-auth@kubernetescrd".to_string(),
+                "perch-forward-auth@kubernetescrd".to_string(),
             )]),
             auth_ingress_annotations: BTreeMap::from([(
                 "traefik.ingress.kubernetes.io/router.middlewares".to_string(),
-                "adb-callback-headers@kubernetescrd".to_string(),
+                "perch-callback-headers@kubernetescrd".to_string(),
             )]),
-            auth_service_name: "adb-api".into(),
+            auth_service_name: "perch-api".into(),
             auth_service_port: 8080,
             tls_secret: Some("apps-wildcard-tls".into()),
         }
@@ -663,7 +663,7 @@ pub(crate) mod tests {
             template: "dashboard".into(),
             template_version: "react-fastapi@1".into(),
             revision,
-            state: agent_devbox_protocol::DesiredState::Serve,
+            state: perch_protocol::DesiredState::Serve,
             host: format!("{app_id}-r{release}.apps.example.com"),
             image_digest: Some(digest('a')),
             build: None,
@@ -811,7 +811,7 @@ pub(crate) mod tests {
             "abc.example.com",
             "ABC.apps.example.com",
             "-x.apps.example.com",
-            "devbox.example.com",
+            "perch.example.com",
         ] {
             assert!(!host_in_domain(bad, domain), "{bad}");
         }
@@ -877,27 +877,27 @@ pub(crate) mod tests {
         let mut cfg = config(Target::Dev);
         cfg.ingress_annotations.insert(
             "example.com/app-only".into(),
-            "https://devbox.example.com/gateway/v1/authz".into(),
+            "https://perch.example.com/gateway/v1/authz".into(),
         );
         cfg.auth_ingress_annotations
             .insert("example.com/callback-only".into(), "yes".into());
         let d = desired("abc", 2, 1);
         let (app, auth) = build_ingresses(&cfg, &d, &release_name("abc", 2));
         assert_eq!(app.metadata.name.as_deref(), Some("app-abc-r2"));
-        assert_eq!(auth.metadata.name.as_deref(), Some("app-abc-r2-adb"));
+        assert_eq!(auth.metadata.name.as_deref(), Some("app-abc-r2-perch"));
 
         // Each carries only its own flag's annotations, plus the deployer's stamps.
         let app_ann = app.metadata.annotations.as_ref().unwrap();
         assert_eq!(
             app_ann["traefik.ingress.kubernetes.io/router.middlewares"],
-            "adb-forward-auth@kubernetescrd"
+            "perch-forward-auth@kubernetescrd"
         );
         assert!(app_ann.contains_key("example.com/app-only"));
         assert!(!app_ann.contains_key("example.com/callback-only"));
         let auth_ann = auth.metadata.annotations.as_ref().unwrap();
         assert_eq!(
             auth_ann["traefik.ingress.kubernetes.io/router.middlewares"],
-            "adb-callback-headers@kubernetescrd"
+            "perch-callback-headers@kubernetescrd"
         );
         assert_eq!(auth_ann["example.com/callback-only"], "yes");
         assert!(!auth_ann.contains_key("example.com/app-only"));
@@ -936,17 +936,17 @@ pub(crate) mod tests {
         let root_svc = root.backend.service.unwrap();
         assert_eq!(root_svc.name, "app-abc-r2");
         assert_eq!(root_svc.port.unwrap().number, Some(80));
-        let adb = path(&auth);
-        assert_eq!(adb.path.as_deref(), Some("/_adb/"));
-        assert_eq!(adb.path_type, "Prefix");
-        let adb_svc = adb.backend.service.unwrap();
-        assert_eq!(adb_svc.name, "adb-api");
-        assert_eq!(adb_svc.port.unwrap().number, Some(8080));
+        let perch = path(&auth);
+        assert_eq!(perch.path.as_deref(), Some("/_perch/"));
+        assert_eq!(perch.path_type, "Prefix");
+        let perch_svc = perch.backend.service.unwrap();
+        assert_eq!(perch_svc.name, "perch-api");
+        assert_eq!(perch_svc.port.unwrap().number, Some(8080));
 
         // Prod names both after the app; the release appears only in the stamps.
         let (app, auth) = build_ingresses(&config(Target::Prod), &d, &app_ingress_name("abc"));
         assert_eq!(app.metadata.name.as_deref(), Some("app-abc"));
-        assert_eq!(auth.metadata.name.as_deref(), Some("app-abc-adb"));
+        assert_eq!(auth.metadata.name.as_deref(), Some("app-abc-perch"));
         assert!(!app
             .metadata
             .labels
@@ -979,7 +979,7 @@ pub(crate) mod tests {
         cases.push(d);
         let mut d = desired("abc", 1, 1);
         let build = |release_id: &str, artifact_name: &str| {
-            Some(agent_devbox_protocol::BuildRef {
+            Some(perch_protocol::BuildRef {
                 release_id: release_id.into(),
                 run_id: 1,
                 run_attempt: 1,

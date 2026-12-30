@@ -1,5 +1,5 @@
 [package]
-name = "agent-devbox-server"
+name = "perch-server"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "agent-devbox-server"
+name = "perch-server"
 path = "src/main.rs"
 
 [features]
@@ -15,8 +15,8 @@ default = []
 kerberos = ["dep:libgssapi", "dep:ldap3"]
 
 [dependencies]
-agent-devbox-protocol.workspace = true
-agent-devbox-source.workspace = true
+perch-protocol.workspace = true
+perch-source.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

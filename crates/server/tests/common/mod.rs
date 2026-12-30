@@ -2,8 +2,8 @@
 //! databases are left behind: use a disposable server, as `scripts/check.sh` does.
 #![allow(dead_code)]
 
-use agent_devbox_server::apps::AppStore;
-use agent_devbox_server::store::Store;
+use perch_server::apps::AppStore;
+use perch_server::store::Store;
 use sqlx::{Connection, PgConnection};
 
 #[derive(Clone)]
@@ -26,7 +26,7 @@ async fn server() -> (String, PgConnection) {
 /// A new database without any table.
 pub async fn create(options: &str) -> String {
     let (server, mut conn) = server().await;
-    let name = format!("adb_test_{}", uuid::Uuid::new_v4().simple());
+    let name = format!("perch_test_{}", uuid::Uuid::new_v4().simple());
     sqlx::query(&format!("CREATE DATABASE {name} {options}"))
         .execute(&mut conn)
         .await

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use agent_devbox_protocol::{Envelope, ExitCode, MAX_STDOUT_BYTES};
+use perch_protocol::{Envelope, ExitCode, MAX_STDOUT_BYTES};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};

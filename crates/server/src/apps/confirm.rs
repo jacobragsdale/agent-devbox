@@ -3,14 +3,14 @@
 //! bound to the exact values it was shown with. Only the portal form decides one; no
 //! JSON or CLI path can.
 
-use agent_devbox_protocol::{
-    app_routes, limits, AccessScope, AppRestoreRequest, AppRole, ConfirmationKind,
-    ConfirmationRequired, ConfirmationState, ConfirmationView, PrincipalKind, RequestedState,
-};
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::Router;
 use chrono::{DateTime, Duration, Utc};
+use perch_protocol::{
+    app_routes, limits, AccessScope, AppRestoreRequest, AppRole, ConfirmationKind,
+    ConfirmationRequired, ConfirmationState, ConfirmationView, PrincipalKind, RequestedState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -253,7 +253,7 @@ pub async fn may_view(
     }
     match require_admin(state, actor).await {
         Ok(()) => Ok(true),
-        Err(err) if err.code == agent_devbox_protocol::ErrorCode::AccessDenied => Ok(false),
+        Err(err) if err.code == perch_protocol::ErrorCode::AccessDenied => Ok(false),
         Err(err) => Err(err),
     }
 }

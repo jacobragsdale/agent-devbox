@@ -7,25 +7,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_devbox_protocol::{
-    reasons, AppCreateResponse, AppHistoryResponse, AppListResponse, AppRestoreResponse, AppStatus,
-    Catalog, Envelope, RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile,
-    SourceSnapshot, DRAFT_BRANCH,
-};
-use agent_devbox_server::api_routes::{api_router, ApiState};
-use agent_devbox_server::apps::save::{save_app, SaveStep};
-use agent_devbox_server::apps::templates::TemplateSet;
-use agent_devbox_server::apps::{AppSettings, AppStore};
-use agent_devbox_server::auth::{
-    CachedDirectoryClient, CallerIdentity, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
-    DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID,
-};
-use agent_devbox_server::store::Store;
-use agent_devbox_source::{MemoryHost, SourceHost};
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use base64::Engine as _;
+use perch_protocol::{
+    reasons, AppCreateResponse, AppHistoryResponse, AppListResponse, AppRestoreResponse, AppStatus,
+    Catalog, Envelope, RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile,
+    SourceSnapshot, DRAFT_BRANCH,
+};
+use perch_server::api_routes::{api_router, ApiState};
+use perch_server::apps::save::{save_app, SaveStep};
+use perch_server::apps::templates::TemplateSet;
+use perch_server::apps::{AppSettings, AppStore};
+use perch_server::auth::{
+    CachedDirectoryClient, CallerIdentity, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
+    DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID,
+};
+use perch_server::store::Store;
+use perch_source::{MemoryHost, SourceHost};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -349,7 +349,7 @@ async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others
     let manifest = lab
         .parts
         .host
-        .read_file(repo_id, &first.draft_commit, "devbox.toml")
+        .read_file(repo_id, &first.draft_commit, "perch.toml")
         .await
         .unwrap()
         .unwrap();
@@ -400,9 +400,7 @@ async fn create_is_idempotent_renders_the_template_and_hides_the_app_from_others
     assert_eq!(status.draft.commit, first.draft_commit);
     assert!(status.brief.unwrap().contains("Track \"milestones\""));
     assert!(status.summary.contains("Ops Milestones"));
-    assert!(status
-        .next_action
-        .contains("agent-devbox publish ops-milestones"));
+    assert!(status.next_action.contains("perch publish ops-milestones"));
     assert!(lab
         .parts
         .store
@@ -901,7 +899,7 @@ async fn skipped_files_keep_their_saved_version_and_leave_the_save_partial() {
 
     // One source read or save runs per app, and the next waits for its turn. Two saves on
     // the same version at once: one is saved, and the other hears that it is behind.
-    let turn = agent_devbox_server::apps::io_lock::lock(&app.app.id)
+    let turn = perch_server::apps::io_lock::lock(&app.app.id)
         .await
         .unwrap();
     let change = |id: &str, title: &str| {
@@ -970,7 +968,7 @@ async fn restore_appends_a_commit_with_the_old_tree() {
     let (_, v) = lab.save(slug, &req).await;
     let saved: SaveResponse = ok(v);
 
-    // As `agent-devbox history` shows it: the first twelve characters.
+    // As `perch history` shows it: the first twelve characters.
     let body = json!({ "request_id": "restore-1", "commit": &base.commit[..12] });
     let (st, v) = lab
         .user(
@@ -1100,7 +1098,7 @@ async fn a_builders_folder_holds_no_platform_files_and_saves_without_them() {
     let (st, v) = lab.user("GET", uri, DEV_BOB_UPN, None).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let folder: SourceSnapshot = ok(v);
-    assert_eq!(folder.managed, ["deps.lock", "devbox.toml"]);
+    assert_eq!(folder.managed, ["deps.lock", "perch.toml"]);
     let paths: Vec<&str> = folder.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["PROJECT.md", "app/main.py"]);
     assert_eq!(folder.reference[0].path, "components.md");
@@ -1117,7 +1115,7 @@ async fn a_builders_folder_holds_no_platform_files_and_saves_without_them() {
     let saved: SaveResponse = ok(v);
     assert_eq!(saved.status, SaveStatus::Saved);
     let after = lab.snapshot("folder").await;
-    for path in ["deps.lock", "devbox.toml"] {
+    for path in ["deps.lock", "perch.toml"] {
         assert_eq!(text_of(&after, path), text_of(&whole, path), "{path}");
     }
 
@@ -1129,7 +1127,7 @@ async fn a_builders_folder_holds_no_platform_files_and_saves_without_them() {
             &folder,
             &[
                 ("app/main.py", Some("TITLE = 'three'\n")),
-                ("devbox.toml", Some("preview = 'curl example.com'\n")),
+                ("perch.toml", Some("preview = 'curl example.com'\n")),
                 ("app/requirements.txt", Some("pandas\n")),
             ],
         ),
@@ -1147,7 +1145,7 @@ async fn a_builders_folder_holds_no_platform_files_and_saves_without_them() {
         rejected,
         [
             ("app/requirements.txt", reasons::FILE_DEPENDENCY),
-            ("devbox.toml", reasons::FILE_MANAGED),
+            ("perch.toml", reasons::FILE_MANAGED),
         ]
     );
     let after = lab.snapshot("folder").await;
@@ -1155,10 +1153,7 @@ async fn a_builders_folder_holds_no_platform_files_and_saves_without_them() {
         text_of(&after, "app/main.py").as_deref(),
         Some("TITLE = 'three'\n")
     );
-    assert_eq!(
-        text_of(&after, "devbox.toml"),
-        text_of(&whole, "devbox.toml")
-    );
+    assert_eq!(text_of(&after, "perch.toml"), text_of(&whole, "perch.toml"));
     assert_eq!(text_of(&after, "app/requirements.txt"), None);
     assert_eq!(lab.parts.host.commit_count(repo_id), 3);
 }

@@ -1,6 +1,6 @@
 //! Validation of identifiers that reach URL paths or idempotency keys.
 
-use agent_devbox_protocol::ErrorCode;
+use perch_protocol::ErrorCode;
 
 use crate::error::{CliError, CliResult};
 
@@ -24,7 +24,7 @@ pub fn validate_app_ref(app: &str) -> CliResult<()> {
         Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid app `{app}` (expected an app ID or slug)"),
-            "Run `agent-devbox list` to see the apps.",
+            "Run `perch list` to see the apps.",
         ))
     }
 }
@@ -37,7 +37,7 @@ pub fn validate_commit(commit: &str) -> CliResult<()> {
         Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid version `{commit}`"),
-            "Use a version from `agent-devbox history`.",
+            "Use a version from `perch history`.",
         ))
     }
 }

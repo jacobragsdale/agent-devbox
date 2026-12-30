@@ -14,28 +14,28 @@ Needs admissionregistration.k8s.io/v1 (Kubernetes 1.30+). docs/apps-operations.m
 {{- range $target := list "dev" "prod" }}
 {{- $d := index $apps.deployer $target }}
 {{- if $d.enabled }}
-{{- $name := printf "agent-devbox-deployer-%s" $target }}
+{{- $name := printf "perch-deployer-%s" $target }}
 {{- $ns := default $.Values.namespace $d.namespace }}
-{{- $domain := include "agent-devbox.apps.domain" (index $apps.domains $target) }}
+{{- $domain := include "perch.apps.domain" (index $apps.domains $target) }}
 {{- /* Exactly one DNS label under the target's domain, as the deployer requires. */}}
-{{- $hostRegex := include "agent-devbox.cel.string" (printf "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\.%s$" (regexQuoteMeta $domain)) }}
-{{- $annotations := include "agent-devbox.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
-{{- $authAnnotations := include "agent-devbox.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
+{{- $hostRegex := include "perch.cel.string" (printf "^[a-z0-9]([-a-z0-9]*[a-z0-9])?\\.%s$" (regexQuoteMeta $domain)) }}
+{{- $annotations := include "perch.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
+{{- $authAnnotations := include "perch.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
 {{- /* Previews and build pods carry target labels of their own, so that release logic never sees them. */}}
-{{- $targets := list (include "agent-devbox.cel.string" $target) }}
+{{- $targets := list (include "perch.cel.string" $target) }}
 {{- /* Also without preview images: what an earlier setting left must be removable. */}}
 {{- if eq $target "dev" }}
-{{- $targets = concat $targets (list (include "agent-devbox.cel.string" "preview") (include "agent-devbox.cel.string" "build")) }}
+{{- $targets = concat $targets (list (include "perch.cel.string" "preview") (include "perch.cel.string" "build")) }}
 {{- end }}
-{{- $managed := printf "'agent-devbox.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/managed-app'] == 'true' && 'agent-devbox.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['agent-devbox.io/target'] in [%s]" (join ", " $targets) }}
+{{- $managed := printf "'perch.io/managed-app' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['perch.io/managed-app'] == 'true' && 'perch.io/target' in %%[1]s.metadata.labels && %%[1]s.metadata.labels['perch.io/target'] in [%s]" (join ", " $targets) }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $name }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -57,29 +57,29 @@ spec:
         operations: ["CREATE", "UPDATE", "DELETE"]
   matchConditions:
     - name: deployer-service-account
-      expression: {{ printf "request.userInfo.username == %s" (include "agent-devbox.cel.string" (printf "system:serviceaccount:%s:%s" $ns $d.serviceAccountName)) | quote }}
+      expression: {{ printf "request.userInfo.username == %s" (include "perch.cel.string" (printf "system:serviceaccount:%s:%s" $ns $d.serviceAccountName)) | quote }}
   variables:
-    # The annotations of this Ingress: routing alone when every path is /_adb/ to the auth
+    # The annotations of this Ingress: routing alone when every path is /_perch/ to the auth
     # Service, and otherwise forward auth as well.
     - name: gateway
       expression: |-
         object.spec.rules.all(r, has(r.http) && r.http.paths.all(p,
-          has(p.path) && p.path == '/_adb/' && has(p.backend.service) &&
-          p.backend.service.name == {{ include "agent-devbox.cel.string" $apps.authService.name }}))
-        ? {{ include "agent-devbox.cel.map" $authAnnotations }}
-        : {{ include "agent-devbox.cel.map" $annotations }}
+          has(p.path) && p.path == '/_perch/' && has(p.backend.service) &&
+          p.backend.service.name == {{ include "perch.cel.string" $apps.authService.name }}))
+        ? {{ include "perch.cel.map" $authAnnotations }}
+        : {{ include "perch.cel.map" $annotations }}
   validations:
     # Chart objects (default-deny-all, the auth Service, quota, gateway objects) carry no
     # deployer label, so the deployer can neither change nor delete them.
     - expression: |-
         request.operation == 'CREATE' ||
         (has(oldObject.metadata.labels) && {{ printf $managed "oldObject" }})
-      message: {{ printf "the %s deployer may change or delete only objects labelled agent-devbox.io/managed-app=true and agent-devbox.io/target=%s" $target $target | quote }}
+      message: {{ printf "the %s deployer may change or delete only objects labelled perch.io/managed-app=true and perch.io/target=%s" $target $target | quote }}
       reason: Forbidden
     - expression: |-
         request.operation == 'DELETE' ||
         (has(object.metadata.labels) && {{ printf $managed "object" }})
-      message: {{ printf "objects the %s deployer writes must carry agent-devbox.io/managed-app=true and agent-devbox.io/target=%s" $target $target | quote }}
+      message: {{ printf "objects the %s deployer writes must carry perch.io/managed-app=true and perch.io/target=%s" $target $target | quote }}
       reason: Forbidden
     # App pods: scratch only, nothing from Secrets or ConfigMaps, no API credentials.
     - expression: |-
@@ -129,9 +129,9 @@ spec:
            has(r.from) && size(r.from) > 0 && r.from.all(p,
              !has(p.ipBlock) &&
              has(p.namespaceSelector) && has(p.namespaceSelector.matchLabels) &&
-             p.namespaceSelector.matchLabels == {'kubernetes.io/metadata.name': {{ include "agent-devbox.cel.string" $g.namespace }}} &&
+             p.namespaceSelector.matchLabels == {'kubernetes.io/metadata.name': {{ include "perch.cel.string" $g.namespace }}} &&
              has(p.podSelector) && has(p.podSelector.matchLabels) &&
-             p.podSelector.matchLabels == { {{- include "agent-devbox.cel.string" $label._0 }}: {{ include "agent-devbox.cel.string" $label._1 -}} }))))
+             p.podSelector.matchLabels == { {{- include "perch.cel.string" $label._0 }}: {{ include "perch.cel.string" $label._1 -}} }))))
       message: {{ printf "app NetworkPolicies may not allow egress and may admit only pods labelled %s in namespace %s" $g.podLabel $g.namespace | quote }}
       reason: Forbidden
     # App Ingresses: hosts one label under this target's domain, through the gateway's class.
@@ -139,7 +139,7 @@ spec:
         request.kind.kind != 'Ingress' || request.operation == 'DELETE' ||
         (!has(object.spec.defaultBackend) &&
          {{- if $g.ingressClass }}
-         has(object.spec.ingressClassName) && object.spec.ingressClassName == {{ include "agent-devbox.cel.string" $g.ingressClass }} &&
+         has(object.spec.ingressClassName) && object.spec.ingressClassName == {{ include "perch.cel.string" $g.ingressClass }} &&
          {{- end }}
          has(object.spec.rules) && size(object.spec.rules) > 0 &&
          object.spec.rules.all(r, has(r.host) && r.host.matches({{ $hostRegex }})) &&
@@ -147,15 +147,15 @@ spec:
            t.hosts.all(h, h.matches({{ $hostRegex }})))))
       message: {{ printf "app Ingresses must use class %s and hosts exactly one label under %s" ($g.ingressClass | default "(any)") $domain | quote }}
       reason: Forbidden
-    # Every route but /_adb/ (to the auth Service) goes through forward auth. Any other
+    # Every route but /_perch/ (to the auth Service) goes through forward auth. Any other
     # annotation could switch it off or add a route, so none but the deployer's stamps passes.
     - expression: |-
         request.kind.kind != 'Ingress' || request.operation == 'DELETE' ||
         (has(object.metadata.annotations) &&
          variables.gateway.all(k, k in object.metadata.annotations) &&
-         object.metadata.annotations.all(k, k.startsWith('agent-devbox.io/') ||
+         object.metadata.annotations.all(k, k.startsWith('perch.io/') ||
            (k in variables.gateway && object.metadata.annotations[k] == variables.gateway[k])))
-      message: app Ingresses must carry the gateway annotations the chart passes to the deployer and, apart from agent-devbox.io/ stamps, no others
+      message: app Ingresses must carry the gateway annotations the chart passes to the deployer and, apart from perch.io/ stamps, no others
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -163,8 +163,8 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: {{ $name }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 spec:
   policyName: {{ $name }}
   validationActions: [Deny]

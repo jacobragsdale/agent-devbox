@@ -5,15 +5,15 @@
 //! Administrators and approvers get no view by their role: only the owner and granted
 //! viewers do.
 
-use agent_devbox_protocol::{
-    app_routes, AccessChangeRequest, AccessChangeResponse, AccessCheckResponse, AccessListResponse,
-    AccessScope, AppRole, AppState, ConfirmationKind, ConfirmationRequired, DirectoryKind,
-    ErrorCode, GrantView, PrincipalKind, RequestedState,
-};
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use perch_protocol::{
+    app_routes, AccessChangeRequest, AccessChangeResponse, AccessCheckResponse, AccessListResponse,
+    AccessScope, AppRole, AppState, ConfirmationKind, ConfirmationRequired, DirectoryKind,
+    ErrorCode, GrantView, PrincipalKind, RequestedState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -455,7 +455,7 @@ async fn grant_named(
             many.len()
         ))
         .with_details(json!({
-            "reason": agent_devbox_protocol::reasons::AMBIGUOUS_NAME,
+            "reason": perch_protocol::reasons::AMBIGUOUS_NAME,
             "candidates": many
                 .iter()
                 .map(|g| json!({

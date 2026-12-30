@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use agent_devbox_protocol::stamps;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use perch_protocol::stamps;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -28,7 +28,7 @@ pub struct RepoRef {
     pub private: bool,
     /// Must be false for an app repository: only the platform repository runs workflows.
     pub actions_enabled: bool,
-    /// Custom properties (`agent_devbox_protocol::stamps::REPO_*`).
+    /// Custom properties (`perch_protocol::stamps::REPO_*`).
     pub properties: BTreeMap<String, String>,
 }
 

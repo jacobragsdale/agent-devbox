@@ -10,7 +10,7 @@
 #
 # Each lockfile is written in a container that has registry access (PORT: point NPM_REGISTRY and UV_INDEX_URL at the
 # internal mirrors). The tarball is mounted at the same fixed path the development image and the release recipe use,
-# /opt/adb/vendor/basis-ui-<version>.tgz, and the project at /work/repo, so the lockfile is valid in both.
+# /opt/perch/vendor/basis-ui-<version>.tgz, and the project at /work/repo, so the lockfile is valid in both.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,8 +38,8 @@ fi
 tarball="$(realpath "$1")"
 version="$(tar -xzOf "$tarball" package/package.json | jq -r .version)"
 vendor_name="basis-ui-${version}.tgz"
-if ! grep -q "\"file:/opt/adb/vendor/${vendor_name}\"" "$project/frontend/package.json"; then
-  echo "frontend/package.json does not name /opt/adb/vendor/${vendor_name}; update it first" >&2
+if ! grep -q "\"file:/opt/perch/vendor/${vendor_name}\"" "$project/frontend/package.json"; then
+  echo "frontend/package.json does not name /opt/perch/vendor/${vendor_name}; update it first" >&2
   exit 1
 fi
 
@@ -57,15 +57,15 @@ fi
 user="$(id -u):$(id -g)"
 
 echo "relock: pnpm-lock.yaml with pnpm ${PNPM_VERSION}"
-docker run --rm --name "adb-relock-pnpm-$$" --user "$user" \
+docker run --rm --name "perch-relock-pnpm-$$" --user "$user" \
   -e HOME=/tmp -e NPM_CONFIG_PREFIX=/tmp/npm-global -e "npm_config_registry=${NPM_REGISTRY}" \
-  -v "$tarball:/opt/adb/vendor/${vendor_name}:ro" \
+  -v "$tarball:/opt/perch/vendor/${vendor_name}:ro" \
   -v "$scratch/frontend:/work/repo/frontend" -w /work/repo/frontend \
   "$NODE_IMAGE" \
   sh -c "npm install --global --no-fund --no-audit pnpm@${PNPM_VERSION} >/dev/null && /tmp/npm-global/bin/pnpm install --lockfile-only --ignore-scripts"
 
 echo "relock: uv.lock"
-docker run --rm --name "adb-relock-uv-$$" --user "$user" \
+docker run --rm --name "perch-relock-uv-$$" --user "$user" \
   -e HOME=/uv-home -e UV_CACHE_DIR=/uv-home/cache -e UV_PYTHON_DOWNLOADS=never \
   -e "UV_INDEX_URL=${UV_INDEX_URL}" -e "PIP_INDEX_URL=${UV_INDEX_URL}" \
   -v "$scratch/uv-home:/uv-home" -v "$scratch/backend:/work/repo/backend" -w /work/repo/backend \

@@ -8,14 +8,14 @@ It needs the two images of the dashboard template, which scripts/template-check.
 (examples/apps-dashboard/docker-bake.hcl, targets dev and runtime).
 
 What runs:
-- One unprivileged container, adb-apps-e2e-vm, runs QEMU with KVM: only /dev/kvm is passed in
+- One unprivileged container, perch-apps-e2e-vm, runs QEMU with KVM: only /dev/kvm is passed in
   (with the device's group), all capabilities dropped, no-new-privileges, 7 GiB memory cap, host
   network so that QEMU's user-mode forwards bind 127.0.0.1 and the guest's 10.0.2.2 is the host's
   loopback. The guest is the Ubuntu 24.04 cloud image (sha256-checked), 6 GiB and 4 vCPUs, with
   K3s and its bundled Traefik. The K3s files come from the rancher/k3s image (Docker Hub), so
   nothing is fetched from GitHub. No privileged container, so the host's kernel settings stay
   as they are.
-- A registry container, adb-apps-e2e-registry, on 127.0.0.1. Images are named
+- A registry container, perch-apps-e2e-registry, on 127.0.0.1. Images are named
   registry.contoso.test:<port>/...; the guest's containerd pulls them over plain HTTP through a
   registries.yaml mirror to 10.0.2.2.
 - What the Helm chart renders for the app side (alpine/helm:3.19.0, values from
@@ -26,7 +26,7 @@ What runs:
 - Both deployers in the cluster, as the chart deploys them: crates/deployer/Dockerfile around
   this checkout's binary, their own ServiceAccounts, Secrets and NetworkPolicies. The dev one
   runs previews and builds every release in a pod of its own.
-- A real browser, adb-apps-e2e-browser: Chromium of the development image, which can reach this
+- A real browser, perch-apps-e2e-browser: Chromium of the development image, which can reach this
   lab and nothing else. The management site is routed through the guest's Traefik for it.
 
 Everything lives under target-scratch/apps-e2e-vm/ and is deleted at the end (--keep leaves the
@@ -71,12 +71,12 @@ expect, Failure, Blocked, run = E.expect, E.Failure, E.Blocked, E.run
 BOB, CAROL, DANA = E.BOB, E.CAROL, E.DANA
 PORTAL, DEV_DOMAIN, PROD_DOMAIN = E.PORTAL, E.DEV_DOMAIN, E.PROD_DOMAIN
 
-VM = "adb-apps-e2e-vm"
-REGISTRY = "adb-apps-e2e-registry"
-HELM = "adb-apps-e2e-helm"
-EXTRACT = "adb-apps-e2e-extract"
-BROWSER = "adb-apps-e2e-browser"
-DEPLOYER_IMAGE = "adb-apps-e2e-deployer:lab"
+VM = "perch-apps-e2e-vm"
+REGISTRY = "perch-apps-e2e-registry"
+HELM = "perch-apps-e2e-helm"
+EXTRACT = "perch-apps-e2e-extract"
+BROWSER = "perch-apps-e2e-browser"
+DEPLOYER_IMAGE = "perch-apps-e2e-deployer:lab"
 CONTAINERS = [VM, REGISTRY, HELM, EXTRACT, BROWSER]
 IMAGES = {
     "qemu": "tianon/qemu@sha256:38dc1896d4f04cf335f883d5c69e91b1c051a06b7c9be172e93228722ad5d4e3",
@@ -94,10 +94,10 @@ UBUNTU_SHA256 = "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e
 GUEST_MEM_MB, GUEST_CPUS = 6144, 4
 GUEST_IP, HOST_FROM_GUEST = "10.0.2.15", "10.0.2.2"
 REG_HOST = "registry.contoso.test"
-SYSTEM_NS = "adb-system"
-APP_NS = {"dev": "adb-apps-dev", "prod": "adb-apps-prod"}
-PROBE_NS = "adb-e2e-probe"
-MANAGED = "agent-devbox.io/managed-app=true"
+SYSTEM_NS = "perch-system"
+APP_NS = {"dev": "perch-apps-dev", "prod": "perch-apps-prod"}
+PROBE_NS = "perch-e2e-probe"
+MANAGED = "perch.io/managed-app=true"
 SLUG = "e2e-cluster"
 
 HEADER_ROUTE = '''
@@ -106,7 +106,7 @@ HEADER_ROUTE = '''
 def e2e_headers(request: Request) -> dict[str, object]:
     """Test-only (apps-cluster-e2e.py): the headers the gateway let through."""
     return {
-        "x_adb_user": request.headers.get("x-adb-user"),
+        "x_perch_user": request.headers.get("x-perch-user"),
         "cookie": request.headers.get("cookie"),
         "names": sorted(request.headers.keys()),
     }
@@ -223,7 +223,7 @@ class Results:
 class ClusterLab(E.Lab):
     """The Part 1 lab with a database name that can be switched to an empty one."""
 
-    db = "adb"
+    db = "perch"
 
     def database_url(self, inside=False):
         return super().database_url(inside).rsplit("/", 1)[0] + "/" + self.db
@@ -297,7 +297,7 @@ class Cluster:
     def ssh(self, command, check=True, timeout=60):
         return run(["ssh", "-F", "/dev/null", "-i", self.vm / "id_ed25519", "-o", "BatchMode=yes",
                     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=5",
-                    "-o", "LogLevel=ERROR", "-p", self.ports["ssh"], "adb@127.0.0.1", command],
+                    "-o", "LogLevel=ERROR", "-p", self.ports["ssh"], "perch@127.0.0.1", command],
                    check=check, timeout=timeout)
 
     # -- the VM ---------------------------------------------------------------------------------
@@ -350,11 +350,11 @@ class Cluster:
         pub = (self.vm / "id_ed25519.pub").read_text().strip()
         seed = self.vm / "seed"
         seed.mkdir(exist_ok=True)
-        (seed / "meta-data").write_text("instance-id: adb-apps-e2e\nlocal-hostname: adb-e2e\n")
+        (seed / "meta-data").write_text("instance-id: perch-apps-e2e\nlocal-hostname: perch-e2e\n")
         (seed / "user-data").write_text(f"""#cloud-config
-hostname: adb-e2e
+hostname: perch-e2e
 users:
-  - name: adb
+  - name: perch
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     shell: /bin/bash
     lock_passwd: true
@@ -364,7 +364,7 @@ timezone: UTC
 runcmd:
   - systemctl disable --now snapd.service snapd.socket || true
   - mkdir -p /mnt/payload /opt/k3s /etc/rancher/k3s
-  - mount -o ro /dev/disk/by-label/ADBPAYLOAD /mnt/payload
+  - mount -o ro /dev/disk/by-label/PERCHPAYLOAD /mnt/payload
   - tar -xf /mnt/payload/k3s-bin.tar -C /opt/k3s
   - cp /mnt/payload/config.yaml /mnt/payload/registries.yaml /etc/rancher/k3s/
   - cp /mnt/payload/k3s.service /etc/systemd/system/k3s.service
@@ -376,7 +376,7 @@ runcmd:
         run(["cloud-localds", "-N", seed / "network-config", self.vm / "seed.iso", seed / "user-data", seed / "meta-data"])
         payload = STATE / "payload"
         (payload / "config.yaml").write_text(
-            'write-kubeconfig-mode: "0600"\ntls-san: ["127.0.0.1"]\nnode-name: adb-e2e\n'
+            'write-kubeconfig-mode: "0600"\ntls-san: ["127.0.0.1"]\nnode-name: perch-e2e\n'
             'disable: ["metrics-server", "local-storage"]\n')
         reg = f"{REG_HOST}:{self.ports['registry']}"
         (payload / "registries.yaml").write_text(
@@ -407,7 +407,7 @@ RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 """)
-        run(["genisoimage", "-quiet", "-V", "ADBPAYLOAD", "-R", "-o", self.vm / "payload.iso", payload], timeout=300)
+        run(["genisoimage", "-quiet", "-V", "PERCHPAYLOAD", "-R", "-o", self.vm / "payload.iso", payload], timeout=300)
         run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", self.vm / "base.img",
              self.vm / "disk.qcow2", "20G"])
 
@@ -421,13 +421,13 @@ WantedBy=multi-user.target
              "--group-add", str(kvm_gid), "--user", f"{self.uid}:{self.gid}", "--cap-drop", "ALL",
              "--security-opt", "no-new-privileges", "--memory", "7g", "--memory-swap", "7g", "--pids-limit", "256",
              "-v", f"{vm}:{vm}", "-w", str(vm), "--entrypoint", "qemu-system-x86_64", IMAGES["qemu"],
-             "-name", "adb-apps-e2e", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", str(GUEST_CPUS),
+             "-name", "perch-apps-e2e", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", str(GUEST_CPUS),
              "-m", str(GUEST_MEM_MB), "-nodefaults", "-no-user-config", "-display", "none", "-vga", "none",
              "-serial", f"file:{vm}/serial.log",
              "-drive", f"if=virtio,file={vm}/disk.qcow2,format=qcow2,discard=unmap",
              "-drive", f"if=virtio,file={vm}/seed.iso,format=raw,readonly=on",
              "-drive", f"if=virtio,file={vm}/payload.iso,format=raw,readonly=on",
-             "-netdev", f"user,id=n0,ipv6=off,hostname=adb-e2e,{fwd}",
+             "-netdev", f"user,id=n0,ipv6=off,hostname=perch-e2e,{fwd}",
              "-device", "virtio-net-pci,netdev=n0", "-device", "virtio-rng-pci"])
         self.booted_at = time.monotonic()
 
@@ -510,7 +510,7 @@ WantedBy=multi-user.target
         """The template's two images and the deployer's, in the lab's registry, by digest."""
         context = STATE / "deployer-image"
         context.mkdir()
-        run(["strip", "-o", context / "deployer", self.lab.bin / "agent-devbox-deployer"])
+        run(["strip", "-o", context / "deployer", self.lab.bin / "perch-deployer"])
         # The Dockerfile's build stage is replaced by this checkout's binary: same libc, minutes less.
         run(["docker", "build", "-q", "-t", DEPLOYER_IMAGE, "-f", ROOT / "crates/deployer/Dockerfile",
              "--build-context", f"build={context}", context], timeout=600)
@@ -589,14 +589,14 @@ WantedBy=multi-user.target
         }
 
     def render(self):
-        shutil.copy2(ROOT / "deploy/helm/agent-devbox/ci/apps-traefik-values.yaml", self.chart / "values-ci.yaml")
+        shutil.copy2(ROOT / "deploy/helm/perch/ci/apps-traefik-values.yaml", self.chart / "values-ci.yaml")
         (self.chart / "values-e2e.json").write_text(json.dumps(self.values(), indent=1))
-        chart = ROOT / "deploy/helm/agent-devbox"
+        chart = ROOT / "deploy/helm/perch"
         proc = self.docker_run(
             HELM, "--network", "none", "--user", f"{self.uid}:{self.gid}", "-e", "HELM_CACHE_HOME=/tmp/helm",
             "-e", "HELM_CONFIG_HOME=/tmp/helm", "-e", "HELM_DATA_HOME=/tmp/helm",
             "-v", f"{chart}:/chart:ro", "-v", f"{self.chart}:/work", IMAGES["helm"],
-            "template", "agent-devbox", "/chart", "--namespace", SYSTEM_NS,
+            "template", "perch", "/chart", "--namespace", SYSTEM_NS,
             "-f", "/work/values-ci.yaml", "-f", "/work/values-e2e.json",
             "--kube-version", self.versions["k3s"].split("+")[0],
             "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy",
@@ -619,7 +619,7 @@ WantedBy=multi-user.target
             token = (self.lab.secrets / f"deployer-{target}.token").read_text()
             self.kubectl("apply", "-f", "-", input=json.dumps({
                 "apiVersion": "v1", "kind": "Secret", "stringData": {"token": token},
-                "metadata": {"name": f"agent-devbox-deployer-{target}", "namespace": SYSTEM_NS}}))
+                "metadata": {"name": f"perch-deployer-{target}", "namespace": SYSTEM_NS}}))
         self.kubectl("apply", "-f", "-", input=json.dumps(self.lab_only()))
         self.kubectl("-n", "kube-system", "rollout", "restart", "deploy/coredns")
         gateway = (ROOT / "deploy/gateway/k3s-traefik-config.yaml").read_text()
@@ -679,7 +679,7 @@ WantedBy=multi-user.target
         return [line for line in out.splitlines() if " ERR " in line or "level=error" in line]
 
     def deployer_kubeconfig(self, target):
-        sa = f"agent-devbox-deployer-{target}"
+        sa = f"perch-deployer-{target}"
         token = self.kubectl("-n", SYSTEM_NS, "create", "token", sa, "--duration", "6h").stdout.strip()
         path = self.kube / f"deployer-{target}.kubeconfig"
         path.write_text(json.dumps({
@@ -703,10 +703,10 @@ WantedBy=multi-user.target
             args[args.index(flag) + 1] = str(value)
         env = {"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work), "RUST_LOG": "info",
                "KUBECONFIG": str(self.kube / f"deployer-{target}.kubeconfig"), "NO_PROXY": "127.0.0.1,localhost"}
-        return run([self.lab.bin / "agent-devbox-deployer", *args, "--once"], check=False, timeout=300, env=env, cwd=STATE)
+        return run([self.lab.bin / "perch-deployer", *args, "--once"], check=False, timeout=300, env=env, cwd=STATE)
 
     def start_deployer(self, target):
-        name = f"agent-devbox-deployer-{target}"
+        name = f"perch-deployer-{target}"
         dep = self.kjson("-n", SYSTEM_NS, "get", "deploy", name)
         self.deployer_args[target] = dep["spec"]["template"]["spec"]["containers"][0]["args"]
         self.kubectl("-n", SYSTEM_NS, "scale", "deploy", name, "--replicas=1")
@@ -718,7 +718,7 @@ WantedBy=multi-user.target
         path = self.logs / f"deployer-{target}.log"
         text = path.read_text() if path.exists() else ""
         if target in self.deployers:
-            text += self.kubectl("-n", SYSTEM_NS, "logs", f"deploy/agent-devbox-deployer-{target}", "--tail=-1").stdout
+            text += self.kubectl("-n", SYSTEM_NS, "logs", f"deploy/perch-deployer-{target}", "--tail=-1").stdout
         return text
 
     def deployer_events(self, target):
@@ -729,7 +729,7 @@ WantedBy=multi-user.target
             return
         (self.logs / f"deployer-{target}.log").write_text(self.deployer_log(target))
         self.deployers.discard(target)
-        name = f"agent-devbox-deployer-{target}"
+        name = f"perch-deployer-{target}"
         self.kubectl("-n", SYSTEM_NS, "scale", "deploy", name, "--replicas=0")
         self.kubectl("-n", SYSTEM_NS, "wait", "--for=delete", "pod", "-l",
                      f"app.kubernetes.io/component=deployer-{target}", "--timeout=90s", timeout=100)
@@ -758,11 +758,11 @@ WantedBy=multi-user.target
         """The commands people use, as `user`, in a folder of their computer."""
         home = STATE / "people" / user.split("@")[0]
         home.mkdir(parents=True, exist_ok=True)
-        env = {"HOME": str(home), "PATH": "/usr/bin", "AGENT_DEVBOX_URL": self.lab.url, "AGENT_DEVBOX_DEV_USER": user}
+        env = {"HOME": str(home), "PATH": "/usr/bin", "PERCH_URL": self.lab.url, "PERCH_DEV_USER": user}
         if proxy:
             env["http_proxy"] = proxy
         t0 = time.monotonic()
-        done = run([self.lab.bin / "agent-devbox", *args], check=False, timeout=timeout, env=env, cwd=folder or home)
+        done = run([self.lab.bin / "perch", *args], check=False, timeout=timeout, env=env, cwd=folder or home)
         return done.returncode, done.stdout + done.stderr, time.monotonic() - t0
 
     # -- traffic through Traefik --------------------------------------------------------------
@@ -800,17 +800,17 @@ WantedBy=multi-user.target
         return status, hdrs, cookies, body
 
     def proxy_sign_in(self, user, host, rd="/"):
-        status, hdrs, cookies, body = self.proxy(host, f"/_adb/login?rd={urllib.parse.quote(rd, safe='')}")
+        status, hdrs, cookies, body = self.proxy(host, f"/_perch/login?rd={urllib.parse.quote(rd, safe='')}")
         location = hdrs.get("location", "")
         expect(status == 302 and location.startswith(f"{PORTAL}/gateway/v1/login?"),
-               f"/_adb/login through Traefik answered {status} -> {location!r} {body[:200]!r}")
-        prelogin = next((c for c in cookies if c.startswith("__Host-adb-prelogin=")), None)
-        expect(prelogin, f"/_adb/login through Traefik set no pre-login cookie: {cookies}")
+               f"/_perch/login through Traefik answered {status} -> {location!r} {body[:200]!r}")
+        prelogin = next((c for c in cookies if c.startswith("__Host-perch-prelogin=")), None)
+        expect(prelogin, f"/_perch/login through Traefik set no pre-login cookie: {cookies}")
         st, callback_query, raw = self.lab.portal_login(user, location.split("?", 1)[1])
         expect(st == 302 and callback_query, f"management login as {user} answered {st}: {raw[:200]!r}")
-        status, hdrs, cookies, body = self.proxy(host, f"/_adb/callback?{callback_query}", cookie=prelogin.split(";")[0])
-        session = next((c for c in cookies if c.startswith("__Host-adb-session=")), None)
-        expect(status == 302 and session, f"/_adb/callback through Traefik answered {status} {cookies} {body[:200]!r}")
+        status, hdrs, cookies, body = self.proxy(host, f"/_perch/callback?{callback_query}", cookie=prelogin.split(";")[0])
+        session = next((c for c in cookies if c.startswith("__Host-perch-session=")), None)
+        expect(status == 302 and session, f"/_perch/callback through Traefik answered {status} {cookies} {body[:200]!r}")
         return session.split(";")[0], {"login": location, "callback_status": status, "rd": hdrs.get("location")}
 
     # -- cluster objects ------------------------------------------------------------------------
@@ -981,7 +981,7 @@ def p1_preview(c, cl):
     heading = re.search(r'title="([^"]+)"', page.read_text()).group(1)
     edit(page, f'title="{heading}"', 'title="Seen on K3s 0"')
     text, took = pushed(cl, folder, "First")
-    expect(GOOD_CHECKS in text and (folder / ".adb/screenshot.png").stat().st_size > 5000, f"first push: {text}")
+    expect(GOOD_CHECKS in text and (folder / ".perch/screenshot.png").stat().st_size > 5000, f"first push: {text}")
     url = re.search(r"preview: (https://\S+)", text).group(1)
     host = urllib.parse.urlsplit(url).hostname
     c.note(f"first push, which also starts the pod: {took:.1f}s with all checks; {url}")
@@ -1001,7 +1001,7 @@ def p1_preview(c, cl):
     edit(page, "title={4 as string}", 'title="Seen on K3s 5"')
     pushed(cl, folder, "Repaired")
     c.note(f"a type error comes back with its file and line in {took:.1f}s, exit {code}")
-    PREVIEW.update(folder=folder, page=page, url=url, host=host, app=json.loads((folder / ".adb/app.json").read_text()))
+    PREVIEW.update(folder=folder, page=page, url=url, host=host, app=json.loads((folder / ".perch/app.json").read_text()))
 
 
 def preview_pod(cl):
@@ -1020,8 +1020,8 @@ def p2_preview_pod(c, cl):
     c.note(f"pod {name}: env {sorted(env)}; volumes {vols}; {csc}")
     expect(spec.get("automountServiceAccountToken") is False and csc.get("readOnlyRootFilesystem") is True
            and csc.get("runAsNonRoot") is True and set(vols) <= {"emptyDir"}, "the preview pod is not locked down")
-    expect(re.fullmatch(r"[0-9a-f]{64}", env.get("ADB_PREVIEW_TOKEN_SHA256") or "") and not any(
-        "TOKEN" in k and k != "ADB_PREVIEW_TOKEN_SHA256" for k in env), "the pod holds more than the token's hash")
+    expect(re.fullmatch(r"[0-9a-f]{64}", env.get("PERCH_PREVIEW_TOKEN_SHA256") or "") and not any(
+        "TOKEN" in k and k != "PERCH_PREVIEW_TOKEN_SHA256" for k in env), "the pod holds more than the token's hash")
     targets = [["api", HOST_FROM_GUEST, cl.lab.port], ["registry", HOST_FROM_GUEST, cl.ports["registry"]],
                ["kube-api", "10.43.0.1", 443], ["node", GUEST_IP, 6443], ["public", "1.1.1.1", 443]]
     out = cl.kubectl("-n", APP_NS["dev"], "exec", name, "--", "python3", "-c", CONTAINMENT_PROBE, json.dumps(targets), timeout=90)
@@ -1051,7 +1051,7 @@ def p3_two_computers(c, cl):
         both = list(pool.map(lambda f: (f, cl.builder(BOB, f, "push", "-m", "At once")), (laptop, other)))
     won = [f for f, (code, _, _) in both if code == 0]
     lost = [(f, text) for f, (code, text, _) in both if code != 0]
-    expect(len(won) == 1 and len(lost) == 1 and "agent-devbox pull" in lost[0][1], f"two pushes at once: {both}")
+    expect(len(won) == 1 and len(lost) == 1 and "perch pull" in lost[0][1], f"two pushes at once: {both}")
     folder = lost[0][0]
     code, text, _ = cl.builder(BOB, folder, "pull")
     expect(code == 0, f"pull after the refusal exited {code}: {text}")
@@ -1240,10 +1240,10 @@ def c2_gateway(c, cl):
     host = f"{SLUG}.{PROD_DOMAIN}"
     status, hdrs, cookies, _ = cl.proxy(host, "/")
     c.note(f"GET https://{host}/ with no session: {status} -> {hdrs.get('location')}; Set-Cookie {cookies}")
-    expect(status == 302 and hdrs.get("location") == f"https://{host}/_adb/login?rd=%2F" and not cookies,
-           "no session did not redirect to the app origin's /_adb/login")
+    expect(status == 302 and hdrs.get("location") == f"https://{host}/_perch/login?rd=%2F" and not cookies,
+           "no session did not redirect to the app origin's /_perch/login")
     session, info = cl.proxy_sign_in(BOB, host)
-    c.note(f"sign-in through Traefik: /_adb/login 302 -> {info['login'].split('?')[0]}; callback {info['callback_status']} "
+    c.note(f"sign-in through Traefik: /_perch/login 302 -> {info['login'].split('?')[0]}; callback {info['callback_status']} "
            f"-> {info['rd']}; session cookie set")
     S["bob_prod"] = session
     status, hdrs, cookies, body = cl.proxy(host, "/", cookie=session)
@@ -1254,32 +1254,32 @@ def c2_gateway(c, cl):
     expect(st_api == 200 and isinstance(json.loads(b_api), list), "the app API did not load")
     st, _, _, b = cl.proxy(host, "/api/e2e-headers", cookie=f"{session}; theme=dark")
     seen = json.loads(b) if st == 200 else {}
-    c.note(f"the app saw: X-Adb-User {seen.get('x_adb_user')!r}, Cookie {seen.get('cookie')!r}, header names {seen.get('names')}")
-    expect(st == 200 and seen.get("x_adb_user") == BOB and seen.get("cookie") is None
-           and "cookie" not in seen.get("names", []), "the app did not see X-Adb-User without Cookie")
-    expect(not {"x-adb-gateway-secret", "x_adb_gateway_secret"} & set(seen.get("names", [])),
+    c.note(f"the app saw: X-Perch-User {seen.get('x_perch_user')!r}, Cookie {seen.get('cookie')!r}, header names {seen.get('names')}")
+    expect(st == 200 and seen.get("x_perch_user") == BOB and seen.get("cookie") is None
+           and "cookie" not in seen.get("names", []), "the app did not see X-Perch-User without Cookie")
+    expect(not {"x-perch-gateway-secret", "x_perch_gateway_secret"} & set(seen.get("names", [])),
            "the gateway secret reached the app")
-    spoof = {"X-Adb-User": "mallory@contoso.com", "X_Adb_User": "mallory@contoso.com"}
+    spoof = {"X-Perch-User": "mallory@contoso.com", "X_Perch_User": "mallory@contoso.com"}
     st, _, _, b = cl.proxy(host, "/api/e2e-headers", cookie=session, headers=spoof)
     seen = json.loads(b) if st == 200 else {}
     st_anon, h_anon, _, _ = cl.proxy(host, "/api/e2e-headers", headers=spoof)
-    forged = "__Host-adb-session=" + base64.urlsafe_b64encode(secrets.token_bytes(48)).decode().rstrip("=")
+    forged = "__Host-perch-session=" + base64.urlsafe_b64encode(secrets.token_bytes(48)).decode().rstrip("=")
     st_forged, h_forged, _, _ = cl.proxy(host, "/api/e2e-headers", cookie=forged)
     dev_host = urllib.parse.urlsplit(S["r1"]["dev"]["url"]).hostname
     st_other, _, _, _ = cl.proxy(dev_host, "/api/e2e-headers", cookie=session)
-    c.note(f"client X-Adb-User/X_Adb_User with Bob's session: {st}, app saw {seen.get('x_adb_user')!r}, "
-           f"alias header reached app {'x_adb_user' in seen.get('names', [])}; same headers without a session: {st_anon} -> "
+    c.note(f"client X-Perch-User/X_Perch_User with Bob's session: {st}, app saw {seen.get('x_perch_user')!r}, "
+           f"alias header reached app {'x_perch_user' in seen.get('names', [])}; same headers without a session: {st_anon} -> "
            f"{h_anon.get('location', '')[:60]}; forged session cookie: {st_forged} -> {h_forged.get('location', '')[:60]}; "
            f"Bob's prod session on the dev review host: {st_other}")
-    expect(st == 200 and seen.get("x_adb_user") == BOB and "x_adb_user" not in seen.get("names", []),
-           "a client-supplied X-Adb-User got through")
+    expect(st == 200 and seen.get("x_perch_user") == BOB and "x_perch_user" not in seen.get("names", []),
+           "a client-supplied X-Perch-User got through")
     expect(st_anon == 302 and st_forged == 302 and st_other in (302, 401, 403), "a forged or foreign session got through")
     status, hdrs, cookies, _ = cl.proxy(host, "/api/milestones", cookie=session)
     c.note(f"Set-Cookie on app responses: {cookies or 'none'}. The starter has no route that sets a cookie, so the "
-           f"adb-app-headers Set-Cookie removal is configured but not exercised")
+           f"perch-app-headers Set-Cookie removal is configured but not exercised")
     S["set_cookie_note"] = "not exercised: the starter sets no cookie"
 
-    # A WebSocket handshake is not upgraded: adb-app-headers deletes Upgrade.
+    # A WebSocket handshake is not upgraded: perch-app-headers deletes Upgrade.
     upgrade = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
                "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode()}
     st_up, _, _, b_up = cl.proxy(host, "/api/e2e-headers", cookie=session, headers=upgrade)
@@ -1296,21 +1296,21 @@ def c2_gateway(c, cl):
     c.note(f"Traefik error lines so far: {len(errors)} {[e[-200:] for e in errors[:3]]}")
 
     # Fail closed: without the secret Middleware Traefik stops serving the app routes.
-    cl.kubectl("-n", APP_NS["prod"], "delete", "middlewares.traefik.io", "adb-gateway-secret")
+    cl.kubectl("-n", APP_NS["prod"], "delete", "middlewares.traefik.io", "perch-gateway-secret")
     t0 = time.monotonic()
 
     def refused():
         st = cl.proxy(host, "/api/teams", cookie=session)[0]
         return st if st != 200 else None
 
-    missing = E.wait_until(refused, 60, "Traefik to stop serving the app without adb-gateway-secret", interval=1)
+    missing = E.wait_until(refused, 60, "Traefik to stop serving the app without perch-gateway-secret", interval=1)
     t_missing = time.monotonic() - t0
     cl.apply_secret_middleware(APP_NS["prod"])
     t1 = time.monotonic()
     E.wait_until(lambda: cl.proxy(host, "/api/teams", cookie=session)[0] == 200, 60, "the app back with the Middleware",
                  interval=1)
-    after = [e for e in cl.traefik_log() if "adb-gateway-secret" in e]
-    c.note(f"Middleware adb-gateway-secret deleted in {APP_NS['prod']}: the app answered {missing} after "
+    after = [e for e in cl.traefik_log() if "perch-gateway-secret" in e]
+    c.note(f"Middleware perch-gateway-secret deleted in {APP_NS['prod']}: the app answered {missing} after "
            f"{t_missing:.1f}s; re-created: 200 again after {time.monotonic() - t1:.1f}s; Traefik logged "
            f"{after[-1][-160:] if after else 'nothing about it'}")
     expect(missing in (404, 403, 500, 503), f"without the secret Middleware Traefik answered {missing}")
@@ -1369,7 +1369,7 @@ def c5_revocation(c, cl):
     lab.decide_all(change["pending"])
     session, _ = cl.proxy_sign_in(CAROL, host)
     st, _, _, b = cl.proxy(host, "/api/e2e-headers", cookie=session)
-    expect(st == 200 and json.loads(b).get("x_adb_user") == CAROL, f"Carol could not view after the grant: {st}")
+    expect(st == 200 and json.loads(b).get("x_perch_user") == CAROL, f"Carol could not view after the grant: {st}")
     lab.access(SLUG, remove=[CAROL])
     t0 = time.monotonic()
     statuses = []
@@ -1380,7 +1380,7 @@ def c5_revocation(c, cl):
             break
         time.sleep(0.25)
     elapsed = time.monotonic() - t0
-    c.note(f"Carol signed in through Traefik and viewed (X-Adb-User {CAROL}); after `access revoke` returned, the next "
+    c.note(f"Carol signed in through Traefik and viewed (X-Perch-User {CAROL}); after `access revoke` returned, the next "
            f"request answered {statuses[-1]} after {elapsed:.2f}s ({len(statuses)} requests: {statuses[:6]})")
     expect(statuses[-1] == 403 and elapsed < 60, "revocation did not deny within 60 s")
 
@@ -1478,9 +1478,9 @@ def c4d_empty_database(c, cl):
     for t in list(cl.deployers):
         cl.stop_deployer(t)
     lab.stop_server()
-    lab.psql("drop database if exists adb_empty")
-    lab.psql("create database adb_empty")
-    lab.db = "adb_empty"
+    lab.psql("drop database if exists perch_empty")
+    lab.psql("create database perch_empty")
+    lab.db = "perch_empty"
     lab.start_server()
     apps = lab.cli_ok(DANA, "admin", "apps")["apps"]
     runs = {}
@@ -1494,9 +1494,9 @@ def c4d_empty_database(c, cl):
         after = {t: cl.managed(t) for t in APP_NS}
     finally:
         lab.stop_server()
-        lab.db = "adb"
+        lab.db = "perch"
         lab.start_server()
-        lab.psql("drop database if exists adb_empty")
+        lab.psql("drop database if exists perch_empty")
         for t in APP_NS:
             cl.start_deployer(t)
     c.note(f"API on an empty database lists {len(apps)} apps; deployer --once runs (exit, delete lines): {runs}")
@@ -1534,7 +1534,7 @@ def c6_admission(c, cl):
     env_from["metadata"]["name"] = "e2e-adm-envfrom"
     env_from["spec"]["template"]["spec"]["containers"][0]["envFrom"] = [{"secretRef": {"name": "apps-dev-wildcard-tls"}}]
     ing_real = cl.kjson("-n", ns, "get", "ingress", "-l", MANAGED)["items"]
-    app_ing = next(i for i in ing_real if not i["metadata"]["name"].endswith("-adb"))
+    app_ing = next(i for i in ing_real if not i["metadata"]["name"].endswith("-perch"))
     other_host = clean(app_ing, "e2e-adm-host")
     other_host["spec"]["rules"][0]["host"] = "e2e-adm.evil.contoso.test"
     if other_host["spec"].get("tls"):
@@ -1546,7 +1546,7 @@ def c6_admission(c, cl):
                                           if "traefik" not in k}
     # One annotation more could turn forward auth off or add a route, on either kind of Ingress.
     extra = []
-    for ing in (app_ing, next(i for i in ing_real if i["metadata"]["name"].endswith("-adb"))):
+    for ing in (app_ing, next(i for i in ing_real if i["metadata"]["name"].endswith("-perch"))):
         copy = clean(ing, f"e2e-adm-extra-{len(extra)}")
         copy["spec"]["rules"][0]["host"] = f"{copy['metadata']['name']}.{DEV_DOMAIN}"
         copy["spec"].pop("tls", None)
@@ -1558,7 +1558,7 @@ def c6_admission(c, cl):
     cases = [("Deployment mounting a Secret", secret_vol), ("Deployment with envFrom", env_from),
              ("Ingress for a host outside the apps domain", other_host),
              ("Ingress for an app route without the forward-auth annotations", no_auth),
-             ("app Ingress with a foreign annotation", extra[0]), ("/_adb/ Ingress with a foreign annotation", extra[1])]
+             ("app Ingress with a foreign annotation", extra[0]), ("/_perch/ Ingress with a foreign annotation", extra[1])]
     for label, obj in cases:
         out = cl.kubectl("create", "-f", "-", kubeconfig=kc, check=False, input=json.dumps(obj))
         msg = (out.stderr or out.stdout).strip().splitlines()[-1] if (out.stderr or out.stdout).strip() else ""
@@ -1587,8 +1587,8 @@ def c6_admission(c, cl):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--dev-image", default="adb-apps-dashboard-dev:test")
-    parser.add_argument("--runtime-image", default="adb-apps-dashboard-runtime:test")
+    parser.add_argument("--dev-image", default="perch-apps-dashboard-dev:test")
+    parser.add_argument("--runtime-image", default="perch-apps-dashboard-runtime:test")
     parser.add_argument("--skip-build", action="store_true", help="use the binaries that are there")
     parser.add_argument("--keep", action="store_true", help="leave target-scratch/apps-e2e-vm for inspection")
     opts = parser.parse_args()

@@ -1,6 +1,6 @@
 {{- /*
 Gateway objects in each app namespace. The deployer attaches them to every app Ingress
-through the annotations in agent-devbox.apps.ingressAnnotations; the /_adb/ Ingress gets
+through the annotations in perch.apps.ingressAnnotations; the /_perch/ Ingress gets
 none of them. The gateway secret is never rendered here: see deploy/gateway/.
 */ -}}
 {{- if .Values.apps.enabled }}
@@ -11,30 +11,30 @@ none of them. The gateway secret is never rendered here: see deploy/gateway/.
 # Asks the API about every request. Only Cookie and the gateway secret are copied to the
 # authz request; Traefik adds X-Forwarded-Method, -Proto, -Host, -Uri and -For itself
 # (trustForwardHeader false: from the request it received, never from the client).
-# On 200 the browser's Cookie and X-Adb-User are deleted and replaced by the API's.
+# On 200 the browser's Cookie and X-Perch-User are deleted and replaced by the API's.
 # Any other status is returned to the browser as the API sent it (302 to sign-in, 403).
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
-  name: adb-forward-auth
+  name: perch-forward-auth
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps-gateway
 spec:
   forwardAuth:
-    address: {{ include "agent-devbox.apps.authzUrl" $ | quote }}
+    address: {{ include "perch.apps.authzUrl" $ | quote }}
     trustForwardHeader: false
     # Service-Worker lets the API refuse service worker scripts (it answers 403).
     authRequestHeaders:
       - Cookie
       - Service-Worker
-      - X-Adb-Gateway-Secret
-    # Traefik deletes X-Adb-User from the request, then copies the API's value. Cookie is
+      - X-Perch-Gateway-Secret
+    # Traefik deletes X-Perch-User from the request, then copies the API's value. Cookie is
     # not listed: an empty value would reach the app as an empty Cookie header, so
-    # adb-app-headers deletes it instead.
+    # perch-app-headers deletes it instead.
     authResponseHeaders:
-      - X-Adb-User
+      - X-Perch-User
 ---
 # After authorization: the app never sees a cookie, the gateway secret, an aliased
 # identity header or a protocol upgrade (WebSockets are not bounded by the router write
@@ -42,18 +42,18 @@ spec:
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
-  name: adb-app-headers
+  name: perch-app-headers
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: apps-gateway
 spec:
   headers:
     customRequestHeaders:
       Cookie: ""
-      X-Adb-Gateway-Secret: ""
-      X_Adb_Gateway_Secret: ""
-      X_Adb_User: ""
+      X-Perch-Gateway-Secret: ""
+      X_Perch_Gateway_Secret: ""
+      X_Perch_User: ""
       Upgrade: ""
     customResponseHeaders:
       Set-Cookie: ""

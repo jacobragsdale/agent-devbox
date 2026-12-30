@@ -3,17 +3,17 @@
 //! Only an app's owner can see or act on it here; anyone else gets `not_found`, so app IDs
 //! and slugs do not leak.
 
-use agent_devbox_protocol::{
-    app_routes, is_valid_app_slug, AppCreateRequest, AppCreateResponse, AppHistoryResponse,
-    AppListResponse, AppRestoreRequest, AppRestoreResponse, AppState, AppStatus, CheckpointView,
-    SaveRequest, SaveResponse, SourceFile, SourceSnapshot, DRAFT_BRANCH, MAX_APP_SLUG_LEN,
-};
-use agent_devbox_source::{CommitSpec, ProvisionRepo, RefAdvance, Signature, TreeSource};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use perch_protocol::{
+    app_routes, is_valid_app_slug, AppCreateRequest, AppCreateResponse, AppHistoryResponse,
+    AppListResponse, AppRestoreRequest, AppRestoreResponse, AppState, AppStatus, CheckpointView,
+    SaveRequest, SaveResponse, SourceFile, SourceSnapshot, DRAFT_BRANCH, MAX_APP_SLUG_LEN,
+};
+use perch_source::{CommitSpec, ProvisionRepo, RefAdvance, Signature, TreeSource};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -210,7 +210,7 @@ pub async fn create_app(
     }
     if state.templates.is_empty() {
         return Err(ApiError::new(
-            agent_devbox_protocol::ErrorCode::SetupRequired,
+            perch_protocol::ErrorCode::SetupRequired,
             state
                 .templates
                 .problem()
@@ -319,7 +319,7 @@ async fn resume_create(
         .get(&input.template, &input.template_version)
         .ok_or_else(|| {
             ApiError::new(
-                agent_devbox_protocol::ErrorCode::SetupRequired,
+                perch_protocol::ErrorCode::SetupRequired,
                 format!(
                     "template `{}` version `{}` is no longer installed",
                     input.template, input.template_version
@@ -339,7 +339,7 @@ async fn resume_create(
         .map_err(source_err)?;
     let stamped = repo
         .properties
-        .get(agent_devbox_protocol::stamps::REPO_APP_ID)
+        .get(perch_protocol::stamps::REPO_APP_ID)
         .map(String::as_str);
     if !repo.private || repo.actions_enabled || stamped != Some(input.app_id.as_str()) {
         // Left pending: once the repository is fixed, a retry continues from here.
@@ -583,10 +583,7 @@ fn source_file(path: String, executable: bool, content: &[u8]) -> SourceFile {
 }
 
 /// A saved tree as the wire carries it, whole.
-pub(crate) fn snapshot(
-    commit: String,
-    files: Vec<agent_devbox_source::CommitFile>,
-) -> SourceSnapshot {
+pub(crate) fn snapshot(commit: String, files: Vec<perch_source::CommitFile>) -> SourceSnapshot {
     SourceSnapshot {
         commit,
         tree_digest: digest_of_files(&files),

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use agent_devbox_protocol::ErrorCode;
+use perch_protocol::ErrorCode;
 use url::Url;
 
 use crate::error::{CliError, CliResult};
@@ -8,7 +8,7 @@ use crate::error::{CliError, CliResult};
 /// How requests authenticate to the control plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthMode {
-    /// Development servers only: `AGENT_DEVBOX_DEV_USER` and `AGENT_DEVBOX_DEV_GROUPS`.
+    /// Development servers only: `PERCH_DEV_USER` and `PERCH_DEV_GROUPS`.
     DevHeader {
         user: String,
         groups: Option<String>,
@@ -19,10 +19,10 @@ pub enum AuthMode {
 
 impl AuthMode {
     pub fn from_env() -> Self {
-        match first_env(&["AGENT_DEVBOX_DEV_USER"]) {
+        match first_env(&["PERCH_DEV_USER"]) {
             Some(user) => Self::DevHeader {
                 user,
-                groups: first_env(&["AGENT_DEVBOX_DEV_GROUPS"]),
+                groups: first_env(&["PERCH_DEV_GROUPS"]),
             },
             None => Self::Negotiate,
         }
@@ -36,9 +36,9 @@ impl AuthMode {
     }
 }
 
-/// Resolves the CLI state directory. Honors `AGENT_DEVBOX_STATE_DIR` for isolated tests.
+/// Resolves the CLI state directory. Honors `PERCH_STATE_DIR` for isolated tests.
 pub fn resolve_state_dir() -> CliResult<PathBuf> {
-    if let Ok(override_dir) = std::env::var("AGENT_DEVBOX_STATE_DIR") {
+    if let Ok(override_dir) = std::env::var("PERCH_STATE_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
@@ -48,10 +48,10 @@ pub fn resolve_state_dir() -> CliResult<PathBuf> {
         CliError::with_hint(
             ErrorCode::SetupRequired,
             "unable to determine platform local data directory",
-            "Set AGENT_DEVBOX_STATE_DIR to a writable directory.",
+            "Set PERCH_STATE_DIR to a writable directory.",
         )
     })?;
-    Ok(base.join("agent-devbox"))
+    Ok(base.join("perch"))
 }
 
 pub fn spill_dir(state_dir: &Path) -> PathBuf {
@@ -64,7 +64,7 @@ pub fn parse_base_url(raw: &str) -> CliResult<Url> {
         CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid control-plane URL `{raw}`: {e}"),
-            "Pass --url https://devbox.contoso.internal or set AGENT_DEVBOX_URL.",
+            "Pass --url https://perch.contoso.internal or set PERCH_URL.",
         )
     })?;
     match url.scheme() {
@@ -154,7 +154,7 @@ pub fn parse_env_id(id: &str) -> CliResult<(&str, &str)> {
             "Leave out --env: `create` says which ones there are when it needs to know.",
         )
     })?;
-    if !agent_devbox_protocol::is_valid_slug(sbu) || !agent_devbox_protocol::is_valid_slug(name) {
+    if !perch_protocol::is_valid_slug(sbu) || !perch_protocol::is_valid_slug(name) {
         return Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("invalid environment id `{id}` (components must be lowercase slugs)"),

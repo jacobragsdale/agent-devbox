@@ -7,18 +7,18 @@
 //! or status completes. `draft` only ever moves by compare-and-swap from the recorded
 //! parent: a different head is `save_parent_mismatch` and nothing moves.
 
-use agent_devbox_protocol::{
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use perch_protocol::{
     is_at_or_below, reasons, tree_digest, AppRestoreRequest, AppRestoreResponse, FrozenFile,
     RejectedFile, SaveRequest, SaveResponse, SaveStatus, SourceFile, DEPENDENCY_FILES,
     DRAFT_BRANCH,
 };
-use agent_devbox_source::validate::sha256_hex;
-use agent_devbox_source::{
+use perch_source::validate::sha256_hex;
+use perch_source::{
     validate_save, CommitFile, CommitSpec, RefAdvance, SavePolicy, SaveVerdict, Signature,
     TreeSource,
 };
-use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -56,14 +56,14 @@ pub fn no_failpoint(_: SaveStep) -> bool {
     false
 }
 
-/// The lab crash drill: with `--dev-auth` and `ADB_FAILPOINT=save_after_ref_advance`, the
+/// The lab crash drill: with `--dev-auth` and `PERCH_FAILPOINT=save_after_ref_advance`, the
 /// process exits with code 86 right after a save moved `draft`.
 pub fn process_failpoint(state: &ApiState) -> impl Fn(SaveStep) -> bool + Send + Sync {
     let armed = state.dev_auth
-        && std::env::var("ADB_FAILPOINT").is_ok_and(|v| v == "save_after_ref_advance");
+        && std::env::var("PERCH_FAILPOINT").is_ok_and(|v| v == "save_after_ref_advance");
     move |step| {
         if armed && step == SaveStep::RefAdvanced {
-            tracing::error!("ADB_FAILPOINT=save_after_ref_advance: exiting after draft moved");
+            tracing::error!("PERCH_FAILPOINT=save_after_ref_advance: exiting after draft moved");
             std::process::exit(86);
         }
         false
@@ -353,7 +353,7 @@ fn refused(reason: &'static str, message: String, files: Vec<RejectedFile>) -> A
 
 /// `details.reason` when an app's template is not installed here and no frozen list was
 /// recorded for it (an app rediscovered after a restore). Not in the protocol's `reasons`.
-pub const TEMPLATE_UNKNOWN_REASON: &str = agent_devbox_protocol::reasons::TEMPLATE_UNKNOWN;
+pub const TEMPLATE_UNKNOWN_REASON: &str = perch_protocol::reasons::TEMPLATE_UNKNOWN;
 
 /// Without the template or a recorded frozen list nobody can tell which files are frozen,
 /// so a save could change them unnoticed.
@@ -857,7 +857,7 @@ pub async fn restore_app_with_message(
                     "version `{}` is not in the saved history of `{}`",
                     req.commit, app.slug
                 ))
-                .with_hint("`agent-devbox history` lists the versions."));
+                .with_hint("`perch history` lists the versions."));
             };
             let files = read_commit_files(state, app.repo_id, &commit).await?;
             let digest = digest_of_files(&files);

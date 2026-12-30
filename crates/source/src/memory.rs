@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use agent_devbox_protocol::stamps;
 use async_trait::async_trait;
+use perch_protocol::stamps;
 use sha1::{Digest, Sha1};
 
 use crate::host::*;

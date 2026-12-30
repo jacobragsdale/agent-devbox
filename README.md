@@ -1,4 +1,4 @@
-# agent-devbox
+# perch
 
 A small platform that lets people who are not developers use their own AI agent to build, share and publish small internal web apps. A builder's agent edits ordinary files on the builder's computer. The service keeps the source in Git, builds it, serves it for review and publishes it once a person confirms in a browser.
 
@@ -11,7 +11,7 @@ A small platform that lets people who are not developers use their own AI agent 
 ```text
 Builder's agent ── files in a local folder
       │
-agent-devbox CLI ──HTTPS──► API and portal ──► PostgreSQL
+perch CLI ──HTTPS──► API and portal ──► PostgreSQL
                                │    ▲
                    source host │    │ asks what to run, reports what runs
                     (GitHub)   ▼    │
@@ -31,10 +31,10 @@ Viewer ──► Traefik ──► app pod ◄───────────�
 
 ```text
 crates/protocol/   Shared wire types, the envs.toml schema, exit codes, redaction
-crates/cli/        `agent-devbox`, the command line for Windows and Linux
-crates/server/     `agent-devbox-server`: API, portal and the gateway's access check
+crates/cli/        `perch`, the command line for Windows and Linux
+crates/server/     `perch-server`: API, portal and the gateway's access check
 crates/source/     Source hosts: GitHub, local Git for the lab, memory for tests
-crates/deployer/   `agent-devbox-deployer`, one per target
+crates/deployer/   `perch-deployer`, one per target
 templates/         App starters (`dashboard/`: Basis UI and FastAPI, frozen dependencies)
 examples/          `apps-dashboard/`: the image that previews and checks an app made from the starter
 pipeline/          The release recipe and the lab's local build
@@ -48,14 +48,14 @@ scripts/           Checks (see below)
 ## Commands
 
 ```text
-agent-devbox create "<name>" --purpose "<one sentence>"
-agent-devbox list | pull <app>        what is there, and its files into a folder
-agent-devbox push -m "<what changed>" save, run, check and photograph it
-agent-devbox status | history | restore <version>
-agent-devbox share | unshare <email>... | viewers
-agent-devbox publish | rollback
-agent-devbox doctor | whoami
-agent-devbox admin apps | pause | resume | reconcile
+perch create "<name>" --purpose "<one sentence>"
+perch list | pull <app>        what is there, and its files into a folder
+perch push -m "<what changed>" save, run, check and photograph it
+perch status | history | restore <version>
+perch share | unshare <email>... | viewers
+perch publish | rollback
+perch doctor | whoami
+perch admin apps | pause | resume | reconcile
 ```
 
 Every command takes `--json` and prints `{ "ok": true, "data": ... }` or `{ "ok": false, "error": { "code", "message", "hint", "details" } }`. No command confirms anything: a new viewer, a publish and a rollback wait for a person on the portal page.

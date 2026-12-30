@@ -11,13 +11,13 @@
 #   -o jsonpath='{.spec.template.spec.containers[0].image}'
 #
 # What each setting is for:
-# - allowExternalNameServices: the /_adb/ Ingress routes to the adb-api Service in each app
+# - allowExternalNameServices: the /_perch/ Ingress routes to the perch-api Service in each app
 #   namespace, an ExternalName for the API Service (apps.authService.type). This allows any
 #   Ingress in the cluster to target an ExternalName Service. Leave it out and use
 #   apps.authService.type=EndpointSlice if that is not acceptable.
-# - aliasHeadersStrategy=delete on websecure: drops request headers such as X_Adb_User
-#   whose names alias X-Adb-User for backends that normalise header names (WSGI, CGI).
-#   ForwardAuth replaces only the canonical X-Adb-User.
+# - aliasHeadersStrategy=delete on websecure: drops request headers such as X_Perch_User
+#   whose names alias X-Perch-User for backends that normalise header names (WSGI, CGI).
+#   ForwardAuth replaces only the canonical X-Perch-User.
 # - The 60-second response cut is NOT set here. Traefik v3.8 has a per-router write
 #   timeout, and the chart puts it on app routers only
 #   (traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout=60s,

@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 /// PORT: Replace with the deployed corporate control-plane URL.
-pub const DEFAULT_SERVER_URL: &str = "https://devbox.contoso.internal";
+pub const DEFAULT_SERVER_URL: &str = "https://perch.contoso.internal";
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "agent-devbox",
+    name = "perch",
     version,
     about = "Create, share, publish and roll back small internal web apps"
 )]
@@ -20,7 +20,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        env = "AGENT_DEVBOX_URL",
+        env = "PERCH_URL",
         default_value = DEFAULT_SERVER_URL
     )]
     pub url: String,

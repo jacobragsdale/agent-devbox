@@ -118,7 +118,7 @@ pub fn add_layer(
     // An uncompressed layer has one digest for both.
     diff_ids.push(json!(format!("sha256:{layer_digest}")));
     if let Some(history) = config["history"].as_array_mut() {
-        history.push(json!({"created": created, "created_by": "agent-devbox-deployer: app"}));
+        history.push(json!({"created": created, "created_by": "perch-deployer: app"}));
     }
     config["created"] = json!(created);
     for (key, value) in labels {
@@ -243,7 +243,7 @@ pub(crate) mod tests {
             ]
         );
         let out = dir.path().join("image.tar");
-        let labels = BTreeMap::from([("io.agent-devbox.app-id".to_string(), "a1".to_string())]);
+        let labels = BTreeMap::from([("io.perch.app-id".to_string(), "a1".to_string())]);
         add_layer(&base, &layer, &labels, "2026-01-01T00:00:00Z", &out).unwrap();
 
         let image = unpack(&std::fs::read(&out).unwrap());
@@ -263,7 +263,7 @@ pub(crate) mod tests {
         assert_eq!(config["rootfs"]["diff_ids"][1], layers[1]["digest"]);
         assert_eq!(config["config"]["User"], "10001:10001");
         assert_eq!(config["config"]["Labels"]["kept"], "yes");
-        assert_eq!(config["config"]["Labels"]["io.agent-devbox.app-id"], "a1");
+        assert_eq!(config["config"]["Labels"]["io.perch.app-id"], "a1");
     }
 
     #[test]

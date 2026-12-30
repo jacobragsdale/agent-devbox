@@ -1,11 +1,11 @@
-# Default values for agent-devbox.
+# Default values for perch.
 # PORT: Replace all contoso / placeholder values with real corporate AKS/ACR/Key Vault/network values.
 
-namespace: adb-system
+namespace: perch-system
 
 image:
   # PORT: Replace with real internal ACR repository and pinned @sha256 digest
-  repository: contoso.azurecr.io/agent-devbox/server
+  repository: contoso.azurecr.io/perch/server
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 
@@ -19,17 +19,17 @@ api:
   # the apps pilot runs 1 replica; with more the bound holds per replica.
   replicas: 2
   port: 8080
-  serviceAccountName: agent-devbox-api
+  serviceAccountName: perch-api
   # PORT: Point to the real catalog ConfigMap or baked-in path
-  catalogPath: /etc/agent-devbox/envs.toml
-  catalogConfigMap: agent-devbox-catalog
-  # PORT: directory settings as ADB_LDAP_* / ADB_ENTRA_* keys. Keep
+  catalogPath: /etc/perch/envs.toml
+  catalogConfigMap: perch-catalog
+  # PORT: directory settings as PERCH_LDAP_* / PERCH_ENTRA_* keys. Keep
   # the keytab and krb5.conf in a mounted Secret, never in values.
   directoryEnvSecret: ""
   kerberosSecret: ""
-  # Secret holding ADB_DATABASE_URL and ADB_JWT_SECRET.
+  # Secret holding PERCH_DATABASE_URL and PERCH_JWT_SECRET.
   # PORT: Sync from Azure Key Vault via External Secrets Operator or CSI Secrets Store Driver.
-  existingSecret: agent-devbox-api-secrets
+  existingSecret: perch-api-secrets
   resources:
     requests:
       cpu: 250m
@@ -44,8 +44,8 @@ ingress:
   enabled: true
   # PORT: Match cluster ingress class (e.g. nginx, azure-application-gateway, cilium)
   className: nginx
-  apiHost: api.agent-devbox.contoso.internal
-  tlsSecretName: agent-devbox-tls
+  apiHost: api.perch.contoso.internal
+  tlsSecretName: perch-tls
   # Annotations tuned for large Kerberos Negotiate headers.
   # PORT: Adjust annotations if using a non-nginx ingress controller.
   apiAnnotations:
@@ -88,13 +88,13 @@ apps:
     # Public base URL of the management site. Empty means https://<managementHost>.
     portalUrl: ""
     # Where the server image ships templates/. PORT: must match the server Dockerfile.
-    templatesDir: /opt/agent-devbox/templates
+    templatesDir: /opt/perch/templates
     # memory (tests, demos), local (home lab: bare repositories and a build command) or
     # github (work).
     source: memory
     sourceLocal:
       # Directory of bare repositories and build state.
-      dir: /var/lib/agent-devbox/source
+      dir: /var/lib/perch/source
       # Program started for each dispatched build. Empty: builds wait for an external builder.
       buildCommand: ""
       # PersistentVolumeClaim mounted at dir. Empty: dir must exist in the image (it will not).
@@ -122,7 +122,7 @@ apps:
     audienceDirectory: ad
     # Existing Secret with the API's app credentials, mounted read-only at /run/secrets/apps.
     # Readable by the API only. Set a key name to "" to leave that file and its flag out.
-    existingSecret: agent-devbox-apps-api
+    existingSecret: perch-apps-api
     secretKeys:
       # GitHub App private keys (PEM). Used only with source: github.
       githubProvisioningKey: github-provisioning-key.pem
@@ -130,7 +130,7 @@ apps:
       # Bearer tokens the dev and prod deployers present. Each deployer holds only its own.
       deployerTokenDev: deployer-token-dev
       deployerTokenProd: deployer-token-prod
-      # Shared secret the gateway sends as X-Adb-Gateway-Secret on every authz call.
+      # Shared secret the gateway sends as X-Perch-Gateway-Secret on every authz call.
       # The API refuses every authz call when it has no secret, unless it runs with dev
       # auth, so leave this set outside dev-auth labs (see apps.gateway below).
       gatewaySecret: gateway-secret
@@ -148,7 +148,7 @@ apps:
     # URL the proxy calls for every request. Empty means the in-cluster API Service.
     # Required when api.enabled is false (the API runs in another cluster).
     authzUrl: ""
-    # Extra annotations merged into the app Ingress and the /_adb/ Ingress. Any other
+    # Extra annotations merged into the app Ingress and the /_perch/ Ingress. Any other
     # annotation on them, but for the deployer's own stamps, is refused at admission.
     extraIngressAnnotations: {}
     extraAuthIngressAnnotations: {}
@@ -158,26 +158,26 @@ apps:
       # Per-router write timeout (Traefik v3.8 and later): the 60-second response cut.
       # Set "" only if the entry point itself has writeTimeout 60s (see deploy/gateway/).
       routerWriteTimeout: 60s
-      # Name of a headers Middleware in each app namespace that adds X-Adb-Gateway-Secret.
+      # Name of a headers Middleware in each app namespace that adds X-Perch-Gateway-Secret.
       # The operator creates it from deploy/gateway/traefik-gateway-secret.yaml; the chart
       # never holds the value. Until it exists Traefik refuses the app routes (fails
       # closed). Empty: no secret is sent; only for dev-auth labs, with
       # apps.api.secretKeys.gatewaySecret also "".
-      secretMiddleware: adb-gateway-secret
+      secretMiddleware: perch-gateway-secret
       # True when Traefik runs its CRD provider with safeNaming, which changes references
       # from <namespace>-<name>@kubernetescrd to <namespace>_<name>@kubernetescrd.
       safeNaming: false
 
-  # Service in each app namespace that the /_adb/ Ingress routes to; it reaches the API.
+  # Service in each app namespace that the /_perch/ Ingress routes to; it reaches the API.
   authService:
-    name: adb-api
+    name: perch-api
     # Must equal the port the API listens on behind externalName or addresses.
     port: 8080
     # ExternalName (DNS name of the API Service; Traefik needs
     # providers.kubernetesIngress.allowExternalNameServices) or EndpointSlice (fixed
     # addresses, for controllers or policies that refuse ExternalName).
     type: ExternalName
-    # Empty means agent-devbox-api.<namespace>.svc.cluster.local. Required when
+    # Empty means perch-api.<namespace>.svc.cluster.local. Required when
     # api.enabled is false.
     externalName: ""
     # EndpointSlice mode: IPv4 addresses that stay stable (an internal load balancer in
@@ -193,7 +193,7 @@ apps:
   deployer:
     image:
       # PORT: internal registry and a pinned digest.
-      repository: contoso.azurecr.io/agent-devbox/deployer
+      repository: contoso.azurecr.io/perch/deployer
       tag: "0.1.0"
       pullPolicy: IfNotPresent
     # Management API base URL. Empty means the in-cluster API Service; required when
@@ -215,7 +215,7 @@ apps:
     maxRemovalsPerPass: 5
     # Scratch for downloads and skopeo. The volume is mounted at its parent directory so
     # the deployer can create the directory and restrict it to 0700.
-    workDir: /var/tmp/agent-devbox-deployer
+    workDir: /var/tmp/perch-deployer
     # Requests and limits of every app pod (deployer flags).
     appResources:
       cpuRequest: 100m
@@ -249,11 +249,11 @@ apps:
       replicas: 1
       # Namespace of the deployer pod. Empty means .Values.namespace.
       namespace: ""
-      appNamespace: adb-apps-dev
-      serviceAccountName: agent-devbox-deployer-dev
+      appNamespace: perch-apps-dev
+      serviceAccountName: perch-deployer-dev
       # Existing Secret, mounted read-only at /run/secrets/deployer. Readable by this
       # deployer only. Set a key name to "" to leave that file and its flag out.
-      existingSecret: agent-devbox-deployer-dev
+      existingSecret: perch-deployer-dev
       secretKeys:
         token: token
         registryAuth: registry-auth.json
@@ -275,7 +275,7 @@ apps:
       #   dashboard: registry.contoso.internal/apps-dev/dashboard-runtime@sha256:...
       runtimeImages: {}
       artifactDir:
-        path: /var/lib/agent-devbox/artifacts
+        path: /var/lib/perch/artifacts
         # PersistentVolumeClaim holding the build outputs, mounted read-only. Required for dir.
         existingClaim: ""
       github:
@@ -334,9 +334,9 @@ apps:
       enabled: false
       replicas: 1
       namespace: ""
-      appNamespace: adb-apps-prod
-      serviceAccountName: agent-devbox-deployer-prod
-      existingSecret: agent-devbox-deployer-prod
+      appNamespace: perch-apps-prod
+      serviceAccountName: perch-deployer-prod
+      existingSecret: perch-deployer-prod
       secretKeys:
         token: token
         registryAuth: registry-auth.json
@@ -393,7 +393,7 @@ apps:
     # PORT: a read-only role (pg_read_all_data) rather than the API's own.
     databaseUrlSecret:
       name: ""
-      key: ADB_DATABASE_URL
+      key: PERCH_DATABASE_URL
     # PORT: PostgreSQL server addresses. Required.
     databaseEgress:
       cidrs: []

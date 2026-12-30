@@ -22,7 +22,7 @@ from pathlib import Path
 # crates/protocol/src/apps.rs SAVE_IGNORED_DIRS
 IGNORED_DIRS = {
     ".git", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".pytest_cache",
-    ".ruff_cache", ".mypy_cache", ".adb", "test-results", "playwright-report", "coverage",
+    ".ruff_cache", ".mypy_cache", ".perch", "test-results", "playwright-report", "coverage",
 }  # fmt: skip
 
 

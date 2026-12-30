@@ -1,7 +1,7 @@
 //! Words the commands share, and `admin`.
 
-use agent_devbox_protocol::{AccessScope, ConfirmationRequired, ExitCode};
 use chrono::{DateTime, Utc};
+use perch_protocol::{AccessScope, ConfirmationRequired, ExitCode};
 use serde::Serialize;
 
 use crate::args::AdminCommand;
@@ -87,7 +87,7 @@ pub async fn cmd_admin(ctx: &Ctx<'_>, command: AdminCommand) -> CliResult<ExitCo
             ctx.change(ops::admin_pause(&app, reason)?, |_| {
                 (
                     format!("paused {app}: viewers are denied at once"),
-                    Some(format!("agent-devbox admin resume {app}")),
+                    Some(format!("perch admin resume {app}")),
                 )
             })
             .await

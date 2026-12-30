@@ -1,4 +1,4 @@
-//! `agent-devbox-deployer`: one narrowly authorized process per target cluster.
+//! `perch-deployer`: one narrowly authorized process per target cluster.
 //!
 //! It asks the management API what should run, applies fixed manifests in one namespace and
 //! reports what it observes. It holds that namespace's rights and that target's registry

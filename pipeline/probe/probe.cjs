@@ -1,7 +1,7 @@
 // Used by scripts/template-check.sh: prints what app code can see while the recipe builds it. Never shipped.
 const net = require("node:net"), dns = require("node:dns"), fs = require("node:fs"), os = require("node:os");
 const where = process.argv[2] || "node";
-const say = (key, value) => console.log(`ADB-PROBE ${where} ${key}: ${value}`);
+const say = (key, value) => console.log(`PERCH-PROBE ${where} ${key}: ${value}`);
 const env = Object.keys(process.env).sort();
 say("uid", process.getuid());
 say("env", env.join(" "));

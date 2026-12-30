@@ -1,5 +1,5 @@
 {{/* Compare IPv4 network numbers, including supernets of link-local addresses. */}}
-{{- define "agent-devbox.egress" -}}
+{{- define "perch.egress" -}}
 {{- if not (regexMatch "^([0-9]{1,3}[.]){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])$" .) -}}
   {{- fail "egress requires a specific IPv4 CIDR" -}}
 {{- end -}}
@@ -22,7 +22,7 @@
      --------------------------------------------------------------------------- */}}
 
 {{/* A lowercase DNS name: "*." and a trailing dot are dropped, anything else fails. */}}
-{{- define "agent-devbox.apps.domain" -}}
+{{- define "perch.apps.domain" -}}
 {{- $d := lower (trimSuffix "." (trimPrefix "*." (toString .))) -}}
 {{- if not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $d) -}}
   {{- fail (printf "%q is not a DNS name with at least two labels" (toString .)) -}}
@@ -31,7 +31,7 @@
 {{- end -}}
 
 {{/* The last siteLabels labels of a host: a best-effort registrable domain. */}}
-{{- define "agent-devbox.apps.site" -}}
+{{- define "perch.apps.site" -}}
 {{- $parts := splitList "." .host -}}
 {{- $n := int .labels -}}
 {{- if lt (len $parts) $n -}}
@@ -40,41 +40,41 @@
 {{- join "." (slice $parts (sub (len $parts) $n)) -}}
 {{- end -}}
 
-{{- define "agent-devbox.apps.managementHost" -}}
-{{- include "agent-devbox.apps.domain" (default .Values.ingress.apiHost .Values.apps.managementHost) -}}
+{{- define "perch.apps.managementHost" -}}
+{{- include "perch.apps.domain" (default .Values.ingress.apiHost .Values.apps.managementHost) -}}
 {{- end -}}
 
-{{- define "agent-devbox.apps.portalUrl" -}}
-{{- trimSuffix "/" (default (printf "https://%s" (include "agent-devbox.apps.managementHost" .)) .Values.apps.api.portalUrl) -}}
+{{- define "perch.apps.portalUrl" -}}
+{{- trimSuffix "/" (default (printf "https://%s" (include "perch.apps.managementHost" .)) .Values.apps.api.portalUrl) -}}
 {{- end -}}
 
 {{/* The API Service inside this cluster, when the chart renders the API. */}}
-{{- define "agent-devbox.apps.apiHost" -}}
-{{- printf "agent-devbox-api.%s.svc.cluster.local" .Values.namespace -}}
+{{- define "perch.apps.apiHost" -}}
+{{- printf "perch-api.%s.svc.cluster.local" .Values.namespace -}}
 {{- end -}}
 
-{{- define "agent-devbox.apps.apiUrl" -}}
+{{- define "perch.apps.apiUrl" -}}
 {{- if .Values.apps.deployer.apiUrl -}}
 {{- trimSuffix "/" .Values.apps.deployer.apiUrl -}}
 {{- else if .Values.api.enabled -}}
-{{- printf "http://%s:%v" (include "agent-devbox.apps.apiHost" .) .Values.api.port -}}
+{{- printf "http://%s:%v" (include "perch.apps.apiHost" .) .Values.api.port -}}
 {{- else -}}
 {{- fail "apps.deployer.apiUrl is required when api.enabled is false" -}}
 {{- end -}}
 {{- end -}}
 
-{{- define "agent-devbox.apps.authzUrl" -}}
+{{- define "perch.apps.authzUrl" -}}
 {{- if .Values.apps.gateway.authzUrl -}}
 {{- .Values.apps.gateway.authzUrl -}}
 {{- else if .Values.api.enabled -}}
-{{- printf "http://%s:%v/gateway/v1/authz" (include "agent-devbox.apps.apiHost" .) .Values.api.port -}}
+{{- printf "http://%s:%v/gateway/v1/authz" (include "perch.apps.apiHost" .) .Values.api.port -}}
 {{- else -}}
 {{- fail "apps.gateway.authzUrl is required when api.enabled is false" -}}
 {{- end -}}
 {{- end -}}
 
 {{/* Validations that hold for every install with apps enabled. */}}
-{{- define "agent-devbox.apps.checks" -}}
+{{- define "perch.apps.checks" -}}
 {{- $v := .Values.apps -}}
 {{- if not (has $v.authService.type (list "ExternalName" "EndpointSlice")) -}}
   {{- fail "apps.authService.type must be ExternalName or EndpointSlice" -}}
@@ -99,23 +99,23 @@ pod in the gateway namespace and skip forward auth. */ -}}
   {{- fail (printf "apps.gateway.podLabel must be key=value selecting only the proxy pods (got %q): without it every pod in %s could reach app pods directly" (toString $v.gateway.podLabel) (toString $v.gateway.namespace)) -}}
 {{- end -}}
 {{- /* App origins and the management site must be different registrable sites. */ -}}
-{{- $mgmt := include "agent-devbox.apps.managementHost" . -}}
-{{- $mgmtSite := include "agent-devbox.apps.site" (dict "host" $mgmt "labels" $v.siteLabels) -}}
+{{- $mgmt := include "perch.apps.managementHost" . -}}
+{{- $mgmtSite := include "perch.apps.site" (dict "host" $mgmt "labels" $v.siteLabels) -}}
 {{- range $target := list "dev" "prod" -}}
-  {{- $d := include "agent-devbox.apps.domain" (index $v.domains $target) -}}
-  {{- $site := include "agent-devbox.apps.site" (dict "host" $d "labels" $v.siteLabels) -}}
+  {{- $d := include "perch.apps.domain" (index $v.domains $target) -}}
+  {{- $site := include "perch.apps.site" (dict "host" $d "labels" $v.siteLabels) -}}
   {{- if or (eq $d $mgmt) (eq $site $mgmtSite) (hasSuffix (printf ".%s" $mgmtSite) $d) (hasSuffix (printf ".%s" $d) $mgmt) -}}
     {{- fail (printf "apps.domains.%s (%s) is in the management site %s (host %s): app origins need a different registrable domain" $target $d $mgmtSite $mgmt) -}}
   {{- end -}}
 {{- end -}}
-{{- /* The API checks X-Adb-Gateway-Secret when it has one, so the proxy must send it. */ -}}
+{{- /* The API checks X-Perch-Gateway-Secret when it has one, so the proxy must send it. */ -}}
 {{- if and .Values.api.enabled $v.api.secretKeys.gatewaySecret (not $v.gateway.traefik.secretMiddleware) -}}
   {{- fail "apps.api.secretKeys.gatewaySecret is set but apps.gateway.traefik.secretMiddleware is empty: Traefik would not send the secret. Set both or neither." -}}
 {{- end -}}
 {{- end -}}
 
 {{/* Items of the API's app Secret, as a YAML list; file names are fixed. */}}
-{{- define "agent-devbox.apps.apiSecretItems" -}}
+{{- define "perch.apps.apiSecretItems" -}}
 {{- $k := .Values.apps.api.secretKeys -}}
 {{- $items := list -}}
 {{- if eq .Values.apps.api.source "github" -}}
@@ -129,21 +129,21 @@ pod in the gateway namespace and skip forward auth. */ -}}
 {{- end -}}
 
 {{/* A Traefik reference to a Middleware in an app namespace. */}}
-{{- define "agent-devbox.apps.traefikRef" -}}
+{{- define "perch.apps.traefikRef" -}}
 {{- printf "%s%s%s@kubernetescrd" .ns (ternary "_" "-" (.root.Values.apps.gateway.traefik.safeNaming | default false)) .name -}}
 {{- end -}}
 
-{{/* Annotations of every app Ingress (path /), as a YAML map: those of the /_adb/ Ingress and
+{{/* Annotations of every app Ingress (path /), as a YAML map: those of the /_perch/ Ingress and
 the gateway rules. Input: root, appNamespace. */}}
-{{- define "agent-devbox.apps.ingressAnnotations" -}}
+{{- define "perch.apps.ingressAnnotations" -}}
 {{- $root := .root -}}
 {{- $ns := .appNamespace -}}
 {{- $t := $root.Values.apps.gateway.traefik -}}
 {{- $chain := list -}}
-{{- range $name := compact (list $t.secretMiddleware "adb-forward-auth" "adb-app-headers") -}}
-  {{- $chain = append $chain (include "agent-devbox.apps.traefikRef" (dict "root" $root "ns" $ns "name" $name)) -}}
+{{- range $name := compact (list $t.secretMiddleware "perch-forward-auth" "perch-app-headers") -}}
+  {{- $chain = append $chain (include "perch.apps.traefikRef" (dict "root" $root "ns" $ns "name" $name)) -}}
 {{- end -}}
-{{- $a := include "agent-devbox.apps.routerAnnotations" $root | fromYaml -}}
+{{- $a := include "perch.apps.routerAnnotations" $root | fromYaml -}}
 {{- $_ := set $a "traefik.ingress.kubernetes.io/router.middlewares" (join "," $chain) -}}
 {{- with $t.routerWriteTimeout -}}
   {{- $_ := set $a "traefik.ingress.kubernetes.io/router.respondingtimeouts.writetimeout" (toString .) -}}
@@ -154,16 +154,16 @@ the gateway rules. Input: root, appNamespace. */}}
 {{- toYaml $a -}}
 {{- end -}}
 
-{{/* Annotations of every /_adb/ Ingress: routing only, none of the gateway rules. */}}
-{{- define "agent-devbox.apps.authIngressAnnotations" -}}
-{{- $a := include "agent-devbox.apps.routerAnnotations" .root | fromYaml -}}
+{{/* Annotations of every /_perch/ Ingress: routing only, none of the gateway rules. */}}
+{{- define "perch.apps.authIngressAnnotations" -}}
+{{- $a := include "perch.apps.routerAnnotations" .root | fromYaml -}}
 {{- range $k, $v := .root.Values.apps.gateway.extraAuthIngressAnnotations -}}
   {{- $_ := set $a $k (toString $v) -}}
 {{- end -}}
 {{- toYaml $a -}}
 {{- end -}}
 
-{{- define "agent-devbox.apps.routerAnnotations" -}}
+{{- define "perch.apps.routerAnnotations" -}}
 traefik.ingress.kubernetes.io/router.tls: "true"
 {{- with .Values.apps.gateway.traefik.entryPoint }}
 traefik.ingress.kubernetes.io/router.entrypoints: {{ . | quote }}
@@ -171,12 +171,12 @@ traefik.ingress.kubernetes.io/router.entrypoints: {{ . | quote }}
 {{- end -}}
 
 {{/* NetworkPolicy egress rules for a list of CIDRs on TCP ports. Input: cidrs, ports. */}}
-{{- define "agent-devbox.apps.cidrEgress" -}}
+{{- define "perch.apps.cidrEgress" -}}
 {{- $ports := .ports -}}
 {{- range .cidrs }}
 - to:
     - ipBlock:
-        cidr: {{ include "agent-devbox.egress" . | quote }}
+        cidr: {{ include "perch.egress" . | quote }}
   ports:
     {{- range $ports }}
     - protocol: TCP
@@ -186,7 +186,7 @@ traefik.ingress.kubernetes.io/router.entrypoints: {{ . | quote }}
 {{- end -}}
 
 {{/* Cluster DNS egress. */}}
-{{- define "agent-devbox.apps.dnsEgress" -}}
+{{- define "perch.apps.dnsEgress" -}}
 - to:
     - namespaceSelector:
         matchLabels:
@@ -202,15 +202,15 @@ traefik.ingress.kubernetes.io/router.entrypoints: {{ . | quote }}
 {{- end -}}
 
 {{/* A CEL string literal: single-quoted, with backslash and quote escaped. */}}
-{{- define "agent-devbox.cel.string" -}}
+{{- define "perch.cel.string" -}}
 '{{ toString . | replace "\\" "\\\\" | replace "'" "\\'" }}'
 {{- end -}}
 
 {{/* A CEL map literal of strings. */}}
-{{- define "agent-devbox.cel.map" -}}
+{{- define "perch.cel.map" -}}
 {{- $pairs := list -}}
 {{- range $k, $v := . -}}
-  {{- $pairs = append $pairs (printf "%s: %s" (include "agent-devbox.cel.string" $k) (include "agent-devbox.cel.string" $v)) -}}
+  {{- $pairs = append $pairs (printf "%s: %s" (include "perch.cel.string" $k) (include "perch.cel.string" $v)) -}}
 {{- end -}}
 { {{- join ", " $pairs -}} }
 {{- end -}}

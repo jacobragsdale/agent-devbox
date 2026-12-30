@@ -1,4 +1,4 @@
-//! Library entrypoint for `agent-devbox` CLI.
+//! Library entrypoint for `perch` CLI.
 
 pub mod apps;
 pub mod args;
@@ -19,8 +19,8 @@ mod sspi;
 
 use std::ffi::OsString;
 
-use agent_devbox_protocol::ExitCode;
 use clap::Parser;
+use perch_protocol::ExitCode;
 
 use crate::args::Cli;
 use crate::commands::dispatch;

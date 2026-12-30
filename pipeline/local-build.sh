@@ -11,7 +11,7 @@
 # evidence.json and one build-<check>.log per step. Like the workflow's fetch job it never runs the app's code itself;
 # only build.sh's sandboxed steps do.
 #
-# Environment: ADB_BASIS_UI_TGZ (required), and every other variable build.sh reads.
+# Environment: PERCH_BASIS_UI_TGZ (required), and every other variable build.sh reads.
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -98,6 +98,6 @@ mkdir "$scratch/tree"
 # A tree from `git archive` holds what the commit holds; tar refuses absolute paths and `..` by default.
 git -C "$repo_path" archive --format=tar "$source_commit" | tar -x -C "$scratch/tree" --no-same-owner --no-same-permissions
 
-ADB_TEMPLATE_VERSION="$template_version" "$platform/pipeline/recipe/build.sh" \
+PERCH_TEMPLATE_VERSION="$template_version" "$platform/pipeline/recipe/build.sh" \
   "$scratch/tree" "$app_id" "$release_id" "$repo_id" "$source_commit" \
   "$run_id" "$run_attempt" "$pipeline_commit" "$build_dir"

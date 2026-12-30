@@ -127,7 +127,7 @@ def check(examples: dict[str, str], image: str) -> set[str]:
         folder.mkdir()
         for name, code in examples.items():
             (folder / f"{name}.tsx").write_text(code + "\nexport {};\n")
-        script = "adb-app-install >/dev/null && cd frontend && node_modules/.bin/tsc --noEmit --noUnusedLocals false"
+        script = "perch-app-install >/dev/null && cd frontend && node_modules/.bin/tsc --noEmit --noUnusedLocals false"
         done = subprocess.run(
             ["docker", "run", "--rm", "--network=none", "--memory=2g", "--cpus=2", "--user", "0",
              "--volume", f"{work / 'repo'}:/source:ro", image, "bash", "-c",

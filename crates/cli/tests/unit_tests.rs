@@ -1,6 +1,6 @@
-use agent_devbox_cli::config::parse_env_id;
-use agent_devbox_cli::output::format_bounded_json;
-use agent_devbox_protocol::{Envelope, ErrorCode, ExitCode, MAX_STDOUT_BYTES};
+use perch_cli::config::parse_env_id;
+use perch_cli::output::format_bounded_json;
+use perch_protocol::{Envelope, ErrorCode, ExitCode, MAX_STDOUT_BYTES};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -58,15 +58,15 @@ fn exit_code_mapping_matches_protocol_contract() {
 fn doctor_never_prints_proxy_credentials() {
     let dir = TempDir::new().unwrap();
     for json in [true, false] {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_agent-devbox"));
-        cmd.env("AGENT_DEVBOX_STATE_DIR", dir.path())
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_perch"));
+        cmd.env("PERCH_STATE_DIR", dir.path())
             .env("HOME", dir.path())
             .env("HTTPS_PROXY", "http://bob:s3cr%40t@127.0.0.1:1")
             .env("HTTP_PROXY", "bob:s3cr%40t@127.0.0.1:1")
             .env("NO_PROXY", "none.example.com")
             .args([
                 "--url",
-                "https://devbox.example.com",
+                "https://perch.example.com",
                 "--timeout",
                 "2",
                 "doctor",

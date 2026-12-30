@@ -11,14 +11,14 @@ Wire types are in [`crates/protocol/src/apps.rs`](../crates/protocol/src/apps.rs
 ```text
 Builder's agent ── files in a local folder
       │ create, pull, push
-agent-devbox CLI ── management API ── PostgreSQL
+perch CLI ── management API ── PostgreSQL
                       │        │
                  SourceHost   portal pages (confirm, admin)
                   (GitHub)
                       ▲
                       │ polls: previews, releases to build, what should run
                       │
-             agent-devbox-deployer, one per target
+             perch-deployer, one per target
                 │                 │                  │
        preview pod (dev)   build pod (dev)   app Deployment
        the draft, live     one release       image by digest
@@ -33,7 +33,7 @@ agent-devbox CLI ── management API ── PostgreSQL
 | Management API | `crates/server` | PostgreSQL and source host credentials. **No cluster or registry credentials.** |
 | CLI | `crates/cli` | The user's sign-in. It can revoke access at once, and can only *request* a grant, a release or a rollback. Those wait for a person on the portal page. |
 | Deployer | `crates/deployer`, one per target | That target's namespace RBAC and registry push. Polls the API, applies fixed manifests, reports what it observes. On dev it also runs previews and builds releases. |
-| Preview runner | [`examples/apps-dashboard/adb-preview`](../examples/apps-dashboard/adb-preview), in each preview and build pod | One app's files and the SHA-256 of its own token. Builds, checks, serves and photographs them. |
+| Preview runner | [`examples/apps-dashboard/perch-preview`](../examples/apps-dashboard/perch-preview), in each preview and build pod | One app's files and the SHA-256 of its own token. Builds, checks, serves and photographs them. |
 | Source host | `crates/source` | `GitHubHost` at work, `LocalHost` for the lab, `MemoryHost` for tests. |
 | Gateway | Traefik 3.8 or later, with its stock `forwardAuth` | A shared secret that proves to the API a request came through the proxy. It asks the API for every request. |
 
@@ -51,7 +51,7 @@ One row per thing, no separate draft, candidate or deployment tables.
 | `releases` | App, number, opaque `release_id`, source commit, build status, run ID and attempt, image digest, evidence, and **requested and observed state for dev and for prod** with the revision, expiry and message of each |
 | `grants` | App, scope (`prod` or one review release), principal kind and stable directory ID, display name, expiry, who granted it. A row exists only after confirmation. |
 | `confirmations` | Single-use, expiring request bound to the actor role and the exact change (kind, payload, access revision, image digest) |
-| `adb_control_flags` | Named marks, such as `restore_pending` |
+| `perch_control_flags` | Named marks, such as `restore_pending` |
 | `operations` | Idempotency and crash recovery: `(actor, kind, request_id)` unique, state, the inputs persisted **before** any source-host call, and the result |
 
 Roles are **owner** (a column), **viewer** (a grant), **approver** and **admin** (two configured directory groups). Audiences are resolved in one directory, set by `--audience-directory`.
@@ -60,7 +60,7 @@ Roles are **owner** (a column), **viewer** (a grant), **approver** and **admin**
 
 - One private repository per app, in an organization that holds nothing else. Workflows are disabled on it. Three custom properties record the app ID, its slug and its environment ID.
 - Saves advance the `draft` branch. **`main` moves only when a release reaches production**, by fast-forward to that release's commit. A rollback never moves it. Production is the observed release, never a branch tip.
-- GitHub's Git Data API refuses an empty repository, so provisioning writes one commit on a branch named `adb-init`. `draft` and `main` start absent.
+- GitHub's Git Data API refuses an empty repository, so provisioning writes one commit on a branch named `perch-init`. `draft` and `main` start absent.
 - GitHub App layout at work: a *provisioning* App (administration, custom properties), a *content* App (contents only, **no Workflows permission**, so GitHub itself refuses a pushed workflow file) and a read-only *fetch* App (contents read). The API holds the first two keys. The platform repository holds only the fetch App's key, so a workflow pushed there cannot write to an app repository. All three are installed on all repositories of the dedicated organization. Every content token and every per-app provisioning token is narrowed to one repository, by ID once the ID is known, and reads ask for read permission only. Two calls cannot be narrowed and use an organization-wide provisioning token: creating a repository, and searching the organization by custom property during reconcile.
 - No pull requests, candidate branches, protected-branch checks or environment approvals.
 
@@ -81,7 +81,7 @@ Each template version lists its frozen files (both lockfiles and both manifests)
 
 ## Preview
 
-The builder's agent has no Node, Python or server on its computer, so the service runs the app while it is being changed. `agent-devbox push` saves, then waits for the result: the link, a picture of the page and five checks (page build, types, page tests, API tests, page opens). On the lab's cluster a small change takes about ten seconds and an app's first push about 45, most of that to start its pod.
+The builder's agent has no Node, Python or server on its computer, so the service runs the app while it is being changed. `perch push` saves, then waits for the result: the link, a picture of the page and five checks (page build, types, page tests, API tests, page opens). On the lab's cluster a small change takes about ten seconds and an app's first push about 45, most of that to start its pod.
 
 1. A save marks the app's preview as wanted. The API starts nothing itself.
 2. The dev deployer holds a long poll on the API and learns of it at once. It keeps **one pod per app**, from the template's development image, and sends the runner in it the files of the newest commit. The packages are already in the image, so a push builds only the app.
@@ -99,7 +99,7 @@ The pod runs code nobody has reviewed. It has no egress, no service account toke
 1. **Freeze.** `share` and `publish` write a release row for the newest saved commit.
 2. **Build.** Who builds is a setting of the API (`--builds`), and neither way lets the app's code near a registry.
    - `deployer`: the dev deployer starts a **new pod for this release**, sends it that commit and nothing else, and waits for the same five checks. It takes the built pages from the runner, which recorded them before any of the app's own code ran, and the backend's files from the API. It adds them as one layer to the template's shared runtime image and writes `image.tar` and `evidence.json`. A release is a few hundred kilobytes, and every app of a template version runs on the same Python and packages.
-   - `pipeline`: the API dispatches the single platform workflow with the app ID, repository ID, commit and `release_id`. It has two jobs, and neither can push an image. *fetch* uses the read-only fetch App to mint a token narrowed to that repository ID, checks the repository's `adb-app-id` property against the input and uploads the tree at that commit. *build* has `permissions: {}`, no checkout, no secrets and no OIDC, and receives the tree and the recipe as artifacts. It runs the central recipe over the tree and uploads `image.tar` and `evidence.json`.
+   - `pipeline`: the API dispatches the single platform workflow with the app ID, repository ID, commit and `release_id`. It has two jobs, and neither can push an image. *fetch* uses the read-only fetch App to mint a token narrowed to that repository ID, checks the repository's `perch-app-id` property against the input and uploads the tree at that commit. *build* has `permissions: {}`, no checkout, no secrets and no OIDC, and receives the tree and the recipe as artifacts. It runs the central recipe over the tree and uploads `image.tar` and `evidence.json`.
 3. **Import.** The dev deployer takes the result of exactly that build (with `pipeline`, the artifact of that run and attempt), checks `evidence.json` against the desired record, pushes the archive under a name taken from the app ID and reports the digest the registry stored.
 4. **Review.** The dev deployer serves the image on a fresh origin for this release. The owner sees it first. Named reviewers are added by a confirmed grant and expire with the review after 72 hours.
 5. **Publish** (`publish`). The owner confirms in the browser. The confirmation is bound to the release, image digest and access revision, so it ends when someone who can open the live app is added or removed. Only a release whose review was observed serving can be promoted. The API then requests `serve` on prod at a new revision. The prod deployer copies the image by digest, applies it, and reports. The API fast-forwards `main` and stamps the repository once prod is observed serving.
@@ -122,8 +122,8 @@ A confirmation is accepted only as a browser form post from the portal page itse
 ## Viewing
 
 - Each app and each review has its own origin under a site that holds nothing but apps. The management site (API, portal) is a different registrable domain.
-- The proxy forwards every request to `GET /gateway/v1/authz`. Without a session the browser is sent to `/_adb/login` on the app origin, which sets a short-lived pre-login cookie and redirects to sign-in on the management site. That returns to `/_adb/callback` on the app origin with a single-use code, accepted only together with the pre-login cookie, so a sign-in cannot be completed in a browser that did not start it. The session cookie is `__Host-adb-session`: host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, bound to that origin. An app's script cannot set a cookie for a sibling or for the portal.
-- The proxy strips identity headers and **every cookie** before the app, and `Set-Cookie` from app responses. An app keeps interface state in local storage. A request that registers a service worker is refused, so no cached copy outlives a removed viewer. `/_adb/` on each app origin is a second Ingress that routes to the API with no authorization step, so sign-in can complete.
+- The proxy forwards every request to `GET /gateway/v1/authz`. Without a session the browser is sent to `/_perch/login` on the app origin, which sets a short-lived pre-login cookie and redirects to sign-in on the management site. That returns to `/_perch/callback` on the app origin with a single-use code, accepted only together with the pre-login cookie, so a sign-in cannot be completed in a browser that did not start it. The session cookie is `__Host-perch-session`: host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, bound to that origin. An app's script cannot set a cookie for a sibling or for the portal.
+- The proxy strips identity headers and **every cookie** before the app, and `Set-Cookie` from app responses. An app keeps interface state in local storage. A request that registers a service worker is refused, so no cached copy outlives a removed viewer. `/_perch/` on each app origin is a second Ingress that routes to the API with no authorization step, so sign-in can complete.
 - The API answers the proxy only when the request carries the gateway secret and the forwarded host. Without them it answers 403. For a request with no session it answers a redirect to sign-in.
 - A refusal is one page that names nobody, whether the app is unknown, paused or not shared with the viewer. Removing a viewer matches the directory ID, then the sign-in name, then a display name only when it is unique.
 - Authorization is re-evaluated on every request against grants and the directory, cached for at most 60 seconds. The proxy cuts any response after 60 seconds, so a removed viewer loses an open stream within **two minutes**. That bound needs a proxy that can cut a response and refuse protocol upgrades, which is why Traefik 3.8 or later is the only gateway.

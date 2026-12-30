@@ -1,4 +1,4 @@
-"""API tests, run by `agent-devbox push`."""
+"""API tests, run by `perch push`."""
 
 from __future__ import annotations
 

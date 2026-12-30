@@ -1,7 +1,7 @@
 # Local build of the two images of the dashboard template: `dev` previews, checks and builds an app; `runtime` is what
 # every released app runs on.
 #
-#   REPO=$PWD VENDOR_DIR=/path/to/dir/holding/basis-ui-0.1.0.tgz TAG=adb-apps-dashboard-dev:test \
+#   REPO=$PWD VENDOR_DIR=/path/to/dir/holding/basis-ui-0.1.0.tgz TAG=perch-apps-dashboard-dev:test \
 #     docker buildx bake -f examples/apps-dashboard/docker-bake.hcl --load dev
 #
 # scripts/template-check.sh runs exactly this, on a bounded docker-container builder.
@@ -15,7 +15,7 @@ variable "VENDOR_DIR" {
 }
 
 variable "TAG" {
-  default = "adb-apps-dashboard-dev:test"
+  default = "perch-apps-dashboard-dev:test"
 }
 
 target "dev" {
@@ -29,7 +29,7 @@ target "dev" {
 }
 
 variable "RUNTIME_TAG" {
-  default = "adb-apps-dashboard-runtime:test"
+  default = "perch-apps-dashboard-runtime:test"
 }
 
 target "runtime" {

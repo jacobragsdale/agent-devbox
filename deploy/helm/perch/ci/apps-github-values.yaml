@@ -1,7 +1,7 @@
 # Work shape, API cluster: GitHub source, dev deployer reading workflow artifacts.
 apps:
   enabled: true
-  managementHost: devbox.contoso.internal
+  managementHost: perch.contoso.internal
   domains:
     dev: contoso-apps-dev.example.com
     prod: contoso-apps.example.net

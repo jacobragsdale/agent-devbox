@@ -6,7 +6,7 @@
 #
 #   (a) render the template as the server does, and hold the result to the save rules (count, size, paths, secrets)
 #   (b) in the development image, with no network, 1 CPU and 1536 MiB: first-open install, preview, a page and an API
-#       value through Vite, a screenshot, stopping the preview, every devbox.toml check (scripts/preview-test.sh)
+#       value through Vite, a screenshot, stopping the preview, every perch.toml check (scripts/preview-test.sh)
 #   (c) commit the rendered tree to a scratch bare repository and build it with pipeline/local-build.sh, as the home
 #       lab does; validate status.json, evidence.json and that image.tar is an OCI archive whose SHA-256 matches
 #   (d) run the image read-only, with no network, as UID 10001: /healthz, an /api route, a deep link, a JSON 404
@@ -15,12 +15,12 @@
 #       (vite.config.ts and a pytest hook), to record what app code can see while the recipe builds it
 #
 # Needs: docker with buildx, python3, git, and the Basis UI tarball named in templates/dashboard/vendor.sha256, from
-# ADB_BASIS_UI_TGZ or target-scratch/vendor/. Builds run one at a time on one bounded buildx builder,
-# adb-template-check-builder (4 GiB, 2 CPUs; its container is buildx_buildkit_adb-template-check-builder0). Scratch is
+# PERCH_BASIS_UI_TGZ or target-scratch/vendor/. Builds run one at a time on one bounded buildx builder,
+# perch-template-check-builder (4 GiB, 2 CPUs; its container is buildx_buildkit_perch-template-check-builder0). Scratch is
 # target-scratch/template-check/, replaced on every run; logs, evidence, screenshots and summary.json stay there.
 #
-# It creates, and removes at the end by exact name: images adb-apps-dashboard-dev:test,
-# adb-apps-dashboard-runtime:test and adb-app-recipe-test:<release>, containers adb-template-check-*, and the builder. --keep leaves the images and the
+# It creates, and removes at the end by exact name: images perch-apps-dashboard-dev:test,
+# perch-apps-dashboard-runtime:test and perch-app-recipe-test:<release>, containers perch-template-check-*, and the builder. --keep leaves the images and the
 # builder for a quicker second run, and for scripts/apps-cluster-e2e.py, which needs both images. Exit status 1 when any step failed.
 set -euo pipefail
 
@@ -31,16 +31,16 @@ keep=0
 
 template="$repo/templates/dashboard"
 scratch="$repo/target-scratch/template-check"
-builder=adb-template-check-builder
-dev_image=adb-apps-dashboard-dev:test
-runtime_image=adb-apps-dashboard-runtime:test
+builder=perch-template-check-builder
+dev_image=perch-apps-dashboard-dev:test
+runtime_image=perch-apps-dashboard-runtime:test
 release="tc$(date +%s)"
-recipe_image="adb-app-recipe-test:$release"
-run_container="adb-template-check-run-$release"
+recipe_image="perch-app-recipe-test:$release"
+run_container="perch-template-check-run-$release"
 app_id=tcheck000001
 vendor_name="$(awk '{print $2}' "$template/vendor.sha256")"
-tgz="${ADB_BASIS_UI_TGZ:-$repo/target-scratch/vendor/$vendor_name}"
-[ -f "$tgz" ] || { echo "template-check: Basis UI tarball not found at $tgz; set ADB_BASIS_UI_TGZ" >&2; exit 2; }
+tgz="${PERCH_BASIS_UI_TGZ:-$repo/target-scratch/vendor/$vendor_name}"
+[ -f "$tgz" ] || { echo "template-check: Basis UI tarball not found at $tgz; set PERCH_BASIS_UI_TGZ" >&2; exit 2; }
 tgz="$(realpath "$tgz")"
 template_version="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["version"])' "$template/template.toml")"
 
@@ -52,7 +52,7 @@ created_builder=0
 # shellcheck disable=SC2329  # run by the EXIT trap below
 cleanup() {
   docker rm -f "$run_container" >/dev/null 2>&1 || true
-  docker rm -f "adb-template-check-smoke-$release" "adb-template-check-smoke-$release-probe" >/dev/null 2>&1 || true
+  docker rm -f "perch-template-check-smoke-$release" "perch-template-check-smoke-$release-probe" >/dev/null 2>&1 || true
   docker image rm "$recipe_image" >/dev/null 2>&1 || true
   if [ "$keep" != 1 ]; then
     docker image rm "$dev_image" "$runtime_image" >/dev/null 2>&1 || true
@@ -138,7 +138,7 @@ root, quoted, template = (pathlib.Path(p) for p in sys.argv[1:])
 # crates/source/src/validate.rs and crates/protocol/src/apps.rs, mirrored.
 max_files, max_file, max_total = 600, 512 * 1024, 12 * 1024 * 1024
 denied_dirs = {".git", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
-               ".mypy_cache", ".adb", "test-results", "playwright-report", "coverage"}
+               ".mypy_cache", ".perch", "test-results", "playwright-report", "coverage"}
 denied_suffixes = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".sqlite", ".sqlite3", ".db", ".parquet", ".xlsx", ".xls",
                    ".zip", ".tar", ".gz", ".tgz", ".7z", ".exe", ".dll", ".so", ".pyc", ".log")
 patterns = [r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY(?: BLOCK)?-----", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b",
@@ -248,8 +248,8 @@ out, release, app, commit, version, repo_path, build_dir = sys.argv[1:]
 json.dump({"release_id": release, "app_id": app, "repo_id": 1001, "source_commit": commit, "template_version": version,
            "repo_path": repo_path, "build_dir": build_dir, "run_id": 7, "run_attempt": 1}, open(out, "w"))
 PY
-if ADB_BASIS_UI_TGZ="$tgz" ADB_BUILDX_BUILDER="$builder" ADB_IMAGE_TAG="$recipe_image" ADB_KEEP_IMAGE=1 \
-  ADB_SMOKE_CONTAINER="adb-template-check-smoke-$release" \
+if PERCH_BASIS_UI_TGZ="$tgz" PERCH_BUILDX_BUILDER="$builder" PERCH_IMAGE_TAG="$recipe_image" PERCH_KEEP_IMAGE=1 \
+  PERCH_SMOKE_CONTAINER="perch-template-check-smoke-$release" \
   "$repo/pipeline/local-build.sh" "$scratch/build/request.json" > "$scratch/build/build.log" 2>&1; then
   build_ok=true
 else
@@ -375,8 +375,8 @@ docker rm -f "$run_container" >/dev/null 2>&1 || true
 # --- (e) a changed frozen file --------------------------------------------------------------------------------------
 recipe() {
   # recipe TREE OUT [RELEASE-SUFFIX]
-  ADB_BASIS_UI_TGZ="$tgz" ADB_BUILDX_BUILDER="$builder" ADB_TEMPLATE_VERSION="$template_version" \
-    ADB_SMOKE_CONTAINER="adb-template-check-smoke-$release$3" ADB_IMAGE_TAG="adb-app-recipe-test:$release$3" \
+  PERCH_BASIS_UI_TGZ="$tgz" PERCH_BUILDX_BUILDER="$builder" PERCH_TEMPLATE_VERSION="$template_version" \
+    PERCH_SMOKE_CONTAINER="perch-template-check-smoke-$release$3" PERCH_IMAGE_TAG="perch-app-recipe-test:$release$3" \
     "$repo/pipeline/recipe/build.sh" "$1" "$app_id" "$release$3" 1001 "$commit" 8 1 local "$2" > "$2.log" 2>&1
 }
 last_check() {
@@ -422,7 +422,7 @@ PY
 if recipe "$scratch/postinstall-tree" "$scratch/postinstall" -postinstall; then
   result f1_postinstall false "$(elapsed "$t0" "$(now)")" "the recipe built a tree with a postinstall script"
 else
-  seen="$(cat "$scratch"/postinstall/build-*.log | grep -c 'ADB-PROBE' || true)"
+  seen="$(cat "$scratch"/postinstall/build-*.log | grep -c 'PERCH-PROBE' || true)"
   last="$(last_check "$scratch/postinstall")"
   if [ "$seen" = 0 ] && [[ "$last" == "frozen_files failed"* ]]; then
     result f1_postinstall true "$(elapsed "$t0" "$(now)")" "refused at frozen_files (package.json changed); the probe printed nothing, so it never ran"
@@ -445,10 +445,10 @@ if recipe "$scratch/probe-tree" "$scratch/probe" -probe; then
 else
   probe_ok=false
 fi
-grep -h 'ADB-PROBE' "$scratch"/probe/build-*.log | sed -e 's/^#[0-9]* [0-9.]* //' | sort -u > "$scratch/probe-report.txt" || true
+grep -h 'PERCH-PROBE' "$scratch"/probe/build-*.log | sed -e 's/^#[0-9]* [0-9.]* //' | sort -u > "$scratch/probe-report.txt" || true
 lines="$(wc -l < "$scratch/probe-report.txt")"
-net="$(grep -E 'tcp|dns' "$scratch/probe-report.txt" | sed 's/^ADB-PROBE //' | sort -u | tr '\n' ';' | cut -c1-400 || true)"
-secrets="$(grep 'secret-like env' "$scratch/probe-report.txt" | sed 's/^ADB-PROBE //' | sort -u | tr '\n' ';' || true)"
+net="$(grep -E 'tcp|dns' "$scratch/probe-report.txt" | sed 's/^PERCH-PROBE //' | sort -u | tr '\n' ';' | cut -c1-400 || true)"
+secrets="$(grep 'secret-like env' "$scratch/probe-report.txt" | sed 's/^PERCH-PROBE //' | sort -u | tr '\n' ';' || true)"
 if [ "$probe_ok" = true ] && [ "$lines" -gt 0 ] && ! grep -Eq '(tcp|dns) [^:]+:[0-9]*: connected|dns [a-z.]+: [0-9]' "$scratch/probe-report.txt"; then
   result f2_probe_in_app_code true "$(elapsed "$t0" "$(now)")" "$lines probe lines (probe-report.txt); no DNS, no TCP: $net $secrets"
 else

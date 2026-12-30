@@ -4,17 +4,17 @@ mod common;
 
 use std::sync::Arc;
 
-use agent_devbox_protocol::{Catalog, EnvCheckResponse, Envelope};
-use agent_devbox_server::api_routes::{api_router, ApiState};
-use agent_devbox_server::auth::{
-    sign_token, CachedDirectoryClient, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
-    DEV_CAROL_UPN, DEV_GROUP_FI_ID,
-};
-use agent_devbox_server::store::AuditEventRecord;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use chrono::{Duration, Utc};
+use perch_protocol::{Catalog, EnvCheckResponse, Envelope};
+use perch_server::api_routes::{api_router, ApiState};
+use perch_server::auth::{
+    sign_token, CachedDirectoryClient, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
+    DEV_CAROL_UPN, DEV_GROUP_FI_ID,
+};
+use perch_server::store::AuditEventRecord;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -52,9 +52,9 @@ impl TestHarness {
             jwt_secret: TEST_JWT_SECRET.to_string(),
             dev_auth,
             apps,
-            source: Arc::new(agent_devbox_source::MemoryHost::new()),
-            templates: Arc::new(agent_devbox_server::apps::templates::TemplateSet::default()),
-            app_settings: agent_devbox_server::apps::AppSettings::default(),
+            source: Arc::new(perch_source::MemoryHost::new()),
+            templates: Arc::new(perch_server::apps::templates::TemplateSet::default()),
+            app_settings: perch_server::apps::AppSettings::default(),
         };
         Self {
             router: api_router(api_state.clone()),

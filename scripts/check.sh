@@ -33,7 +33,7 @@ else
 fi
 
 echo "==> helm lint and template"
-chart=deploy/helm/agent-devbox
+chart=deploy/helm/perch
 rendered() { helm template test "$chart" "$@"; }
 # The chart must fail, for the reason given first.
 refused() {
@@ -69,7 +69,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 if [[ -z "${TEST_DATABASE_URL:-}" ]]; then
   echo "==> disposable PostgreSQL (TEST_DATABASE_URL is not set)"
-  postgres="agent-devbox-check-$$-$RANDOM"
+  postgres="perch-check-$$-$RANDOM"
   trap 'docker rm --force --volumes "$postgres" >/dev/null' EXIT
   docker run --detach --name "$postgres" --env POSTGRES_PASSWORD=check \
     --publish 127.0.0.1::5432 postgres:16-alpine >/dev/null
@@ -87,8 +87,8 @@ cargo test --locked --workspace -- --test-threads=4
 
 echo "==> server with Kerberos"
 if printf '#include <gssapi/gssapi.h>' | cc -E - >/dev/null 2>&1; then
-  cargo clippy --locked -p agent-devbox-server --features kerberos --all-targets -- -D warnings
-  cargo test --locked -p agent-devbox-server --features kerberos -- --test-threads=4
+  cargo clippy --locked -p perch-server --features kerberos --all-targets -- -D warnings
+  cargo test --locked -p perch-server --features kerberos -- --test-threads=4
 else
   missing "krb5 headers (libkrb5-dev)"
 fi

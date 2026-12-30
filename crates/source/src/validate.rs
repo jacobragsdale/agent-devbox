@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use agent_devbox_protocol::{is_valid_project_path, limits, reasons, FrozenFile, RejectedFile};
+use perch_protocol::{is_valid_project_path, limits, reasons, FrozenFile, RejectedFile};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -54,7 +54,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-const DENIED_DIRS: &[&str] = agent_devbox_protocol::SAVE_IGNORED_DIRS;
+const DENIED_DIRS: &[&str] = perch_protocol::SAVE_IGNORED_DIRS;
 
 const DENIED_SUFFIXES: &[&str] = &[
     ".pem", ".key", ".pfx", ".p12", ".kdbx", ".sqlite", ".sqlite3", ".db", ".parquet", ".xlsx",
@@ -155,7 +155,7 @@ const CREDENTIAL_IN_URL: &str = "credential in a connection URL";
 /// On a line, turns off the two generic rules ([`HARD_CODED_CREDENTIAL`] and
 /// [`CREDENTIAL_IN_URL`]) for that line. A known token format or a private key block is
 /// refused whatever the line says.
-pub const ALLOW_SECRET_SCAN_MARKER: &str = "adb:allow-secret-scan";
+pub const ALLOW_SECRET_SCAN_MARKER: &str = "perch:allow-secret-scan";
 
 /// Words that only describe a value, as in `your-password-here` or `changeme`.
 const PLACEHOLDER_WORDS: &[&str] = &[

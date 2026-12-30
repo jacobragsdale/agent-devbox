@@ -1,8 +1,8 @@
 #!/usr/local/bin/python3 -I
 """Shows one app in this container as a release would, and checks it, each time a controller sends its files.
 
-    ADB_PREVIEW_TOKEN_SHA256=<64 lowercase hex digits> adb-preview
-    ADB_PREVIEW_TOKEN_FILE=/path/to/token adb-preview
+    PERCH_PREVIEW_TOKEN_SHA256=<64 lowercase hex digits> perch-preview
+    PERCH_PREVIEW_TOKEN_FILE=/path/to/token perch-preview
 
 The first form gives only the SHA-256 of the control token's ASCII text, so the container holds no secret. The second names
 a file with the token itself. One of the two is needed; with both, the digest counts. It does not start with neither, with
@@ -55,7 +55,7 @@ Steps, on two CPUs: build the pages, start the backend and swap (`ready`), then 
 type check and both test suites together (`finished`). What one side's files decide is not run again while they stay the
 same: a change in backend/ keeps the built pages, the type check and the page tests that passed, and the reverse.
 
-The packages come from the image (/opt/adb-deps), where the template's own lockfiles were installed. An app whose frozen
+The packages come from the image (/opt/perch-deps), where the template's own lockfiles were installed. An app whose frozen
 dependency files differ from the template's is refused with a message that names them, as a release refuses it.
 """
 
@@ -98,11 +98,11 @@ PAGES = WORK / "pages"
 APPS = WORK / "apps"
 SCRATCH = WORK / "scratch"
 NODE_CACHE = WORK / ".cache" / "node"
-DEPS = Path("/opt/adb-deps")
+DEPS = Path("/opt/perch-deps")
 MODULES = DEPS / "frontend" / "node_modules"
 PYTHON = DEPS / "backend" / ".venv" / "bin" / "python"
-SEED_NODE_CACHE = Path("/opt/adb/node-cache")
-HELPERS = Path("/usr/local/lib/adb-preview")
+SEED_NODE_CACHE = Path("/opt/perch/node-cache")
+HELPERS = Path("/usr/local/lib/perch-preview")
 
 MAX_BODY = 24 * 1024 * 1024
 MAX_FILES = 5000
@@ -114,7 +114,7 @@ KEPT_DIRS = {"node_modules", ".venv", "dist"}
 KEPT_PAGES = 3
 
 CHECKS = ("page build", "types", "page tests", "API tests", "page opens")
-CHECK_SECONDS = float(os.environ.get("ADB_PREVIEW_CHECK_SECONDS") or 45)
+CHECK_SECONDS = float(os.environ.get("PERCH_PREVIEW_CHECK_SECONDS") or 45)
 BUILD_SECONDS = 60
 START_SECONDS = 20
 OPEN_SECONDS = 30
@@ -135,7 +135,7 @@ RELEASE_ENV = {
 
 
 def log(text: str) -> None:
-    print(f"adb-preview: {text}", file=sys.stderr, flush=True)
+    print(f"perch-preview: {text}", file=sys.stderr, flush=True)
 
 
 def cpu_count() -> int:
@@ -162,7 +162,7 @@ def tool_env(scratch: Path) -> dict[str, str]:
         "DEBUG_PRINT_LIMIT": "60000",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONFAULTHANDLER": "1",
-        "PLAYWRIGHT_BROWSERS_PATH": "/opt/adb/ms-playwright",
+        "PLAYWRIGHT_BROWSERS_PATH": "/opt/perch/ms-playwright",
     }
 
 
@@ -1913,7 +1913,7 @@ class Preview:
         lines = job.scratch / "page-tests.jsonl"
         argv = [MODULES / ".bin" / "vp", "test", "run", f"--maxWorkers={cpu_count()}"]
         argv += [f"--reporter={HELPERS / 'vitest-reporter.mjs'}"]
-        env = tool_env(job.scratch) | {"ADB_PREVIEW_TESTS": str(lines)}
+        env = tool_env(job.scratch) | {"PERCH_PREVIEW_TESTS": str(lines)}
         result = await self.processes.run(argv, REPO / "frontend", env, CHECK_SECONDS)
         ok = result.code == 0
         detail = (
@@ -1975,7 +1975,7 @@ class Preview:
         child, before = app.child, app.child.output.total if app.child else 0
         starts = app.starts
         argv = [
-            "adb-screenshot",
+            "perch-screenshot",
             f"http://127.0.0.1:{APP_PORT}{path}",
             out,
             "--settle-ms",
@@ -2363,24 +2363,24 @@ class Control:
 
 def read_token_digest() -> bytes:
     """The SHA-256 of the control token, from either variable. Both are taken out of the environment."""
-    digest_text = os.environ.pop("ADB_PREVIEW_TOKEN_SHA256", None)
-    token_file = os.environ.pop("ADB_PREVIEW_TOKEN_FILE", None)
+    digest_text = os.environ.pop("PERCH_PREVIEW_TOKEN_SHA256", None)
+    token_file = os.environ.pop("PERCH_PREVIEW_TOKEN_FILE", None)
     if digest_text is not None:
         if not re.fullmatch(r"[0-9a-f]{64}", digest_text):
             raise SystemExit(
-                "adb-preview: ADB_PREVIEW_TOKEN_SHA256 must be 64 lowercase hex digits"
+                "perch-preview: PERCH_PREVIEW_TOKEN_SHA256 must be 64 lowercase hex digits"
             )
         return bytes.fromhex(digest_text)
     if not token_file:
         raise SystemExit(
-            "adb-preview: set ADB_PREVIEW_TOKEN_SHA256 or ADB_PREVIEW_TOKEN_FILE"
+            "perch-preview: set PERCH_PREVIEW_TOKEN_SHA256 or PERCH_PREVIEW_TOKEN_FILE"
         )
     try:
         token = Path(token_file).read_text("ascii").strip()
     except (OSError, ValueError) as error:
-        raise SystemExit(f"adb-preview: cannot read the token: {error}") from error
+        raise SystemExit(f"perch-preview: cannot read the token: {error}") from error
     if len(token) < 16:
-        raise SystemExit("adb-preview: the token must have at least 16 characters")
+        raise SystemExit("perch-preview: the token must have at least 16 characters")
     return hashlib.sha256(token.encode()).digest()
 
 

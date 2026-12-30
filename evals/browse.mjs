@@ -1,10 +1,10 @@
 // One page opened as one person: reads {user, url, steps} on stdin, prints what the page says and shows as JSON.
 // Everything the browser may reach is the lab, on 127.0.0.1:$PORT. Any other name fails at once, unasked.
-import { chromium } from "/opt/adb/tools/node_modules/playwright-core/index.mjs";
+import { chromium } from "/opt/perch/tools/node_modules/playwright-core/index.mjs";
 let text = "";
 for await (const chunk of process.stdin) text += chunk;
 const ask = JSON.parse(text);
-const lab = ["*.contoso-apps.test", "*.contoso-review.test", "devbox.contoso.test"].map((n) => `MAP ${n} 127.0.0.1:${process.env.PORT}`);
+const lab = ["*.contoso-apps.test", "*.contoso-review.test", "perch.contoso.test"].map((n) => `MAP ${n} 127.0.0.1:${process.env.PORT}`);
 const browser = await chromium.launch({ args: ["--disable-dev-shm-usage", "--disable-gpu", `--host-resolver-rules=${[...lab, "MAP * ~NOTFOUND"].join(",")}`] });
 // Work signs people in with Windows. The lab's server takes a name instead.
 const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { "x-dev-user": ask.user } });

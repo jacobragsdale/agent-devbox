@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{
-    stamps, BuildEvidence, BuildRef, CheckResult, DesiredDeployment, PreviewCheckState,
-    PreviewReport, PreviewState, SourceSnapshot,
-};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::Utc;
+use perch_protocol::{
+    stamps, BuildEvidence, BuildRef, CheckResult, DesiredDeployment, PreviewCheckState,
+    PreviewReport, PreviewState, SourceSnapshot,
+};
 use sha2::{Digest, Sha256};
 
 use crate::api::{read_token, ApiClient};
@@ -251,7 +251,7 @@ impl ArtifactSource for PodBuilds {
 
         let now = Utc::now();
         let layer = layer(&app_files(&source, pages)?, now.timestamp().unsigned_abs())?;
-        let label = |name: &str| format!("io.agent-devbox.{name}");
+        let label = |name: &str| format!("io.perch.{name}");
         let labels = BTreeMap::from([
             (
                 "org.opencontainers.image.revision".to_string(),
@@ -308,11 +308,11 @@ mod tests {
     use crate::manifests::tests::config;
     use crate::manifests::Resources;
     use crate::memory::{MemoryCluster, MemoryRegistry};
-    use agent_devbox_protocol::{BuiltOutcome, Envelope, SourceFile, Target};
     use axum::extract::State;
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use axum::{Json, Router};
+    use perch_protocol::{BuiltOutcome, Envelope, SourceFile, Target};
     use serde_json::{json, Value};
 
     struct World {

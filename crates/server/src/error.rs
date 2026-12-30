@@ -4,7 +4,7 @@ use axum::Json;
 use serde::Serialize;
 use serde_json::Value;
 
-use agent_devbox_protocol::{Envelope, ErrorBody, ErrorCode};
+use perch_protocol::{Envelope, ErrorBody, ErrorCode};
 
 /// Unified server error that converts directly into the protocol JSON `Envelope`.
 #[derive(Debug, Clone)]

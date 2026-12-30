@@ -70,7 +70,7 @@ pub async fn run_doctor(client: &ApiClient, state_dir: &Path) -> DoctorReport {
     };
     let auth_hint = match client.auth() {
         AuthMode::Negotiate if !cfg!(windows) => Some(
-            "Windows sign-in needs Windows; against a development server, set AGENT_DEVBOX_DEV_USER."
+            "Windows sign-in needs Windows; against a development server, set PERCH_DEV_USER."
                 .to_string(),
         ),
         _ => None,

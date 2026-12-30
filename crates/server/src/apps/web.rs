@@ -151,8 +151,8 @@ mod tests {
             "sha256:abababababab"
         );
         assert_eq!(
-            origin_of("https://devbox.example.com/x/").as_deref(),
-            Some("https://devbox.example.com")
+            origin_of("https://perch.example.com/x/").as_deref(),
+            Some("https://perch.example.com")
         );
         assert_eq!(
             normalize_host("Ops.Example.NET:443").as_deref(),

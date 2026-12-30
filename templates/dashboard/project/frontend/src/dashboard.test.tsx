@@ -1,4 +1,4 @@
-/* Page tests, run by `agent-devbox push` in a Node DOM (happy-dom). mockApi answers /api with the handlers below, so
+/* Page tests, run by `perch push` in a Node DOM (happy-dom). mockApi answers /api with the handlers below, so
  * these tests need no backend. Keep the sample rows in the shape backend/app/main.py returns, and in the order the page
  * should show them: the handlers do not sort or filter.
  *

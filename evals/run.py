@@ -11,7 +11,7 @@ never from what the agent says, except where the answer is the point.
 
 Several labs play side by side (--jobs), each scenario against a service of its own.
 
-Transcripts, pictures and results go to ~/.cache/agent-devbox-evals/<label>/.
+Transcripts, pictures and results go to ~/.cache/perch-evals/<label>/.
 """
 
 import argparse
@@ -30,7 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab import ROOT, SLOT, E, EvalLab
 
-OUT = Path.home() / ".cache/agent-devbox-evals"
+OUT = Path.home() / ".cache/perch-evals"
 TOOLS = [
     "awk",
     "basename",
@@ -157,9 +157,9 @@ class Agent:
         self.home = folder.parent / f"{folder.name}-home"
         folder.mkdir(parents=True, exist_ok=True)
         self.home.mkdir(exist_ok=True)
-        skill = folder / ".claude/skills/agent-devbox"
+        skill = folder / ".claude/skills/perch"
         if not skill.exists():
-            shutil.copytree(ROOT / "skills/desktop/skills/agent-devbox", skill)
+            shutil.copytree(ROOT / "skills/desktop/skills/perch", skill)
         binary = os.path.realpath(shutil.which("claude"))
         args = [
             "bwrap",
@@ -215,14 +215,14 @@ class Agent:
             "/opt/claude",
             "--ro-bind",
             str(lab.cli_program),
-            "/usr/local/bin/agent-devbox",
+            "/usr/local/bin/perch",
             "--chdir",
             "/home/user/work",
             "--clearenv",
         ]
         env = {
             "HOME": "/home/user", "PATH": "/usr/local/bin:/usr/bin", "LANG": "C.UTF-8", "SHELL": "/bin/bash", "USER": "user",
-            "AGENT_DEVBOX_URL": lab.url, "AGENT_DEVBOX_DEV_USER": user, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "PERCH_URL": lab.url, "PERCH_DEV_USER": user, "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
             "NO_PROXY": "127.0.0.1", "DISABLE_AUTOUPDATER": "1",
         }  # fmt: skip
         for key, value in env.items():
@@ -527,7 +527,7 @@ def main():
         ]
         lab = sp.Popen(
             command,
-            env=os.environ | {"ADB_EVALS_SLOT": str(slot)},
+            env=os.environ | {"PERCH_EVALS_SLOT": str(slot)},
             stdin=sp.PIPE,
             stdout=sp.PIPE,
             text=True,

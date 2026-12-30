@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::process::{Command, Output};
 
-use agent_devbox_protocol::{ExitCode, ReconcileReport};
 use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use perch_protocol::{ExitCode, ReconcileReport};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -46,9 +46,9 @@ async fn restored_service() -> String {
 }
 
 async fn run(state: &TempDir, url: &str, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-devbox"));
-    cmd.env("AGENT_DEVBOX_STATE_DIR", state.path())
-        .env("AGENT_DEVBOX_DEV_USER", "alice@contoso.com")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_perch"));
+    cmd.env("PERCH_STATE_DIR", state.path())
+        .env("PERCH_DEV_USER", "alice@contoso.com")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .current_dir(state.path())
         .args(["--url", url])
@@ -77,7 +77,7 @@ async fn identity_and_doctor() {
 #[tokio::test]
 async fn a_pending_restore_names_the_reconcile_command() {
     let (url, dir) = (restored_service().await, TempDir::new().unwrap());
-    let command = "agent-devbox admin reconcile --after-restore";
+    let command = "perch admin reconcile --after-restore";
 
     let status = run(&dir, &url, &["--json", "status", "tracker"]).await;
     assert_eq!(

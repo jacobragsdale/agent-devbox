@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_devbox_protocol::{is_valid_project_path, FrozenFile, SAVE_IGNORED_DIRS};
-use agent_devbox_source::validate::sha256_hex;
-use agent_devbox_source::CommitFile;
 use anyhow::{bail, Context};
+use perch_protocol::{is_valid_project_path, FrozenFile, SAVE_IGNORED_DIRS};
+use perch_source::validate::sha256_hex;
+use perch_source::CommitFile;
 use serde::Deserialize;
 
 pub const TEMPLATE_MANIFEST: &str = "template.toml";

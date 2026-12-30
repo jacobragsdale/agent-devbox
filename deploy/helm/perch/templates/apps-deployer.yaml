@@ -9,7 +9,7 @@ inbound port. It polls the API with a bearer token. See docs/apps.md, "Pieces".
 {{- range $target := list "dev" "prod" }}
 {{- $d := index $common $target }}
 {{- if $d.enabled }}
-{{- $name := printf "agent-devbox-deployer-%s" $target }}
+{{- $name := printf "perch-deployer-%s" $target }}
 {{- $ns := default $.Values.namespace $d.namespace }}
 {{- $keys := $d.secretKeys }}
 {{- $workDir := clean $common.workDir }}
@@ -28,8 +28,8 @@ inbound port. It polls the API with a bearer token. See docs/apps.md, "Pieces".
 {{- if not (has $replicas (list 0 1)) }}
 {{- fail (printf "apps.deployer.%s.replicas must be 0 or 1: two deployers on one target would race" $target) }}
 {{- end }}
-{{- $annotations := include "agent-devbox.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
-{{- $authAnnotations := include "agent-devbox.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
+{{- $annotations := include "perch.apps.ingressAnnotations" (dict "root" $ "appNamespace" $d.appNamespace) | fromYaml }}
+{{- $authAnnotations := include "perch.apps.authIngressAnnotations" (dict "root" $) | fromYaml }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -37,8 +37,8 @@ metadata:
   name: {{ $d.serviceAccountName }}
   namespace: {{ $ns }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 ---
 # Exactly what the deployer applies and observes, in its own app namespace only.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -47,8 +47,8 @@ metadata:
   name: {{ $name }}
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
@@ -69,8 +69,8 @@ metadata:
   name: {{ $name }}
   namespace: {{ $d.appNamespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 subjects:
   - kind: ServiceAccount
     name: {{ $d.serviceAccountName }}
@@ -86,8 +86,8 @@ metadata:
   name: {{ $name }}
   namespace: {{ $ns }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 spec:
   replicas: {{ $replicas }}
   # Never two deployers of one target at once.
@@ -95,13 +95,13 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: agent-devbox
-      app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+      app.kubernetes.io/name: perch
+      app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: agent-devbox
-        app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+        app.kubernetes.io/name: perch
+        app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
     spec:
       serviceAccountName: {{ $d.serviceAccountName }}
       automountServiceAccountToken: true
@@ -126,14 +126,14 @@ spec:
             - --target
             - {{ $target }}
             - --api-url
-            - {{ include "agent-devbox.apps.apiUrl" $ | quote }}
+            - {{ include "perch.apps.apiUrl" $ | quote }}
             - --token-file
             - /run/secrets/deployer/token
             - --namespace
             - {{ $d.appNamespace }}
             # App hosts must be exactly one label under this domain.
             - --apps-domain
-            - {{ include "agent-devbox.apps.domain" (index $.Values.apps.domains $target) | quote }}
+            - {{ include "perch.apps.domain" (index $.Values.apps.domains $target) | quote }}
             - --registry
             - {{ $d.registry | quote }}
             {{- if $keys.registryAuth }}
@@ -334,20 +334,20 @@ metadata:
   name: {{ $name }}
   namespace: {{ $ns }}
   labels:
-    app.kubernetes.io/name: agent-devbox
-    app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+    app.kubernetes.io/name: perch
+    app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: agent-devbox
-      app.kubernetes.io/component: {{ $name | trimPrefix "agent-devbox-" }}
+      app.kubernetes.io/name: perch
+      app.kubernetes.io/component: {{ $name | trimPrefix "perch-" }}
   policyTypes:
     - Ingress
     - Egress
   egress:
-    {{- include "agent-devbox.apps.dnsEgress" $ | nindent 4 }}
+    {{- include "perch.apps.dnsEgress" $ | nindent 4 }}
     {{- if $common.apiEgress.cidrs }}
-    {{- include "agent-devbox.apps.cidrEgress" $common.apiEgress | nindent 4 }}
+    {{- include "perch.apps.cidrEgress" $common.apiEgress | nindent 4 }}
     {{- else if $.Values.api.enabled }}
     - to:
         - namespaceSelector:
@@ -355,7 +355,7 @@ spec:
               kubernetes.io/metadata.name: {{ $.Values.namespace }}
           podSelector:
             matchLabels:
-              app.kubernetes.io/name: agent-devbox
+              app.kubernetes.io/name: perch
               app.kubernetes.io/component: api
       ports:
         - protocol: TCP
@@ -366,11 +366,11 @@ spec:
     {{- if not $common.kubeApiEgress.cidrs }}
     {{- fail "apps.deployer.kubeApiEgress.cidrs is required: the deployer must reach the Kubernetes API server" }}
     {{- end }}
-    {{- include "agent-devbox.apps.cidrEgress" $common.kubeApiEgress | nindent 4 }}
+    {{- include "perch.apps.cidrEgress" $common.kubeApiEgress | nindent 4 }}
     {{- if not $d.registryEgress.cidrs }}
     {{- fail (printf "apps.deployer.%s.registryEgress.cidrs is required" $target) }}
     {{- end }}
-    {{- include "agent-devbox.apps.cidrEgress" $d.registryEgress | nindent 4 }}
+    {{- include "perch.apps.cidrEgress" $d.registryEgress | nindent 4 }}
     {{- if and (eq $target "dev") $d.preview.images }}
     # The runner in each preview and build pod.
     - to:
@@ -379,7 +379,7 @@ spec:
               kubernetes.io/metadata.name: {{ $d.appNamespace }}
           podSelector:
             matchExpressions:
-              - {key: agent-devbox.io/target, operator: In, values: [preview, build]}
+              - {key: perch.io/target, operator: In, values: [preview, build]}
       ports:
         - protocol: TCP
           port: 9000
@@ -388,7 +388,7 @@ spec:
     {{- if not $d.github.egress.cidrs }}
     {{- fail "apps.deployer.dev.github.egress.cidrs is required with artifactSource github" }}
     {{- end }}
-    {{- include "agent-devbox.apps.cidrEgress" $d.github.egress | nindent 4 }}
+    {{- include "perch.apps.cidrEgress" $d.github.egress | nindent 4 }}
     {{- end }}
 {{- end }}
 {{- end }}

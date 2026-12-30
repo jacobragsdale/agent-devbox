@@ -10,9 +10,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{BuiltOutcome, DesiredDeployment, ObservedReport, Target};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use perch_protocol::{BuiltOutcome, DesiredDeployment, ObservedReport, Target};
 use tokio::sync::{watch, Notify};
 
 use crate::api::ApiClient;
@@ -407,15 +407,15 @@ mod tests {
     use crate::cluster::Kind;
     use crate::manifests::tests::{config, desired, digest};
     use crate::memory::{MemoryCluster, MemoryRegistry};
-    use agent_devbox_protocol::{
-        DesiredResponse, DesiredState, Envelope, ObservedAck, ObservedState, Target,
-    };
     use axum::body::Bytes;
     use axum::extract::State;
     use axum::http::{HeaderMap, Method, StatusCode, Uri};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
+    use perch_protocol::{
+        DesiredResponse, DesiredState, Envelope, ObservedAck, ObservedState, Target,
+    };
     use serde_json::{json, Value};
 
     #[derive(Debug, Clone)]

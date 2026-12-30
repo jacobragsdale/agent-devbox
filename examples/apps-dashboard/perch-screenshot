@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Takes one screenshot of a page with the image's headless Chromium and reports what went wrong while it loaded.
 //
-//   adb-screenshot URL OUT.png [--width 1366] [--height 900] [--settle-ms 15000]
+//   perch-screenshot URL OUT.png [--width 1366] [--height 900] [--settle-ms 15000]
 //
 // Prints one JSON object: { path, width, height, elapsed_ms, page_errors, problems, blank, text }. `page_errors` holds
 // console errors, uncaught exceptions, failed requests and responses of 400 or more, as text. `problems` holds the same
@@ -10,7 +10,7 @@
 // that shows a reason in place of its data. `blank` is true when the page shows
 // no text and no picture; `text` is the start of the text it shows. The page counts as loaded once no request has been
 // in flight for 750 ms, or after --settle-ms, whichever comes first. Exit status 0 when the file was written.
-import { chromium } from "/opt/adb/tools/node_modules/playwright-core/index.mjs";
+import { chromium } from "/opt/perch/tools/node_modules/playwright-core/index.mjs";
 
 function parse(argv) {
   const options = { height: 900, settleMs: 15000, width: 1366 };
@@ -28,7 +28,7 @@ function parse(argv) {
     else positional.push(arg);
   }
   if (positional.length !== 2 || !Number.isFinite(options.width) || !Number.isFinite(options.height)) {
-    process.stderr.write("usage: adb-screenshot URL OUT.png [--width N] [--height N] [--settle-ms N]\n");
+    process.stderr.write("usage: perch-screenshot URL OUT.png [--width N] [--height N] [--settle-ms N]\n");
     process.exit(2);
   }
   return { ...options, out: positional[1], url: positional[0] };
@@ -82,7 +82,7 @@ function seen() {
 const shown = { blank: false, text: "" };
 const browser = await chromium.launch({
   args: ["--disable-dev-shm-usage", "--disable-gpu"],
-  executablePath: process.env.ADB_CHROMIUM || undefined,
+  executablePath: process.env.PERCH_CHROMIUM || undefined,
 });
 try {
   const page = await browser.newPage({ viewport: { height, width } });

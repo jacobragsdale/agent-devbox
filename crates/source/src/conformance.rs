@@ -1,7 +1,7 @@
 //! One behavioural test that every [`SourceHost`] must pass.
 
-use agent_devbox_protocol::stamps;
 use chrono::TimeZone;
+use perch_protocol::stamps;
 
 use crate::host::*;
 use crate::memory::git_blob_id;

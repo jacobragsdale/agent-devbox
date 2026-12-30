@@ -1,7 +1,7 @@
 //! An app's folder on the builder's computer: what belongs in a save, what changed since the
 //! last one, and how newer saved work is brought in without losing anyone's changes.
 //!
-//! `.adb/app.json` says which app the folder is, which saved version it was last in step
+//! `.perch/app.json` says which app the folder is, which saved version it was last in step
 //! with, and which files the platform keeps. It holds no credential, and the server address
 //! in it is only compared with the configured one: sign-in never goes to an address that a
 //! folder names.
@@ -10,18 +10,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agent_devbox_protocol::{
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use perch_protocol::{
     is_at_or_below, is_valid_project_path, limits, reasons, ErrorCode, RejectedFile, SaveRequest,
     SourceFile, SourceSnapshot, DEPENDENCY_FILES, REFERENCE_DIR, SAVE_IGNORED_DIRS,
 };
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, CliResult};
 
-pub const STATE_DIR: &str = ".adb";
+pub const STATE_DIR: &str = ".perch";
 const STATE_FILE: &str = "app.json";
 const SCREENSHOT_FILE: &str = "screenshot.png";
 /// Files an operating system leaves behind. Skipped without a word.
@@ -123,7 +123,7 @@ impl FolderState {
                 CliError::with_hint(
                     ErrorCode::RuntimeError,
                     format!("`{}` is damaged: {e}", path.display()),
-                    "Get the app again into a new folder with `agent-devbox pull <app> --folder <new folder>`, then copy your changes over.",
+                    "Get the app again into a new folder with `perch pull <app> --folder <new folder>`, then copy your changes over.",
                 )
             })?;
             return Ok(Some((dir.to_path_buf(), state)));
@@ -577,7 +577,7 @@ mod tests {
             app_id: "k3x9q2m7a1bc".into(),
             slug: "tracker".into(),
             name: "Tracker".into(),
-            server: "https://devbox.example.com/".into(),
+            server: "https://perch.example.com/".into(),
             commit: String::new(),
             files: BTreeMap::new(),
             executable: BTreeSet::new(),

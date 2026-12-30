@@ -5,7 +5,7 @@
 
 It holds the workflow to these rules:
   - Shape: top-level keys only name, run-name, on, permissions, concurrency and jobs (no top-level env or
-    defaults); run-name exactly `adb-release ${{ inputs.release_id }}`; top-level permissions `{}`; concurrency keyed
+    defaults); run-name exactly `perch-release ${{ inputs.release_id }}`; top-level permissions `{}`; concurrency keyed
     on inputs.release_id; workflow_dispatch only, with the five string inputs; jobs fetch and build, each with only
     the keys needs, runs-on, timeout-minutes, permissions and steps (so no job-level if, uses or secrets, no
     container, services, environment, env, strategy or outputs), and the expected runs-on label.
@@ -74,7 +74,7 @@ ARTIFACT_KEYS = {
         "compression-level",
     },
 }
-CONTENT_APP_SECRETS = ("ADB_CONTENT_APP_ID", "ADB_CONTENT_APP_KEY")
+CONTENT_APP_SECRETS = ("PERCH_CONTENT_APP_ID", "PERCH_CONTENT_APP_KEY")
 BUILD_FORBIDDEN = (
     "docker login",
     "az acr",
@@ -218,9 +218,9 @@ def check(source: str, name: str = "workflow") -> list[str]:
             fail(f"id-token appears in top-level `{node.key}`", node.line)
 
     run_name = top.get("run-name")
-    if run_name is None or run_name.value != "adb-release ${{ inputs.release_id }}":
+    if run_name is None or run_name.value != "perch-release ${{ inputs.release_id }}":
         fail(
-            "run-name must be exactly `adb-release ${{ inputs.release_id }}`",
+            "run-name must be exactly `perch-release ${{ inputs.release_id }}`",
             run_name.line if run_name else None,
         )
     permissions = top.get("permissions")
@@ -404,21 +404,21 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
     return [
         (
             "content App secret",
-            mutate(src, "secrets.ADB_FETCH_APP_KEY", "secrets.ADB_CONTENT_APP_KEY"),
-            "ADB_CONTENT_APP_KEY",
+            mutate(src, "secrets.PERCH_FETCH_APP_KEY", "secrets.PERCH_CONTENT_APP_KEY"),
+            "PERCH_CONTENT_APP_KEY",
         ),
         (
             "content App name in a comment",
             src.replace(
-                "name: app-release\n", "name: app-release # ADB_CONTENT_APP_ID\n"
+                "name: app-release\n", "name: app-release # PERCH_CONTENT_APP_ID\n"
             ),
-            "ADB_CONTENT_APP_ID",
+            "PERCH_CONTENT_APP_ID",
         ),
         (
             "top-level env with a secret",
             src.replace(
                 "\npermissions: {}\n",
-                "\nenv:\n  TOKEN: ${{ secrets.ADB_FETCH_APP_KEY }}\n\npermissions: {}\n",
+                "\nenv:\n  TOKEN: ${{ secrets.PERCH_FETCH_APP_KEY }}\n\npermissions: {}\n",
                 1,
             ),
             "top-level `env`",
@@ -436,8 +436,8 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "github.token in build env",
             mutate(
                 src,
-                "          ADB_TEMPLATE_VERSION:",
-                "          GH: ${{ github.token }}\n          ADB_TEMPLATE_VERSION:",
+                "          PERCH_TEMPLATE_VERSION:",
+                "          GH: ${{ github.token }}\n          PERCH_TEMPLATE_VERSION:",
                 "build",
             ),
             "github.token",
@@ -446,8 +446,8 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "secrets in build env",
             mutate(
                 src,
-                "          ADB_TEMPLATE_VERSION:",
-                "          K: ${{ secrets.ADB_FETCH_APP_KEY }}\n          ADB_TEMPLATE_VERSION:",
+                "          PERCH_TEMPLATE_VERSION:",
+                "          K: ${{ secrets.PERCH_FETCH_APP_KEY }}\n          PERCH_TEMPLATE_VERSION:",
                 "build",
             ),
             "`secrets` appears in job build",
@@ -650,15 +650,15 @@ def fixtures(src: str) -> list[tuple[str, str, str]]:
             "build uses a cache",
             mutate(
                 src,
-                "          ADB_TEMPLATE_VERSION:",
-                "          CACHE: type=gha\n          ADB_TEMPLATE_VERSION:",
+                "          PERCH_TEMPLATE_VERSION:",
+                "          CACHE: type=gha\n          PERCH_TEMPLATE_VERSION:",
                 "build",
             ),
             "must not use type=gha",
         ),
         (
             "run-name changed",
-            src.replace(f"run-name: adb-release {R}", f"run-name: release {R}", 1),
+            src.replace(f"run-name: perch-release {R}", f"run-name: release {R}", 1),
             "run-name",
         ),
         (

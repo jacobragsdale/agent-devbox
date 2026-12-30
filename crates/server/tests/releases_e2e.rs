@@ -8,7 +8,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_devbox_protocol::{
+use axum::body::{to_bytes, Body};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::Router;
+use base64::Engine as _;
+use chrono::Utc;
+use perch_protocol::{
     reasons, AccessChangeResponse, AccessCheckResponse, AdminAppRow, AppCreateResponse,
     AppHistoryResponse, AppStatus, BuildStatus, Catalog, ConfirmationRequired, ConfirmationState,
     ConfirmationView, DesiredPreviews, DesiredResponse, DesiredState, DirectoryKind, Envelope,
@@ -16,36 +21,31 @@ use agent_devbox_protocol::{
     ReleaseListResponse, ReleaseView, RequestedState, SaveRequest, SaveResponse, SourceFile,
     SourceSnapshot, Target, DRAFT_BRANCH, RELEASED_BRANCH,
 };
-use agent_devbox_server::api_routes::{api_router, ApiState};
-use agent_devbox_server::apps::maintenance::apps_tick;
-use agent_devbox_server::apps::release_store::{ObservedOutcome, ObservedUpdate, RESTORE_PENDING};
-use agent_devbox_server::apps::secrets::SecretSource;
-use agent_devbox_server::apps::templates::TemplateSet;
-use agent_devbox_server::apps::{AppSettings, AppStore};
-use agent_devbox_server::auth::{
+use perch_server::api_routes::{api_router, ApiState};
+use perch_server::apps::maintenance::apps_tick;
+use perch_server::apps::release_store::{ObservedOutcome, ObservedUpdate, RESTORE_PENDING};
+use perch_server::apps::secrets::SecretSource;
+use perch_server::apps::templates::TemplateSet;
+use perch_server::apps::{AppSettings, AppStore};
+use perch_server::auth::{
     CachedDirectoryClient, CallerIdentity, StaticDevDirectory, DEV_BOB_PRINCIPAL_ID, DEV_BOB_UPN,
     DEV_CAROL_PRINCIPAL_ID, DEV_CAROL_UPN, DEV_DANA_UPN, DEV_GROUP_ADMIN_ID, DEV_GROUP_FI_ID,
 };
-use agent_devbox_server::store::Store;
-use agent_devbox_source::{BuildRunState, MemoryHost, SourceHost};
-use axum::body::{to_bytes, Body};
-use axum::http::{HeaderMap, Request, StatusCode};
-use axum::Router;
-use base64::Engine as _;
-use chrono::Utc;
+use perch_server::store::Store;
+use perch_source::{BuildRunState, MemoryHost, SourceHost};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const JWT: &str = "test-jwt-secret-0123456789abcdef";
 const ENV: &str = "fi/python-data";
-const PORTAL: &str = "https://devbox.example.com";
+const PORTAL: &str = "https://perch.example.com";
 const PROD_DOMAIN: &str = "apps.example.net";
 const DEV_DOMAIN: &str = "review.example.org";
 const DEV_DEPLOYER: &str = "fixture-dev-deployer-credential";
 const PROD_DEPLOYER: &str = "fixture-prod-deployer-credential";
 const GATEWAY: &str = "fixture-gateway-shared-value";
-const PRELOGIN: &str = "__Host-adb-prelogin";
+const PRELOGIN: &str = "__Host-perch-prelogin";
 /// The platform commit `MemoryHost` reports for every build run.
 const PIPELINE_COMMIT: &str = "0000000000000000000000000000000000000000";
 
@@ -88,7 +88,7 @@ fn person(id: &str, upn: &str, name: &str, groups: &[(&str, &str)]) -> CallerIde
         enabled: true,
         groups: groups
             .iter()
-            .map(|(id, name)| agent_devbox_protocol::GroupRef {
+            .map(|(id, name)| perch_protocol::GroupRef {
                 id: (*id).into(),
                 name: (*name).into(),
             })
@@ -102,7 +102,7 @@ async fn directory() -> Arc<StaticDevDirectory> {
         ERIN_ID,
         ERIN_UPN,
         "Erin Approver",
-        &[(APPROVER_GROUP, "sg-adb-app-approvers")],
+        &[(APPROVER_GROUP, "sg-perch-app-approvers")],
     ))
     .await;
     dir.upsert_user(person(
@@ -573,12 +573,12 @@ impl Lab {
             .await
     }
 
-    /// `/_adb/login` on `host`: the pre-login cookie and the management sign-in URL.
+    /// `/_perch/login` on `host`: the pre-login cookie and the management sign-in URL.
     async fn app_login(&self, host: &str, rd: &str) -> (String, String) {
         let start = self
             .raw(
                 "GET",
-                &format!("/_adb/login?rd={}", enc(rd)),
+                &format!("/_perch/login?rd={}", enc(rd)),
                 &[("x-forwarded-host", host)],
                 Body::empty(),
             )
@@ -625,7 +625,7 @@ impl Lab {
         assert_eq!(login.status, StatusCode::FOUND, "{}", login.text);
         let location = url::Url::parse(&login.header("location").unwrap()).unwrap();
         assert_eq!(location.host_str(), Some(host));
-        assert_eq!(location.path(), "/_adb/callback");
+        assert_eq!(location.path(), "/_perch/callback");
         let path_and_query = format!("{}?{}", location.path(), location.query().unwrap());
         let callback = self.callback(host, &path_and_query, Some(&nonce)).await;
         assert_eq!(callback.status, StatusCode::FOUND, "{}", callback.text);
@@ -642,9 +642,9 @@ impl Lab {
     }
 
     async fn authz(&self, host: &str, session: Option<&str>, method: &str) -> Reply {
-        let cookie = session.map(|s| format!("theme=dark; __Host-adb-session={s}; lang=en"));
+        let cookie = session.map(|s| format!("theme=dark; __Host-perch-session={s}; lang=en"));
         let mut headers = vec![
-            ("x-adb-gateway-secret", GATEWAY),
+            ("x-perch-gateway-secret", GATEWAY),
             ("x-forwarded-host", host),
             ("x-forwarded-uri", "/dashboard"),
             ("x-forwarded-proto", "https"),
@@ -669,7 +669,7 @@ fn csrf_name(subject: &str) -> String {
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect();
-    format!("__Host-adb-csrf-{clean}")
+    format!("__Host-perch-csrf-{clean}")
 }
 
 fn csrf_from(set_cookie: &str, name: &str) -> Option<String> {
@@ -679,7 +679,7 @@ fn csrf_from(set_cookie: &str, name: &str) -> Option<String> {
 }
 
 fn session_from(reply: &Reply) -> Option<String> {
-    reply.cookie("__Host-adb-session")
+    reply.cookie("__Host-perch-session")
 }
 
 fn token_for(target: Target) -> &'static str {
@@ -889,7 +889,7 @@ async fn one_share_leaves_other_requests_and_a_removal_ends_them() {
     let publish = lab.status(&slug).await.pending_confirmations;
     let publish = publish
         .iter()
-        .find(|c| c.kind == agent_devbox_protocol::ConfirmationKind::Release)
+        .find(|c| c.kind == perch_protocol::ConfirmationKind::Release)
         .unwrap()
         .id
         .clone();
@@ -1219,8 +1219,7 @@ async fn a_release_goes_from_a_save_to_review_to_production() {
     assert!(reply.status == StatusCode::NOT_FOUND || reply.status == StatusCode::FORBIDDEN);
 
     // Reviews expire: the periodic pass stops them and drops their grants.
-    let later =
-        Utc::now() + chrono::Duration::hours(agent_devbox_protocol::limits::REVIEW_TTL_HOURS + 1);
+    let later = Utc::now() + chrono::Duration::hours(perch_protocol::limits::REVIEW_TTL_HOURS + 1);
     let tick = apps_tick(&lab.state, later).await;
     assert_eq!(tick.reviews_stopped, 2);
     let desired = lab.desired(Target::Dev).await;
@@ -1669,7 +1668,7 @@ async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
     assert_eq!(lab.view(DEV_CAROL_UPN, &prod).await, StatusCode::FORBIDDEN);
     lab.confirm(DEV_BOB_UPN, &owner_id).await;
     assert_eq!(lab.view(DEV_CAROL_UPN, &prod).await, StatusCode::OK);
-    let list: agent_devbox_protocol::AccessListResponse = lab
+    let list: perch_protocol::AccessListResponse = lab
         .ok(
             "GET",
             &format!("/api/v1/apps/{slug}/access"),
@@ -1681,12 +1680,11 @@ async fn confirmations_refuse_forgery_replay_expiry_and_drift() {
         .grants
         .iter()
         .any(|g| g.principal_id == DEV_CAROL_PRINCIPAL_ID
-            && g.scope == agent_devbox_protocol::AccessScope::Prod));
+            && g.scope == perch_protocol::AccessScope::Prod));
 
     // An approver who owns the app cannot approve their own audience.
     let lab2 =
-        Lab::with(|s| s.approver_group = Some(agent_devbox_server::auth::DEV_GROUP_FI_ID.into()))
-            .await;
+        Lab::with(|s| s.approver_group = Some(perch_server::auth::DEV_GROUP_FI_ID.into())).await;
     let mut cluster2 = Cluster::default();
     let (_, slug2) = live_app(&lab2, &mut cluster2, "Self Approved").await;
     let resp = lab2
@@ -1712,7 +1710,7 @@ async fn revocation_takes_effect_at_the_next_request() {
         .dev_dir
         .set_groups(
             DEV_CAROL_PRINCIPAL_ID,
-            vec![agent_devbox_protocol::GroupRef {
+            vec![perch_protocol::GroupRef {
                 id: VIEWERS_GROUP.into(),
                 name: VIEWERS_NAME.into(),
             }],
@@ -1850,7 +1848,7 @@ async fn rollback_switches_production_and_restores_no_access() {
     let pending: ConfirmationRequired = data(reply.json());
     assert_eq!(
         pending.confirmation.kind,
-        agent_devbox_protocol::ConfirmationKind::Rollback
+        perch_protocol::ConfirmationKind::Rollback
     );
     assert_eq!(
         lab.desired(Target::Prod)
@@ -2036,7 +2034,7 @@ async fn pause_stops_everything_and_resume_restores_it() {
             Some(json!({ "reason": "data review" })),
         )
         .await;
-    assert_eq!(row.app.state, agent_devbox_protocol::AppState::Paused);
+    assert_eq!(row.app.state, perch_protocol::AppState::Paused);
 
     assert_eq!(
         lab.authz(&prod, Some(&owner), "GET").await.status,
@@ -2155,7 +2153,7 @@ async fn pause_stops_everything_and_resume_restores_it() {
     assert_eq!(resumed.status, StatusCode::SEE_OTHER, "{}", resumed.text);
 
     let app = lab.parts.apps.get_app(&app_id).await.unwrap().unwrap();
-    assert_eq!(app.state, agent_devbox_protocol::AppState::Active);
+    assert_eq!(app.state, perch_protocol::AppState::Active);
     let desired = lab.desired(Target::Prod).await;
     let serve = desired
         .deployments
@@ -2455,8 +2453,7 @@ async fn deployer_reports_count_only_for_what_the_api_requested() {
     let tracked = lab.release(&slug, 3).await;
     let reply = lab.built(&tracked, &digest(3)).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-    let later =
-        Utc::now() + chrono::Duration::hours(agent_devbox_protocol::limits::REVIEW_TTL_HOURS + 1);
+    let later = Utc::now() + chrono::Duration::hours(perch_protocol::limits::REVIEW_TTL_HOURS + 1);
     // Recorded with a time past the review's end, as a late report would be.
     let outcome = lab
         .parts
@@ -2642,7 +2639,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
         .raw(
             "GET",
             "/gateway/v1/authz",
-            &[("x-adb-gateway-secret", GATEWAY)],
+            &[("x-perch-gateway-secret", GATEWAY)],
             Body::empty(),
         )
         .await;
@@ -2653,7 +2650,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
             ("x-forwarded-method", "GET"),
         ];
         if let Some(s) = secret {
-            headers.push(("x-adb-gateway-secret", s));
+            headers.push(("x-perch-gateway-secret", s));
         }
         let reply = lab
             .raw("GET", "/gateway/v1/authz", &headers, Body::empty())
@@ -2669,7 +2666,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
         assert_eq!(reply.status, StatusCode::FOUND);
         assert_eq!(
             reply.header("location"),
-            Some(format!("https://{host}/_adb/login?rd=%2Fdashboard"))
+            Some(format!("https://{host}/_perch/login?rd=%2Fdashboard"))
         );
     }
     assert_eq!(
@@ -2681,11 +2678,11 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
         StatusCode::FOUND
     );
 
-    // /_adb/login answers only on app-shaped hosts.
+    // /_perch/login answers only on app-shaped hosts.
     let reply = lab
         .raw(
             "GET",
-            "/_adb/login?rd=%2F",
+            "/_perch/login?rd=%2F",
             &[("x-forwarded-host", "portal.contoso.com")],
             Body::empty(),
         )
@@ -2693,7 +2690,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert!(reply.cookie(PRELOGIN).is_none());
 
-    // The management hop needs the normal sign-in, and a state made by /_adb/login for
+    // The management hop needs the normal sign-in, and a state made by /_perch/login for
     // exactly this host.
     let (nonce, login_path) = lab.app_login(&prod, "/x").await;
     let reply = lab.raw("GET", &login_path, &[], Body::empty()).await;
@@ -2760,7 +2757,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
         .collect::<Vec<_>>();
     let session_cookie = set
         .iter()
-        .find(|c| c.starts_with("__Host-adb-session="))
+        .find(|c| c.starts_with("__Host-perch-session="))
         .unwrap();
     for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
         assert!(session_cookie.contains(attr), "{session_cookie}");
@@ -2796,19 +2793,19 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
 
     // Allowed: the user header is set by the API and the app gets no cookie at all.
     let mut headers = vec![
-        ("x-adb-gateway-secret", GATEWAY),
+        ("x-perch-gateway-secret", GATEWAY),
         ("x-forwarded-host", prod.as_str()),
         ("x-forwarded-uri", "/"),
         ("x-forwarded-method", "GET"),
-        ("x-adb-user", "mallory@contoso.com"),
+        ("x-perch-user", "mallory@contoso.com"),
     ];
-    let cookie = format!("theme=dark; __Host-adb-session={session}; lang=en");
+    let cookie = format!("theme=dark; __Host-perch-session={session}; lang=en");
     headers.push(("cookie", &cookie));
     let reply = lab
         .raw("GET", "/gateway/v1/authz", &headers, Body::empty())
         .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("x-adb-user").as_deref(), Some(DEV_BOB_UPN));
+    assert_eq!(reply.header("x-perch-user").as_deref(), Some(DEV_BOB_UPN));
     assert_eq!(reply.header("cookie").as_deref(), Some(""));
     // A service worker script is refused even for the owner.
     headers.push(("service-worker", "script"));
@@ -2875,7 +2872,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
     let out = lab
         .raw(
             "GET",
-            "/_adb/logout",
+            "/_perch/logout",
             &[("x-forwarded-host", &prod)],
             Body::empty(),
         )
@@ -2892,7 +2889,7 @@ async fn the_gateway_checks_secret_host_session_and_cookies() {
             Request::builder()
                 .uri("/gateway/v1/authz")
                 .header("x-forwarded-host", "x.apps.example.net")
-                .header("x-adb-gateway-secret", GATEWAY)
+                .header("x-perch-gateway-secret", GATEWAY)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3152,7 +3149,7 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.state, agent_devbox_protocol::AppState::Paused);
+    assert_eq!(stored.state, perch_protocol::AppState::Paused);
     assert!(
         stored
             .pause_reason
@@ -3171,7 +3168,7 @@ async fn a_restore_drill_rediscovers_what_runs_and_suspends_every_grant() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(quiet_app.state, agent_devbox_protocol::AppState::Paused);
+    assert_eq!(quiet_app.state, perch_protocol::AppState::Paused);
     assert!(quiet_app.prod_revision >= quiet_stamp);
     assert!(
         report.notes.iter().any(|n| n.contains(&quiet)),
@@ -3279,7 +3276,7 @@ async fn a_restore_adopts_the_orders_given_after_the_backup() {
     };
     // The pause survives, on the release production was last told to run.
     let moved_app = app(moved_id.clone()).await;
-    assert_eq!(moved_app.state, agent_devbox_protocol::AppState::Paused);
+    assert_eq!(moved_app.state, perch_protocol::AppState::Paused);
     let desired = restored.desired(Target::Prod).await;
     let entry = desired
         .deployments
@@ -3302,7 +3299,7 @@ async fn a_restore_adopts_the_orders_given_after_the_backup() {
         (fresh_app.env_id.as_str(), fresh_app.sbu.as_str()),
         (ENV, "fi")
     );
-    assert_eq!(fresh_app.state, agent_devbox_protocol::AppState::Active);
+    assert_eq!(fresh_app.state, perch_protocol::AppState::Active);
     assert_eq!(fresh_app.owner_id, DEV_BOB_PRINCIPAL_ID);
     assert_eq!(
         restored.status(&fresh).await.live.map(|l| l.number),
@@ -3821,7 +3818,7 @@ async fn a_platform_failure_is_replaced_by_the_next_report() {
 /// One person's previews and unbuilt releases never take everybody's room.
 #[tokio::test]
 async fn one_owner_has_only_so_many_previews_and_waiting_builds() {
-    let lab = Lab::with(|s| s.builds = agent_devbox_server::apps::Builds::Deployer).await;
+    let lab = Lab::with(|s| s.builds = perch_server::apps::Builds::Deployer).await;
     let running = || async {
         let list = "/deployer/v1/dev/previews";
         let all: DesiredPreviews = data(lab.deployer("GET", list, DEV_DEPLOYER, None).await.json());
@@ -3877,7 +3874,7 @@ async fn one_owner_has_only_so_many_previews_and_waiting_builds() {
 /// builds in a pod of its own and reports.
 #[tokio::test]
 async fn the_dev_deployer_builds_a_release_from_its_saved_commit() {
-    let lab = Lab::with(|s| s.builds = agent_devbox_server::apps::Builds::Deployer).await;
+    let lab = Lab::with(|s| s.builds = perch_server::apps::Builds::Deployer).await;
     let app = lab.create("Pod Build").await.app;
     let commit = lab.save(&app.slug, "save-1", "one").await;
     let release = lab.deploy_ok(&app.slug, "deploy-1").await;

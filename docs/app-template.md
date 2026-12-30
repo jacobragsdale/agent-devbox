@@ -28,7 +28,7 @@ table, a detail page per milestone and one chart. The owner's agent changes it f
 | --- | --- |
 | `PROJECT.md` | The brief: purpose, decisions, limitations, unfinished work. The agent keeps it current. |
 | `AGENTS.md` | How to work on the app: where things are, the preview-check-save loop, common changes, the rules. |
-| `devbox.toml` | Preview, screenshot and check commands. |
+| `perch.toml` | Preview, screenshot and check commands. |
 | `scripts/dev.sh` | The preview: installs on first open, runs FastAPI and Vite, stops both on SIGTERM. |
 | `.gitignore` | `SAVE_IGNORED_DIRS`, screenshots and `.env` files. |
 | `frontend/package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` | Frozen. |
@@ -53,17 +53,17 @@ Five files are frozen: `frontend/package.json`, `frontend/pnpm-lock.yaml`, `fron
 byte for byte.
 
 - **Save** refuses a change to one (the server hashes them from `template.toml` of the app's template version).
-- **Preview**: the development image has the lockfiles' packages installed at `/opt/adb-deps`, and `adb-preview` uses
-  them as they are. It refuses an app whose frozen files differ and names the files. `adb-app-install` installs them into
+- **Preview**: the development image has the lockfiles' packages installed at `/opt/perch-deps`, and `perch-preview` uses
+  them as they are. It refuses an app whose frozen files differ and names the files. `perch-app-install` installs them into
   a mounted project offline, with install scripts off. There is no network, so `pnpm add` or `uv add` cannot fetch
   anything.
 - **Release**: the recipe recomputes the hashes from `templates/dashboard/template.toml` in the pipeline's own copy
   and refuses the tree before installing anything. The install steps see only the five frozen files (and the Basis UI
   tarball); app code is copied in afterwards and runs with no network.
 
-**Basis UI** is not on a registry: `package.json` names `file:/opt/adb/vendor/basis-ui-0.1.0.tgz`, and pnpm records it
+**Basis UI** is not on a registry: `package.json` names `file:/opt/perch/vendor/basis-ui-0.1.0.tgz`, and pnpm records it
 in the lockfile as a path relative to `frontend/`, with its integrity hash. So the project must sit at
-`/work/repo/frontend` and the tarball at `/opt/adb/vendor/basis-ui-0.1.0.tgz` wherever it installs: the development
+`/work/repo/frontend` and the tarball at `/opt/perch/vendor/basis-ui-0.1.0.tgz` wherever it installs: the development
 image, the recipe and `relock.sh` all use those paths. The tarball is not committed. Its SHA-256 is in
 `vendor.sha256` (`9c1e4822…6cda` for 0.1.0, Basis UI commit 4521f79); every consumer checks it.
 
@@ -85,7 +85,7 @@ The pipeline builds one template version: `build.sh` refuses an app whose `templ
 `template.toml`. Moving the template moves every app's next release with it, so an app on the old version needs its
 frozen files upgraded (the server's job) or a pipeline commit that still has the old version.
 
-## devbox.toml
+## perch.toml
 
 The commands that preview, screenshot and check the app, each run with `bash -lc` in `/work/repo`. Only
 `scripts/preview-test.sh` reads it; [the preview runner](#the-preview-runner) has its own fixed steps. The schema:
@@ -95,8 +95,8 @@ The commands that preview, screenshot and check the app, each run with `bash -lc
 command = "scripts/dev.sh"
 health_path = "/"         # default "/"; healthy is a 2xx or 3xx from 127.0.0.1
 
-[screenshot]              # optional; gets ADB_SCREENSHOT_URL, _OUT, _WIDTH and _HEIGHT
-command = 'adb-screenshot "$ADB_SCREENSHOT_URL" "$ADB_SCREENSHOT_OUT" --width "$ADB_SCREENSHOT_WIDTH" --height "$ADB_SCREENSHOT_HEIGHT"'
+[screenshot]              # optional; gets PERCH_SCREENSHOT_URL, _OUT, _WIDTH and _HEIGHT
+command = 'perch-screenshot "$PERCH_SCREENSHOT_URL" "$PERCH_SCREENSHOT_OUT" --width "$PERCH_SCREENSHOT_WIDTH" --height "$PERCH_SCREENSHOT_HEIGHT"'
 
 [[check]]                 # up to 20, run in order
 name = "typecheck"        # 1-64 characters, unique
@@ -104,13 +104,13 @@ command = "cd frontend && node_modules/.bin/tsc --noEmit"
 timeout_secs = 300        # default 120, 1-900
 ```
 
-The preview must serve port 5173; `PORT` and `ADB_PREVIEW_PORT` are set to it. Unknown keys are ignored; the file
+The preview must serve port 5173; `PORT` and `PERCH_PREVIEW_PORT` are set to it. Unknown keys are ignored; the file
 is at most 64 KiB. The template's checks are `install`, `typecheck`,
 `frontend tests`, `frontend build` and `backend tests`, the same steps the recipe runs.
 
 The template sets `[screenshot]` because the page renders after `load` and the chart draws in a worker. Chromium's
 own `--screenshot` captured a blank page at 1 CPU and loading placeholders at 2 CPUs;
-`adb-screenshot` waits until no request has been in flight for 750 ms and captured the finished page every time.
+`perch-screenshot` waits until no request has been in flight for 750 ms and captured the finished page every time.
 
 ## The development image
 
@@ -121,33 +121,33 @@ locally.
 | --- | --- |
 | `/usr/local/bin/node`, `npm`, `pnpm` | Node 26.15.1 (from the pinned official image), pnpm 12.18.0 |
 | `/usr/local/bin/python3`, `uv` | CPython 3.12.15 managed by uv 0.13.1 |
-| `/opt/adb/vendor/` | `basis-ui-0.1.0.tgz` and `vendor.sha256`, checked at build |
-| `/opt/adb/pnpm-store`, `/opt/adb/pnpm-cache` | Every package `pnpm-lock.yaml` names, and pnpm's metadata cache (its supply-chain check reads it, offline too) |
-| `/opt/adb/uv-cache` | Every wheel `uv.lock` names |
-| `/opt/adb/ms-playwright`, `/usr/local/bin/chrome-headless-shell` | Playwright 1.65.0's headless shell (Chrome for Testing 158), with its libraries and fonts |
-| `/usr/local/bin/adb-app-install` | Installs `frontend/node_modules` and `backend/.venv` offline from the store and cache |
-| `/usr/local/bin/adb-screenshot` | One screenshot with Playwright; prints `{blank, elapsed_ms, height, page_errors, path, problems, text, width}` |
-| `/opt/adb-deps/frontend`, `/opt/adb-deps/backend` | The template's packages, installed. Hard links into the store, so they take little room of their own |
-| `/usr/local/bin/adb-preview`, `/usr/local/lib/adb-preview/` | [The preview runner](#the-preview-runner) and its Vite settings, Vitest reporter and source map reader |
-| `/opt/adb/node-cache` | Compiled code of the build tools, which each preview starts from |
+| `/opt/perch/vendor/` | `basis-ui-0.1.0.tgz` and `vendor.sha256`, checked at build |
+| `/opt/perch/pnpm-store`, `/opt/perch/pnpm-cache` | Every package `pnpm-lock.yaml` names, and pnpm's metadata cache (its supply-chain check reads it, offline too) |
+| `/opt/perch/uv-cache` | Every wheel `uv.lock` names |
+| `/opt/perch/ms-playwright`, `/usr/local/bin/chrome-headless-shell` | Playwright 1.65.0's headless shell (Chrome for Testing 158), with its libraries and fonts |
+| `/usr/local/bin/perch-app-install` | Installs `frontend/node_modules` and `backend/.venv` offline from the store and cache |
+| `/usr/local/bin/perch-screenshot` | One screenshot with Playwright; prints `{blank, elapsed_ms, height, page_errors, path, problems, text, width}` |
+| `/opt/perch-deps/frontend`, `/opt/perch-deps/backend` | The template's packages, installed. Hard links into the store, so they take little room of their own |
+| `/usr/local/bin/perch-preview`, `/usr/local/lib/perch-preview/` | [The preview runner](#the-preview-runner) and its Vite settings, Vitest reporter and source map reader |
+| `/opt/perch/node-cache` | Compiled code of the build tools, which each preview starts from |
 
 Everything a command needs is in `/usr/local/bin` or `/usr/bin`, because `bash -lc` resets `PATH` from
-`/etc/profile`. The build's last step runs with `--network=none` and proves two things: that `adb-app-install` needs no
+`/etc/profile`. The build's last step runs with `--network=none` and proves two things: that `perch-app-install` needs no
 network, and that the pages built with the preview runner's settings are byte for byte those of a release-style build.
 The image is 1.81 GB uncompressed.
 
 ## The preview runner
 
-`adb-preview` shows one app as a release would and checks it, each time a controller sends its files. It is the
-container's first process, with no init in front. `adb-preview --help` documents its HTTP API, which this summarizes:
+`perch-preview` shows one app as a release would and checks it, each time a controller sends its files. It is the
+container's first process, with no init in front. `perch-preview --help` documents its HTTP API, which this summarizes:
 
 | Port | What |
 | --- | --- |
 | 8080 | The app: its built pages and API from its own FastAPI process. A new version takes over once it built and answers `/healthz`; until then the last good one stays. |
 | 9000 | Control: `POST /v1/apply` takes the complete project, `GET /v1/report` waits for news on a commit, `GET /v1/pages` hands out the commit's built pages, `GET /v1/shot` takes a picture of any page, `GET /healthz` needs no token. |
 
-**Token:** `ADB_PREVIEW_TOKEN_SHA256` holds the SHA-256 of the control token, so the container holds no secret.
-`ADB_PREVIEW_TOKEN_FILE` names a file with the token itself instead, which app code can read. The checks inform and are no
+**Token:** `PERCH_PREVIEW_TOKEN_SHA256` holds the SHA-256 of the control token, so the container holds no secret.
+`PERCH_PREVIEW_TOKEN_FILE` names a file with the token itself instead, which app code can read. The checks inform and are no
 security control: app code runs as the same user and can misreport its own checks. Containment is the control.
 
 **Pages for a release:** the runner keeps the SHA-256 of every built file in its own memory, from before any backend or
@@ -171,10 +171,10 @@ Python process may hold 640 MiB; a watchdog stops the largest step before the co
 pipeline/recipe/build.sh SRC_DIR APP_ID RELEASE_ID REPO_ID SOURCE_COMMIT RUN_ID RUN_ATTEMPT PIPELINE_COMMIT OUT_DIR
 ```
 
-Environment: `ADB_BASIS_UI_TGZ` (required), `ADB_TEMPLATE_VERSION` (the app's; must equal `template.toml`),
-`ADB_BUILDX_BUILDER` (else a fresh docker-container builder is created and removed: no shared cache),
-`ADB_BUILD_MEMORY` and `ADB_BUILD_CPUS` for that builder (4g, 2), `ADB_NPM_REGISTRY`, `ADB_UV_INDEX_URL`,
-`ADB_BUILDKIT_IMAGE`, and for checks `ADB_IMAGE_TAG`, `ADB_KEEP_IMAGE`, `ADB_SMOKE_CONTAINER`.
+Environment: `PERCH_BASIS_UI_TGZ` (required), `PERCH_TEMPLATE_VERSION` (the app's; must equal `template.toml`),
+`PERCH_BUILDX_BUILDER` (else a fresh docker-container builder is created and removed: no shared cache),
+`PERCH_BUILD_MEMORY` and `PERCH_BUILD_CPUS` for that builder (4g, 2), `PERCH_NPM_REGISTRY`, `PERCH_UV_INDEX_URL`,
+`PERCH_BUILDKIT_IMAGE`, and for checks `PERCH_IMAGE_TAG`, `PERCH_KEEP_IMAGE`, `PERCH_SMOKE_CONTAINER`.
 
 Steps, each a BuildKit target and a check in the evidence:
 
@@ -220,7 +220,7 @@ HEAD, or `local` when `pipeline/` or `templates/` has uncommitted changes.
 ## The release workflow
 
 `.github/workflows/app-release.yml`, dispatched by the server with `release_id`, `app_id`, `repo_id`, `source_commit`
-and `template_version`. `run-name` is `adb-release <release_id>`, so the server finds its run; top-level permissions are
+and `template_version`. `run-name` is `perch-release <release_id>`, so the server finds its run; top-level permissions are
 `{}`; runs of one release are serialized; every action is pinned to a commit SHA; inputs reach shell only through
 `env:`, and the fetch job checks them against strict patterns before anything else runs.
 
@@ -234,8 +234,8 @@ private repository needs for the checkout). The build job gets the recipe as an 
 
 | Job | Holds | Does |
 | --- | --- | --- |
-| `fetch` | the fetch App's `ADB_FETCH_APP_ID` and `ADB_FETCH_APP_KEY`; `permissions: contents: read` | Checks out the platform repository at the workflow's own commit and packs the recipe with `pipeline/recipe-bundle.sh` (`PIPELINE_COMMIT`, `pipeline/recipe/`, `pipeline/source-tree.py`, `template.toml`, `vendor.sha256` and the frozen files). Signs a fetch App JWT with openssl, mints an installation token for `repository_ids: [repo_id]` with `contents: read`, checks the repository is in `vars.ADB_APPS_ORG` and its `adb-app-id` custom property is `app_id`, downloads the commit's tarball, and `pipeline/source-tree.py` checks git's commit ID in it, refuses links, special files and paths outside the tree, and writes a normalized `source.tar`. Uploads `recipe-<release_id>` and `source-<release_id>` (1 day). Runs nothing from the tree. |
-| `build` | nothing: `permissions: {}`, no checkout, no secrets, no id-token, no registry login, no cache | Downloads `recipe-<release_id>` and `source-<release_id>`, checks the recipe's `PIPELINE_COMMIT` is `GITHUB_SHA`, unpacks the tree, fetches the Basis UI tarball from `vars.ADB_BASIS_UI_URL` and checks it, runs the recipe's `build.sh` with the run's ID, attempt and `GITHUB_SHA` (recorded as `pipeline_commit`). Uploads `image-<release_id>` holding exactly `image.tar` and `evidence.json` (3 days), and `build-logs-<release_id>`. |
+| `fetch` | the fetch App's `PERCH_FETCH_APP_ID` and `PERCH_FETCH_APP_KEY`; `permissions: contents: read` | Checks out the platform repository at the workflow's own commit and packs the recipe with `pipeline/recipe-bundle.sh` (`PIPELINE_COMMIT`, `pipeline/recipe/`, `pipeline/source-tree.py`, `template.toml`, `vendor.sha256` and the frozen files). Signs a fetch App JWT with openssl, mints an installation token for `repository_ids: [repo_id]` with `contents: read`, checks the repository is in `vars.PERCH_APPS_ORG` and its `perch-app-id` custom property is `app_id`, downloads the commit's tarball, and `pipeline/source-tree.py` checks git's commit ID in it, refuses links, special files and paths outside the tree, and writes a normalized `source.tar`. Uploads `recipe-<release_id>` and `source-<release_id>` (1 day). Runs nothing from the tree. |
+| `build` | nothing: `permissions: {}`, no checkout, no secrets, no id-token, no registry login, no cache | Downloads `recipe-<release_id>` and `source-<release_id>`, checks the recipe's `PIPELINE_COMMIT` is `GITHUB_SHA`, unpacks the tree, fetches the Basis UI tarball from `vars.PERCH_BASIS_UI_URL` and checks it, runs the recipe's `build.sh` with the run's ID, attempt and `GITHUB_SHA` (recorded as `pipeline_commit`). Uploads `image-<release_id>` holding exactly `image.tar` and `evidence.json` (3 days), and `build-logs-<release_id>`. |
 
 No job can push an image. The dev deployer imports `image-<release_id>` (`crates/deployer/src/artifacts.rs`).
 
@@ -243,9 +243,9 @@ No job can push an image. The dev deployer imports `image-<release_id>` (`crates
 
 | Script | What |
 | --- | --- |
-| `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`adb-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `preview-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`ADB_BASIS_UI_TGZ`). |
+| `scripts/template-check.sh [--keep]` | Real builds, one at a time on one builder (`perch-template-check-builder`, 4 GiB, 2 CPUs): the development image; (a) render and hold the tree to the save rules; (b) `preview-test.sh` at 1 CPU and 1536 MiB; (c) commit to a scratch bare repository and build through `local-build.sh`, then check `status.json`, `evidence.json` and the OCI layout blob by blob; (d) run the image read-only with no network; (e) a changed frozen file is refused; (f) a probe as a postinstall script and in app code. Scratch: `target-scratch/template-check/`. Removes what it creates by exact name. Needs the Basis UI tarball (`PERCH_BASIS_UI_TGZ`). |
 | `scripts/preview-test.sh [--cpus N] [--memory-mib N]` | The preview loop in the development image with no network: cold start, a page and an API value through Vite, a screenshot, stopping the preview, every check; memory and CPU per phase from the container's cgroup. |
-| `scripts/preview-runner-test.py [--mount] [--details]` | `adb-preview` in the development image under a cluster's limits, with a read-only root and no network: edits to each side, every kind of failure, a newer version overtaking an older one, wrong tokens, paths that escape, tests that hang, eat memory or go for the runner. Prints the seconds to `ready` and to `finished` for each. Builds nothing: `--image` names the image, `--mount` tests this checkout's runner in it. |
+| `scripts/preview-runner-test.py [--mount] [--details]` | `perch-preview` in the development image under a cluster's limits, with a read-only root and no network: edits to each side, every kind of failure, a newer version overtaking an older one, wrong tokens, paths that escape, tests that hang, eat memory or go for the runner. Prints the seconds to `ready` and to `finished` for each. Builds nothing: `--image` names the image, `--mount` tests this checkout's runner in it. |
 | `scripts/pipeline-check.py` | The workflow's rules: top-level and job keys from an allowlist (no top-level `env` or `defaults`, no job-level `uses`, `secrets`, `environment` or `container`), the expected `runs-on` per job, exact permissions per job (`id-token` nowhere), `secrets` only in fetch, no `github.token`, no content App secret names, the input check first in fetch and `needs: fetch` on build, an allowlist of SHA-pinned actions per job (so no checkout in build), exactly the artifact names each job may download or upload, no expressions in `run:`, no YAML anchors and no flow collections. Then it runs 38 rule-breaking copies of the workflow and fails unless each is refused for its rule, then actionlint if it is installed. |
 
 ## Measured
@@ -258,7 +258,7 @@ peak process memory 976 MiB.
 | --- | --- |
 | Development image build, empty builder | 109 s; 1.81 GB; offline install inside the build 10-11 s |
 | Preview at 1 CPU, 1536 MiB, no network: cold start (first-open install, then Vite and FastAPI healthy) | 5.2-5.9 s (install 2 s) |
-| Screenshot with `[screenshot]` (`adb-screenshot`) | 2.6-3.3 s |
+| Screenshot with `[screenshot]` (`perch-screenshot`) | 2.6-3.3 s |
 | Checks: install, typecheck, frontend tests, frontend build, backend tests | 0.2, 1.4, 2.8, 5.2, 0.9 s; 10.1-10.5 s in all |
 | Peak process memory (anon) | 841-866 MiB, while Vite, FastAPI and Chromium all ran; 519 MiB in `vp build` |
 | `memory.peak` | 1532-1536 MiB, the limit: page cache fills it and is reclaimed. No OOM kill in any run. |
@@ -285,21 +285,21 @@ image store.
 
 ## PORT
 
-- Internal mirrors: `NPM_REGISTRY` / `ADB_NPM_REGISTRY` / `vars.ADB_NPM_REGISTRY`, `UV_INDEX_URL` /
-  `ADB_UV_INDEX_URL` / `vars.ADB_UV_INDEX_URL`, `UV_PYTHON_INSTALL_MIRROR`, `PLAYWRIGHT_DOWNLOAD_HOST`, the Debian
-  mirror, and the images `node`, `python`, `ghcr.io/astral-sh/uv` and `moby/buildkit` (`ADB_BUILDKIT_IMAGE`,
-  `vars.ADB_BUILDKIT_IMAGE`).
+- Internal mirrors: `NPM_REGISTRY` / `PERCH_NPM_REGISTRY` / `vars.PERCH_NPM_REGISTRY`, `UV_INDEX_URL` /
+  `PERCH_UV_INDEX_URL` / `vars.PERCH_UV_INDEX_URL`, `UV_PYTHON_INSTALL_MIRROR`, `PLAYWRIGHT_DOWNLOAD_HOST`, the Debian
+  mirror, and the images `node`, `python`, `ghcr.io/astral-sh/uv` and `moby/buildkit` (`PERCH_BUILDKIT_IMAGE`,
+  `vars.PERCH_BUILDKIT_IMAGE`).
 - Lockfiles: `uv.lock` records the URL of every wheel it names (here `files.pythonhosted.org`), and `uv sync --frozen`
   downloads from those URLs. At work, run `relock.sh --fresh` with `UV_INDEX_URL` set to the internal mirror, so the
   lock names the mirror, then cut a template version. `pnpm-lock.yaml` names no registry and follows `NPM_REGISTRY`.
 - Base images: `BASE_IMAGE` (Debian) and `UV_IMAGE` in `examples/apps-dashboard/Dockerfile`, and the corporate root CA.
-- Basis UI tarball source: the internal feed or artifact store that publishes it; `vars.ADB_BASIS_UI_URL` for the
+- Basis UI tarball source: the internal feed or artifact store that publishes it; `vars.PERCH_BASIS_UI_URL` for the
   workflow (reachable without credentials from the build job), the `vendor` build context for the development image.
 - Registry retention: keep untagged manifests from purges, since releases run by digest.
-- Fetch App: a third GitHub App with repository contents read only, installed on `vars.ADB_APPS_ORG`; its client ID
-  and private key as `ADB_FETCH_APP_ID` and `ADB_FETCH_APP_KEY` in the platform repository. The content App's key is
+- Fetch App: a third GitHub App with repository contents read only, installed on `vars.PERCH_APPS_ORG`; its client ID
+  and private key as `PERCH_FETCH_APP_ID` and `PERCH_FETCH_APP_KEY` in the platform repository. The content App's key is
   never stored there. If the plan allows, also keep the two secrets in an environment limited to the dispatch ref
-  (hardening on top; nothing relies on it). The `adb-app-id` custom property on app repositories.
+  (hardening on top; nothing relies on it). The `perch-app-id` custom property on app repositories.
 - Runners: ephemeral (just-in-time) runners only, since buildx's docker-container builder runs privileged on the
   runner; a separate pool for the build job, which runs app code, apart from fetch, which holds the fetch App key. Set
   the labels in `runs-on` and in `RUNS_ON` in `scripts/pipeline-check.py`.

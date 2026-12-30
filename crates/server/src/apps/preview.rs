@@ -7,17 +7,17 @@
 
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{
-    app_routes, limits, reasons, AppState, DesiredPreview, DesiredPreviews, ErrorCode,
-    PreviewReport, PreviewRequest, PreviewScreenshot, PreviewState, PreviewView, SourceSnapshot,
-    Target,
-};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use perch_protocol::{
+    app_routes, limits, reasons, AppState, DesiredPreview, DesiredPreviews, ErrorCode,
+    PreviewReport, PreviewRequest, PreviewScreenshot, PreviewState, PreviewView, SourceSnapshot,
+    Target,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -442,7 +442,7 @@ async fn source_handler(
 }
 
 fn bounded(text: &str) -> String {
-    let clean = agent_devbox_protocol::redact_text(text, &[]);
+    let clean = perch_protocol::redact_text(text, &[]);
     if clean.chars().count() <= MAX_DETAIL_CHARS {
         return clean;
     }

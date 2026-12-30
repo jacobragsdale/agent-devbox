@@ -3,21 +3,21 @@ api:
   enabled: false
 apps:
   enabled: true
-  managementHost: devbox.contoso.internal
+  managementHost: perch.contoso.internal
   domains:
     dev: contoso-apps-dev.example.com
     prod: contoso-apps.example.net
   gateway:
     namespace: traefik
-    authzUrl: https://devbox.contoso.internal/gateway/v1/authz
+    authzUrl: https://perch.contoso.internal/gateway/v1/authz
   authService:
-    externalName: devbox.contoso.internal
+    externalName: perch.contoso.internal
     port: 443
     annotations:
       traefik.ingress.kubernetes.io/service.serversscheme: https
       traefik.ingress.kubernetes.io/service.passhostheader: "false"
   deployer:
-    apiUrl: https://devbox.contoso.internal
+    apiUrl: https://perch.contoso.internal
     apiEgress:
       cidrs: ["10.70.0.10/32"]
       ports: [443]

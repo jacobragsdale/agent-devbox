@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use agent_devbox_protocol::{reasons, ErrorCode};
+use perch_protocol::{reasons, ErrorCode};
 use serde_json::json;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 

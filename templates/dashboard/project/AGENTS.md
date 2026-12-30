@@ -1,7 +1,7 @@
 # Working on {{app_name}}
 
 You are changing this app for its owner, who is not a programmer. They say what they want, you change the files, and
-`agent-devbox push` saves them, runs the app and shows you the result.
+`perch push` saves them, runs the app and shows you the result.
 
 **This computer has only the files you may change.** Packages, build settings, tests and servers are on the service, and
 there may be no Python or Node here, so edit with your file tools. Do not install, build or start anything, and do not
@@ -11,7 +11,7 @@ use Git: every push is kept, with its history.
 
 1. Read `PROJECT.md` (what the app is for, what was decided) and the files you will change.
 2. Edit them.
-3. Run `agent-devbox push -m "<what changed>"`. It answers in seconds with the preview link, a picture of the page and
+3. Run `perch push -m "<what changed>"`. It answers in seconds with the preview link, a picture of the page and
    the checks. If a check fails, fix it and push again.
 4. Open the picture and look. Is it what the owner asked for?
 5. Tell the owner what changed in plain words, and give them the preview link.

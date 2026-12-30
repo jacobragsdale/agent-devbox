@@ -8,7 +8,7 @@
 //    Basis UI's stylesheets name (a README, type declarations) and makes the classes they mention. Here the packages are
 //    links to folders outside the project, where it reads only what is named, so those folders are named too.
 //
-// adb-preview passes this file with `vp build --config ... --configLoader native`. Native loading writes no temporary
+// perch-preview passes this file with `vp build --config ... --configLoader native`. Native loading writes no temporary
 // file beside it, so it can stay on the image's read-only root.
 import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
@@ -24,7 +24,7 @@ const scanned = ["src/styles/styles.css", "analytics/styles.css"].flatMap((sheet
 
 const sourcesOfARelease = {
   enforce: "pre",
-  name: "adb-preview:sources",
+  name: "perch-preview:sources",
   transform(code, id) {
     return id.endsWith(".css") && /@import\s+["']@basis\/ui\/styles\.css["']/u.test(code)
       ? { code: `${code}\n${scanned.map((folder) => `@source "${folder}";`).join("\n")}\n`, map: null }

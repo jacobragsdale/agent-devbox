@@ -1,15 +1,13 @@
 use std::sync::Arc;
 
-use agent_devbox_protocol::{
-    routes, Catalog, EnvCheckResponse, EnvListResponse, EnvSpec, WhoamiResponse,
-};
-use agent_devbox_source::SourceHost;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
+use perch_protocol::{routes, Catalog, EnvCheckResponse, EnvListResponse, EnvSpec, WhoamiResponse};
+use perch_source::SourceHost;
 use serde_json::json;
 
 use crate::apps::templates::TemplateSet;
@@ -74,9 +72,7 @@ pub fn api_router(state: ApiState) -> Router {
 }
 
 async fn healthz_handler() -> impl IntoResponse {
-    Json(agent_devbox_protocol::Envelope::ok(
-        json!({ "status": "ok" }),
-    ))
+    Json(perch_protocol::Envelope::ok(json!({ "status": "ok" })))
 }
 
 /// Refuses requests made by a page. A browser adds `Origin` to every cross-site POST; no

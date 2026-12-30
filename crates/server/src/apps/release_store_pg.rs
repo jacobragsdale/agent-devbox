@@ -2,11 +2,11 @@
 //! transaction and locks the app row first, so it serializes with every other change to
 //! the same app.
 
-use agent_devbox_protocol::{
+use chrono::{DateTime, Utc};
+use perch_protocol::{
     limits, AccessScope, AppState, BuildStatus, ConfirmationState, ObservedReport, RequestedState,
     Target,
 };
-use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
@@ -1239,7 +1239,7 @@ impl AppStore {
     /// When the flag was set, if it is set.
     pub async fn get_control_flag(&self, name: &str) -> Result<Option<DateTime<Utc>>, StoreError> {
         let row: Option<(DateTime<Utc>,)> =
-            sqlx::query_as("SELECT set_at FROM adb_control_flags WHERE name = $1")
+            sqlx::query_as("SELECT set_at FROM perch_control_flags WHERE name = $1")
                 .bind(name)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -1248,7 +1248,7 @@ impl AppStore {
 
     pub async fn set_control_flag(&self, name: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO adb_control_flags (name, set_at) VALUES ($1, $2) \
+            "INSERT INTO perch_control_flags (name, set_at) VALUES ($1, $2) \
              ON CONFLICT (name) DO NOTHING",
         )
         .bind(name)
@@ -1259,7 +1259,7 @@ impl AppStore {
     }
 
     pub async fn clear_control_flag(&self, name: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM adb_control_flags WHERE name = $1")
+        sqlx::query("DELETE FROM perch_control_flags WHERE name = $1")
             .bind(name)
             .execute(&self.pool)
             .await?;

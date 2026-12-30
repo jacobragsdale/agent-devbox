@@ -4,23 +4,23 @@
     scripts/apps-e2e.py [--keep] [--skip-build] [--only s1,s2,...]
 
 What runs:
-- PostgreSQL 16 in the container adb-apps-e2e-pg (127.0.0.1, a free port, --memory 512m).
-- The real agent-devbox-server: --dev-auth --source local, the real templates/, deployer token files
+- PostgreSQL 16 in the container perch-apps-e2e-pg (127.0.0.1, a free port, --memory 512m).
+- The real perch-server: --dev-auth --source local, the real templates/, deployer token files
   and a gateway secret file.
-- The real agent-devbox CLI (verbs with --json).
+- The real perch CLI (verbs with --json).
 - The builder's project folder, on this machine: open_app fills it from the source route, and save
   sends the whole folder to the save route, as the owner.
 - A stand-in deployer (StandInDeployer below) that calls the real /deployer/v1/{target} routes with
-  each target's token, sending what agent-devbox-deployer sends. The real one runs in
+  each target's token, sending what perch-deployer sends. The real one runs in
   scripts/apps-cluster-e2e.py.
 - Builds: by default the server's build command is the real pipeline/local-build.sh (behind a
   recorder that writes the names of the variables the build received) on one bounded buildx builder,
-  adb-apps-e2e-builder (4 GiB, 2 CPUs; it pulls base images and packages from public registries).
+  perch-apps-e2e-builder (4 GiB, 2 CPUs; it pulls base images and packages from public registries).
   Its buildx state lives in a scratch DOCKER_CONFIG. --skip-build uses bin/stand-in-build instead,
   which writes status.json, an OCI-layout image.tar and evidence.json the way local-build.sh does.
 
 Scratch lives in target-scratch/apps-e2e/ (removed at the end unless --keep). The containers
-adb-apps-e2e-pg and adb-apps-e2e-backup, the builder adb-apps-e2e-builder (its container and state
+perch-apps-e2e-pg and perch-apps-e2e-backup, the builder perch-apps-e2e-builder (its container and state
 volume) and the BuildKit image when this run pulled it are removed by exact name at the end, and at
 the start if an earlier run left them. Binaries come from $CARGO_TARGET_DIR/debug (or target/debug)
 after `cargo build --locked --workspace --bins` and are copied into scratch.
@@ -56,18 +56,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRATCH = ROOT / "target-scratch" / "apps-e2e"
-PG = "adb-apps-e2e-pg"
-BACKUP = "adb-apps-e2e-backup"
-BUILDER = "adb-apps-e2e-builder"
+PG = "perch-apps-e2e-pg"
+BACKUP = "perch-apps-e2e-backup"
+BUILDER = "perch-apps-e2e-builder"
 BUILDKIT_CONTAINER = f"buildx_buildkit_{BUILDER}0"
 BUILDKIT_VOLUME = f"{BUILDKIT_CONTAINER}_state"
 # Named in s10 so that the real build stops at its first docker step without the network.
-NO_BUILDER = "adb-apps-e2e-offline"
+NO_BUILDER = "perch-apps-e2e-offline"
 VENDOR_TGZ = ROOT / "target-scratch/vendor/basis-ui-0.1.0.tgz"
 BUILDKIT_DIGEST = "sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c"
 BUILDKIT_IMAGE = f"moby/buildkit:v0.34.0@{BUILDKIT_DIGEST}"
 BUILDKIT_REF = f"moby/buildkit@{BUILDKIT_DIGEST}"
-PORTAL = "https://devbox.contoso.test"
+PORTAL = "https://perch.contoso.test"
 PROD_DOMAIN = "apps.contoso-apps.test"
 DEV_DOMAIN = "review.contoso-review.test"
 BOB, CAROL, DANA = "bob@contoso.com", "carol@contoso.com", "dana@contoso.com"
@@ -76,15 +76,15 @@ ENV_ID = "fi/python-data"
 FAILPOINT_EXIT = 86
 SAVE_IGNORED_DIRS = {
     ".git", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".pytest_cache",
-    ".ruff_cache", ".mypy_cache", ".adb", "test-results", "playwright-report", "coverage",
+    ".ruff_cache", ".mypy_cache", ".perch", "test-results", "playwright-report", "coverage",
 }
 # What a browser sends with a form post it navigates to from a page of the same origin.
 BROWSER_POST = {"Origin": PORTAL, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-User": "?1", "Sec-Fetch-Dest": "document"}
 # crates/source/src/local.rs BUILD_ENV and BUILD_ENV_PREFIX.
 BUILD_ENV_ALLOWED = {
-    "PATH", "HOME", "TMPDIR", "LANG", "DOCKER_HOST", "DOCKER_CONFIG", "XDG_RUNTIME_DIR", "ADB_BASIS_UI_TGZ",
-    "ADB_BUILDX_BUILDER", "ADB_BUILDKIT_IMAGE", "ADB_NPM_REGISTRY", "ADB_UV_INDEX_URL", "HTTP_PROXY",
+    "PATH", "HOME", "TMPDIR", "LANG", "DOCKER_HOST", "DOCKER_CONFIG", "XDG_RUNTIME_DIR", "PERCH_BASIS_UI_TGZ",
+    "PERCH_BUILDX_BUILDER", "PERCH_BUILDKIT_IMAGE", "PERCH_NPM_REGISTRY", "PERCH_UV_INDEX_URL", "HTTP_PROXY",
     "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 }
 NO_REDIRECT = urllib.request.build_opener(
@@ -286,7 +286,7 @@ def one_label_under(host, domain):
 
 
 class StandInDeployer:
-    """Calls /deployer/v1/{target}/desired|built|observed as agent-devbox-deployer does
+    """Calls /deployer/v1/{target}/desired|built|observed as perch-deployer does
     (crates/deployer/src/runner.rs): fetch desired; on dev, import pending builds from the
     LocalHost builds directory with the checks of artifacts.rs (DirArtifacts status.json, then
     verify_evidence: bound fields, a non-empty passing check list, image.tar SHA-256) and report the
@@ -520,7 +520,7 @@ class Lab:
         for d in [self.bin, self.logs, self.secrets, self.source, self.home, self.backups,
                   self.docker_config, SCRATCH / "projects", SCRATCH / "cli", SCRATCH / "tmp"]:
             d.mkdir(parents=True, exist_ok=True)
-        for name in ["agent-devbox", "agent-devbox-server", "agent-devbox-deployer"]:
+        for name in ["perch", "perch-server", "perch-deployer"]:
             shutil.copy2(target / name, self.bin / name)
         build = self.bin / "stand-in-build"
         build.write_text(STAND_IN_BUILD)
@@ -547,11 +547,11 @@ class Lab:
     def start_postgres(self):
         remove_container(PG)
         run(["docker", "run", "-d", "--name", PG, "--memory", "512m", "-p", "127.0.0.1::5432",
-             "-e", "POSTGRES_USER=adb", "-e", f"POSTGRES_PASSWORD={self.pg_password}",
-             "-e", "POSTGRES_DB=adb", "postgres:16"])
+             "-e", "POSTGRES_USER=perch", "-e", f"POSTGRES_PASSWORD={self.pg_password}",
+             "-e", "POSTGRES_DB=perch", "postgres:16"])
         out = run(["docker", "port", PG, "5432/tcp"]).stdout.strip().splitlines()[0]
         self.pg_port = int(out.rsplit(":", 1)[1])
-        wait_until(lambda: run(["docker", "exec", PG, "pg_isready", "-h", "127.0.0.1", "-U", "adb", "-d", "adb"],
+        wait_until(lambda: run(["docker", "exec", PG, "pg_isready", "-h", "127.0.0.1", "-U", "perch", "-d", "perch"],
                                check=False).returncode == 0, 60, "PostgreSQL")
         print(f"PostgreSQL 16 in {PG} on 127.0.0.1:{self.pg_port}")
 
@@ -574,24 +574,24 @@ class Lab:
 
     def database_url(self, inside=False):
         host, port = ("127.0.0.1", 5432) if inside else ("127.0.0.1", self.pg_port)
-        return f"postgres://adb:{self.pg_password}@{host}:{port}/adb"
+        return f"postgres://perch:{self.pg_password}@{host}:{port}/perch"
 
     def start_server(self, failpoint=None):
         expect(self.server is None or self.server.poll() is not None, "a server is already running")
         env = self.base_env()
-        env.update(ADB_JWT_SECRET=self.jwt_secret, RUST_LOG="info", TMPDIR=str(SCRATCH / "tmp"),
+        env.update(PERCH_JWT_SECRET=self.jwt_secret, RUST_LOG="info", TMPDIR=str(SCRATCH / "tmp"),
                    # Decoys: the first must reach the build, the second must not.
-                   ADB_BUILD_E2E_MARK="1", ADB_E2E_NOT_FOR_BUILDS="1")
+                   PERCH_BUILD_E2E_MARK="1", PERCH_E2E_NOT_FOR_BUILDS="1")
         if failpoint:
-            env["ADB_FAILPOINT"] = failpoint
+            env["PERCH_FAILPOINT"] = failpoint
         if self.build_mode == "stand-in":
             build_command = self.bin / "record-env-stand-in"
         else:
-            env.update(ADB_BASIS_UI_TGZ=str(VENDOR_TGZ), DOCKER_CONFIG=str(self.docker_config),
-                       ADB_BUILDX_BUILDER=BUILDER if self.build_mode == "real" else NO_BUILDER)
+            env.update(PERCH_BASIS_UI_TGZ=str(VENDOR_TGZ), DOCKER_CONFIG=str(self.docker_config),
+                       PERCH_BUILDX_BUILDER=BUILDER if self.build_mode == "real" else NO_BUILDER)
             build_command = self.bin / "record-env-real"
         args = [
-            self.bin / "agent-devbox-server", "--dev-auth", "--listen", f"127.0.0.1:{self.port}",
+            self.bin / "perch-server", "--dev-auth", "--listen", f"127.0.0.1:{self.port}",
             "--database-url", self.database_url(), "--catalog", ROOT / "catalog/envs.toml",
             "--templates-dir", ROOT / "templates", "--source", "local",
             "--source-local-dir", self.source, "--source-local-build-command", build_command,
@@ -643,7 +643,7 @@ class Lab:
 
     def cli_env(self, user):
         env = self.base_env()
-        env.update(AGENT_DEVBOX_URL=self.url, AGENT_DEVBOX_DEV_USER=user, AGENT_DEVBOX_STATE_DIR=str(SCRATCH / "cli" / user))
+        env.update(PERCH_URL=self.url, PERCH_DEV_USER=user, PERCH_STATE_DIR=str(SCRATCH / "cli" / user))
         return env
 
     def project(self, slug):
@@ -653,8 +653,8 @@ class Lab:
     # -- actors --------------------------------------------------------------------------------
 
     def cli(self, user, *args, timeout=300):
-        """(exit code, envelope) of `agent-devbox --json ARGS`."""
-        proc = run([self.bin / "agent-devbox", "--json", *args], timeout=timeout, check=False,
+        """(exit code, envelope) of `perch --json ARGS`."""
+        proc = run([self.bin / "perch", "--json", *args], timeout=timeout, check=False,
                    env=self.cli_env(user), cwd=SCRATCH)
         with open(self.logs / "cli.log", "a") as log:
             log.write(json.dumps({"user": user, "args": list(map(str, args)), "exit": proc.returncode,
@@ -667,7 +667,7 @@ class Lab:
 
     def cli_ok(self, user, *args, timeout=300):
         code, out = self.cli(user, *args, timeout=timeout)
-        expect(code == 0 and out and out.get("ok"), f"agent-devbox {' '.join(map(str, args))} exited {code}: {out}")
+        expect(code == 0 and out and out.get("ok"), f"perch {' '.join(map(str, args))} exited {code}: {out}")
         return out["data"]
 
     def api(self, user, method, path, body=None, headers=None):
@@ -690,7 +690,7 @@ class Lab:
         return self.ask(BOB, "GET", f"confirmations/{cid}")
 
     def psql(self, sql):
-        return run(["docker", "exec", PG, "psql", "-U", "adb", "-d", "adb", "-tAc", sql]).stdout.strip()
+        return run(["docker", "exec", PG, "psql", "-U", "perch", "-d", "perch", "-tAc", sql]).stdout.strip()
 
     def git(self, repo_id, *args, check=True):
         return run(["git", "--git-dir", self.source / "repos" / f"{repo_id}.git", *args], check=check)
@@ -709,7 +709,7 @@ class Lab:
         expect(status == 200, f"portal GET as {user} answered {status}: {raw[:300]!r}")
         expect(hdrs.get("Referrer-Policy") == "same-origin", f"portal Referrer-Policy is {hdrs.get('Referrer-Policy')!r}")
         cid = url.rsplit("/", 1)[1]
-        name = "__Host-adb-csrf-" + "".join(ch for ch in cid if ch.isascii() and ch.isalnum())[:64]
+        name = "__Host-perch-csrf-" + "".join(ch for ch in cid if ch.isascii() and ch.isalnum())[:64]
         cookie = cookie_named(hdrs, name)
         m = re.search(rb'name="csrf" value="([^"]+)"', raw)
         expect(cookie and m, f"portal page for {user} offers no decision form (cookies {set_cookies(hdrs)})")
@@ -750,9 +750,9 @@ class Lab:
         headers = {"X-Forwarded-Host": host, "X-Forwarded-Uri": uri, "X-Forwarded-Method": method,
                    "X-Forwarded-Proto": "https", **(extra or {})}
         if secret == "right":
-            headers["X-Adb-Gateway-Secret"] = self.gateway_secret
+            headers["X-Perch-Gateway-Secret"] = self.gateway_secret
         elif secret:
-            headers["X-Adb-Gateway-Secret"] = secret
+            headers["X-Perch-Gateway-Secret"] = secret
         if cookie:
             headers["Cookie"] = cookie
         status, hdrs, raw = http("GET", self.url + "/gateway/v1/authz", headers=headers)
@@ -761,37 +761,37 @@ class Lab:
         return status, hdrs, raw
 
     def app_login(self, host, rd="/"):
-        """`/_adb/login` on the app origin: (pre-login cookie, management login query)."""
-        status, hdrs, raw = http("GET", f"{self.url}/_adb/login?rd={urllib.parse.quote(rd, safe='')}",
+        """`/_perch/login` on the app origin: (pre-login cookie, management login query)."""
+        status, hdrs, raw = http("GET", f"{self.url}/_perch/login?rd={urllib.parse.quote(rd, safe='')}",
                                  headers={"X-Forwarded-Host": host, "X-Forwarded-Proto": "https"})
-        expect(status == 302, f"/_adb/login for {host} answered {status}: {raw[:200]!r}")
+        expect(status == 302, f"/_perch/login for {host} answered {status}: {raw[:200]!r}")
         location = hdrs["Location"]
-        expect(location.startswith(f"{PORTAL}/gateway/v1/login?"), f"/_adb/login sent the browser to {location}")
-        prelogin = cookie_named(hdrs, "__Host-adb-prelogin")
-        expect(prelogin, f"/_adb/login set no pre-login cookie: {set_cookies(hdrs)}")
+        expect(location.startswith(f"{PORTAL}/gateway/v1/login?"), f"/_perch/login sent the browser to {location}")
+        prelogin = cookie_named(hdrs, "__Host-perch-prelogin")
+        expect(prelogin, f"/_perch/login set no pre-login cookie: {set_cookies(hdrs)}")
         return prelogin, location.split("?", 1)[1]
 
     def portal_login(self, user, query):
         """The management site's sign-in hop: (status, callback query or None, body)."""
         status, hdrs, raw = http("GET", f"{self.url}/gateway/v1/login?{query}", headers={"X-Dev-User": user})
         location = hdrs.get("Location") or ""
-        return status, (location.split("?", 1)[1] if "/_adb/callback?" in location else None), raw
+        return status, (location.split("?", 1)[1] if "/_perch/callback?" in location else None), raw
 
     def callback(self, host, query, prelogin=None):
         headers = {"X-Forwarded-Host": host, "X-Forwarded-Proto": "https"}
         if prelogin:
             headers["Cookie"] = prelogin.split(";")[0]
-        return http("GET", f"{self.url}/_adb/callback?{query}", headers=headers)
+        return http("GET", f"{self.url}/_perch/callback?{query}", headers=headers)
 
     def sign_in(self, user, host, rd="/"):
-        """Gateway sign-in as a browser does it: /_adb/login on the app origin, sign-in on the
-        management site, /_adb/callback on the app origin with the pre-login cookie."""
+        """Gateway sign-in as a browser does it: /_perch/login on the app origin, sign-in on the
+        management site, /_perch/callback on the app origin with the pre-login cookie."""
         prelogin, login_query = self.app_login(host, rd)
         status, callback_query, raw = self.portal_login(user, login_query)
         expect(status == 302 and callback_query, f"management login as {user} answered {status}: {raw[:200]!r}")
         status, hdrs, raw = self.callback(host, callback_query, prelogin)
         expect(status == 302, f"callback for {user} answered {status}: {raw[:200]!r}")
-        session = cookie_named(hdrs, "__Host-adb-session")
+        session = cookie_named(hdrs, "__Host-perch-session")
         expect(session, f"callback set no session cookie: {set_cookies(hdrs)}")
         return {"set_cookie": session, "cookie": session.split(";")[0], "callback": callback_query,
                 "prelogin": prelogin, "login": login_query, "location": hdrs.get("Location")}
@@ -1174,11 +1174,11 @@ def build_and_review(lab, c, slug, text, number, forge=False):
 
 def check_build_env(lab, c, release_id):
     names = json.loads((lab.source / "builds" / release_id / "env-names.json").read_text())
-    extra = [n for n in names if n not in BUILD_ENV_ALLOWED and not n.startswith("ADB_BUILD_")]
+    extra = [n for n in names if n not in BUILD_ENV_ALLOWED and not n.startswith("PERCH_BUILD_")]
     c.note(f"variables the build received: {names}")
     expect(not extra, f"the build received variables outside the allowed list: {extra}")
-    expect("ADB_BUILD_E2E_MARK" in names and "ADB_E2E_NOT_FOR_BUILDS" not in names
-           and "ADB_JWT_SECRET" not in names, "the build environment is not the allowed list")
+    expect("PERCH_BUILD_E2E_MARK" in names and "PERCH_E2E_NOT_FOR_BUILDS" not in names
+           and "PERCH_JWT_SECRET" not in names, "the build environment is not the allowed list")
 
 
 def prod_entries(lab, app_id):
@@ -1268,7 +1268,7 @@ def s5_release(lab, c):
     main = lab.git(repo, "rev-parse", "main").stdout.strip()
     stamps = json.loads((lab.source / "repos" / f"{repo}.json").read_text())["properties"]
     c.note(f"prod serving release 1 at revision {p1}; main {main[:12]}; repository stamps {stamps}")
-    expect(stamps.get("adb-app-id") == app["id"] and stamps.get("adb-env-id") == app["env_id"], f"repository stamps {stamps}")
+    expect(stamps.get("perch-app-id") == app["id"] and stamps.get("perch-env-id") == app["env_id"], f"repository stamps {stamps}")
     expect(main == r1["source_commit"], f"main {main} != release 1 commit {r1['source_commit']}")
 
     r2 = build_and_review(lab, c, "e2e-release", "\nRelease two.\n", 2)
@@ -1347,8 +1347,8 @@ def s6_viewing(lab, c):
         expect(status == 403, f"authz with {label} answered {status}")
     status, hdrs, _ = lab.gateway(host, uri="/reports?x=1")
     c.note(f"authz without a session: {status} -> {hdrs.get('Location')}")
-    expect(status == 302 and hdrs["Location"] == f"https://{host}/_adb/login?rd=%2Freports%3Fx%3D1",
-           "no sign-in redirect to the app origin's /_adb/login")
+    expect(status == 302 and hdrs["Location"] == f"https://{host}/_perch/login?rd=%2Freports%3Fx%3D1",
+           "no sign-in redirect to the app origin's /_perch/login")
     status = lab.gateway(host, method="POST")[0]
     c.note(f"authz without a session for a POST: {status}")
     expect(status == 401, f"a POST without a session got {status}")
@@ -1356,7 +1356,7 @@ def s6_viewing(lab, c):
     # The sign-in hops one at a time, with the refusals each one owes.
     prelogin, login_query = lab.app_login(host, "/reports")
     attrs = [a.strip() for a in prelogin.split(";")]
-    c.note(f"/_adb/login: pre-login cookie attributes {attrs[1:]}")
+    c.note(f"/_perch/login: pre-login cookie attributes {attrs[1:]}")
     expect({"Secure", "HttpOnly", "Path=/"} <= set(attrs) and not any(a.lower().startswith("domain") for a in attrs),
            f"pre-login cookie {prelogin}")
     query = dict(urllib.parse.parse_qsl(login_query))
@@ -1372,7 +1372,7 @@ def s6_viewing(lab, c):
     c.note(f"callback without the pre-login cookie: {status}")
     expect(status == 401, f"a callback without the pre-login cookie answered {status}")
     status, hdrs, _ = lab.callback(host, code_query, prelogin)
-    session = cookie_named(hdrs, "__Host-adb-session")
+    session = cookie_named(hdrs, "__Host-perch-session")
     expect(status == 302 and session and hdrs.get("Location") == "/reports", f"callback answered {status} {hdrs.get('Location')}")
     attrs = [a.strip() for a in session.split(";")]
     c.note(f"callback: {status} -> {hdrs.get('Location')}; session cookie attributes {attrs[1:]}")
@@ -1384,8 +1384,8 @@ def s6_viewing(lab, c):
 
     carol = session.split(";")[0]
     status, hdrs, _ = lab.gateway(host, cookie=f"{carol}; theme=dark")
-    c.note(f"authz as viewer: {status} X-Adb-User {hdrs.get('X-Adb-User')} Cookie {hdrs.get('Cookie')!r}")
-    expect(status == 200 and hdrs.get("X-Adb-User") == CAROL and "Cookie" in hdrs and hdrs.get("Cookie") == "",
+    c.note(f"authz as viewer: {status} X-Perch-User {hdrs.get('X-Perch-User')} Cookie {hdrs.get('Cookie')!r}")
+    expect(status == 200 and hdrs.get("X-Perch-User") == CAROL and "Cookie" in hdrs and hdrs.get("Cookie") == "",
            "viewer not allowed with an empty upstream Cookie")
     status = lab.gateway(host, cookie=carol, extra={"Service-Worker": "script"})[0]
     c.note(f"authz for a service worker script: {status}")
@@ -1458,10 +1458,10 @@ def s8_restore_reconcile(lab, c):
     uid = f"{os.getuid()}:{os.getgid()}"
     docker = ["docker", "run", "--rm", "--name", BACKUP, "--memory", "512m", "--network", f"container:{PG}",
               "--user", uid, "-e", "HOME=/tmp", "-v", f"{lab.backups}:/backup",
-              "-v", f"{ROOT / 'deploy/helm/agent-devbox/files'}:/scripts:ro"]
+              "-v", f"{ROOT / 'deploy/helm/perch/files'}:/scripts:ro"]
     run(docker + ["-e", f"DATABASE_URL={lab.database_url(inside=True)}", "postgres:16", "bash", "/scripts/backup.sh", "/backup"],
         timeout=300)
-    dump = sorted(lab.backups.glob("adb-*.dump"))[-1]
+    dump = sorted(lab.backups.glob("perch-*.dump"))[-1]
     c.note(f"backup.sh in {BACKUP}: {dump.name} ({dump.stat().st_size} bytes)")
 
     r3 = build_and_review(lab, c, "e2e-release", "\nRelease three, after the dump.\n", 3)
@@ -1481,7 +1481,7 @@ def s8_restore_reconcile(lab, c):
                          "/scripts/restore.sh", "--replace", f"/backup/{dump.name}"], timeout=300)
     c.note("restore.sh --replace (TARGET_DATABASE_URL from the environment): "
            + " ".join(line for line in (proc.stdout + proc.stderr).splitlines() if line.startswith("restore.sh:"))[:200])
-    flag = lab.psql("select name from adb_control_flags where name = 'restore_pending'")
+    flag = lab.psql("select name from perch_control_flags where name = 'restore_pending'")
     expect(flag == "restore_pending", f"restore.sh did not set the restore_pending mark ({flag!r})")
     # The restore runbook (docs/apps-operations.md): the deployers keep running, and reconcile
     # waits until each has reported what it runs.
@@ -1495,7 +1495,7 @@ def s8_restore_reconcile(lab, c):
     local = lab.url + pending["url"][len(PORTAL):]
     page_status, page_hdrs, page = http("GET", local, headers={"X-Dev-User": BOB})
     form = re.search(rb'name="csrf" value="([^"]+)"', page)
-    cookie = next((ck.split(";")[0] for ck in set_cookies(page_hdrs) if ck.startswith("__Host-adb-csrf-")), None)
+    cookie = next((ck.split(";")[0] for ck in set_cookies(page_hdrs) if ck.startswith("__Host-perch-csrf-")), None)
     if form and cookie:
         portal_status = lab.portal_post(BOB, local, cookie, form.group(1).decode())[0]
     else:
@@ -1513,7 +1513,7 @@ def s8_restore_reconcile(lab, c):
         result = lab.deployers[target].run_pass()
         c.note(f"{target} deployer on the restored database: refused {result['refused']}; ack {result['ack']}")
     report = lab.cli_ok(DANA, "admin", "reconcile")
-    flag = lab.psql("select count(*) from adb_control_flags where name = 'restore_pending'")
+    flag = lab.psql("select count(*) from perch_control_flags where name = 'restore_pending'")
     c.note(f"admin reconcile once both reported: {json.dumps(report)[:700]}; restore_pending rows {flag}")
     expect(flag == "0", "admin reconcile left the restore_pending mark")
     expect(any("Carol" in g or CAROL in g for g in report["grants_unproven"]), "the viewer grant was not suspended")
@@ -1606,7 +1606,7 @@ SCENARIOS = [
 def only_one():
     """This test and apps-cluster-e2e.py use containers of the same names, so a second run would remove the first one's
     database. Holds a lock until the process ends."""
-    lock = open(Path(tempfile.gettempdir()) / f"adb-apps-e2e-{os.getuid()}.lock", "w")  # noqa: SIM115
+    lock = open(Path(tempfile.gettempdir()) / f"perch-apps-e2e-{os.getuid()}.lock", "w")  # noqa: SIM115
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

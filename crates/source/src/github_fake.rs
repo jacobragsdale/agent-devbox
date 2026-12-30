@@ -341,7 +341,7 @@ impl FakeState {
                 }
                 let wanted = query
                     .get("repository_query")
-                    .and_then(|q| q.strip_prefix("props.adb-app-id:"))
+                    .and_then(|q| q.strip_prefix("props.perch-app-id:"))
                     .map(str::to_string);
                 if wanted.is_some() && self.lag_property_search {
                     return (200, json!([]));
@@ -352,7 +352,7 @@ impl FakeState {
                     .filter(|r| {
                         wanted
                             .as_ref()
-                            .is_none_or(|w| r.props.get("adb-app-id") == Some(w))
+                            .is_none_or(|w| r.props.get("perch-app-id") == Some(w))
                     })
                     .map(|r| {
                         json!({
@@ -919,7 +919,7 @@ impl FakeState {
         json!({
             "id": id,
             "name": "app-release",
-            "display_title": format!("adb-release {release}"),
+            "display_title": format!("perch-release {release}"),
             "path": format!(".github/workflows/{workflow}"),
             "head_branch": branch,
             "event": event,

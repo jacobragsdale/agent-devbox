@@ -1,5 +1,5 @@
 [package]
-name = "agent-devbox-source"
+name = "perch-source"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-devbox-protocol.workspace = true
+perch-protocol.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true

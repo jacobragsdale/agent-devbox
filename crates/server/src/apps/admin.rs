@@ -2,13 +2,13 @@
 //! route needs the administrator group (`--admin-group`). Administrators get no view of
 //! an app's pages by their role.
 
-use agent_devbox_protocol::{
-    app_routes, AccessScope, AdminAppListResponse, AdminAppRow, AdminPauseRequest, ReconcileReport,
-};
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use perch_protocol::{
+    app_routes, AccessScope, AdminAppListResponse, AdminAppRow, AdminPauseRequest, ReconcileReport,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

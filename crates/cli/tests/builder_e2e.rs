@@ -6,10 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use agent_devbox_protocol::{
-    Envelope, ErrorBody, ErrorCode, ExitCode, SaveRequest, SaveResponse, SaveStatus, SourceFile,
-    SourceSnapshot,
-};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,6 +13,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use perch_protocol::{
+    Envelope, ErrorBody, ErrorCode, ExitCode, SaveRequest, SaveResponse, SaveStatus, SourceFile,
+    SourceSnapshot,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -83,7 +83,7 @@ fn release(number: u32, version: usize) -> Value {
 fn confirmation(kind: &str) -> Value {
     json!({
         "id": "cf-1", "app_id": APP_ID, "kind": kind, "state": "pending", "required_role": "owner",
-        "summary": "Do it", "url": "https://devbox.example.com/portal/confirm/cf-1", "expires_at": AT,
+        "summary": "Do it", "url": "https://perch.example.com/portal/confirm/cf-1", "expires_at": AT,
     })
 }
 
@@ -322,11 +322,11 @@ impl Lab {
     }
 
     async fn run_at(&self, url: &str, cwd: &Path, args: &[&str]) -> Out {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-devbox"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_perch"));
         cmd.current_dir(cwd)
-            .env("AGENT_DEVBOX_STATE_DIR", self.path("state"))
-            .env("AGENT_DEVBOX_DEV_USER", "alice@contoso.com")
-            .env("AGENT_DEVBOX_URL", url)
+            .env("PERCH_STATE_DIR", self.path("state"))
+            .env("PERCH_DEV_USER", "alice@contoso.com")
+            .env("PERCH_URL", url)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .args(args);
         let out = tokio::task::spawn_blocking(move || cmd.output().unwrap());
@@ -397,7 +397,7 @@ async fn create_change_and_push() {
         assert!(pushed.contains(part), "{part}: {pushed}");
     }
     assert_eq!(lab.saved("backend/data.py"), "A = 9\n");
-    assert_eq!(lab.read("tracker/.adb/screenshot.png"), "PNG");
+    assert_eq!(lab.read("tracker/.perch/screenshot.png"), "PNG");
     let again = lab.done("tracker", &["push"]).await;
     assert!(again.contains("No file changed"), "{again}");
     assert_eq!(lab.versions(), 2);
@@ -488,7 +488,7 @@ async fn the_result_of_another_push_is_never_shown_as_this_one() {
     let out = lab.run("tracker", &["push"]).await;
     assert_eq!(out.code, ExitCode::Conflict.as_i32());
     assert!(out.text.contains("was NOT checked"), "{}", out.text);
-    assert!(out.text.contains("next: run `agent-devbox pull`"));
+    assert!(out.text.contains("next: run `perch pull`"));
     assert!(!out.text.contains("types ok") && !out.text.contains("picture"));
 }
 
@@ -528,7 +528,7 @@ async fn two_computers_work_on_one_app() {
     lab.write("two/backend/data.py", "A = 1\nB = 2\nC = 3\nD = 40\n");
     let stale = lab.run("two", &["push"]).await;
     assert_eq!(stale.code, ExitCode::Conflict.as_i32());
-    assert!(stale.text.contains("agent-devbox pull"), "{}", stale.text);
+    assert!(stale.text.contains("perch pull"), "{}", stale.text);
     lab.done("two", &["pull"]).await;
     lab.done("two", &["push"]).await;
     assert_eq!(

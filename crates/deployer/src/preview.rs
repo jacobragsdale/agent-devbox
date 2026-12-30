@@ -15,9 +15,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{
-    stamps, DesiredPreview, PreviewReport, PreviewState, SourceFile, SourceSnapshot, Target,
-};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
@@ -28,6 +25,9 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use perch_protocol::{
+    stamps, DesiredPreview, PreviewReport, PreviewState, SourceFile, SourceSnapshot, Target,
+};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -51,7 +51,7 @@ pub const PREVIEW_APP_PORT: i32 = 8080;
 pub const PREVIEW_CONTROL_PORT: i32 = 9000;
 /// The user of the development image.
 const PREVIEW_UID: i64 = 1000;
-const TOKEN_DIGEST_ENV: &str = "ADB_PREVIEW_TOKEN_SHA256";
+const TOKEN_DIGEST_ENV: &str = "PERCH_PREVIEW_TOKEN_SHA256";
 
 const LIST_WAIT_SECS: u64 = 20;
 const REPORT_WAIT_SECS: u64 = 25;
@@ -197,7 +197,7 @@ impl Workload<'_> {
             name: "preview".into(),
             image: Some(self.image.to_string()),
             image_pull_policy: Some("IfNotPresent".into()),
-            command: Some(vec!["adb-preview".into()]),
+            command: Some(vec!["perch-preview".into()]),
             env: Some(vec![EnvVar {
                 name: TOKEN_DIGEST_ENV.into(),
                 value: Some(self.token_digest.to_string()),
@@ -742,12 +742,12 @@ mod tests {
     use crate::manifests::managed_selector;
     use crate::manifests::tests::config;
     use crate::memory::MemoryCluster;
-    use agent_devbox_protocol::{Envelope, SourceFile};
     use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Json, Router};
+    use perch_protocol::{Envelope, SourceFile};
     use serde_json::Value;
 
     /// The API and one runner, as far as the loop sees them.
@@ -927,7 +927,7 @@ mod tests {
         );
         assert_eq!(
             container["env"],
-            json!([{"name": "ADB_PREVIEW_TOKEN_SHA256", "value": "dd"}])
+            json!([{"name": "PERCH_PREVIEW_TOKEN_SHA256", "value": "dd"}])
         );
         for volume in pod["volumes"].as_array().unwrap() {
             assert!(volume["emptyDir"]["sizeLimit"].is_string(), "{volume}");
@@ -942,18 +942,18 @@ mod tests {
             of_releases[stamps::LABEL_TARGET],
             kind_selector(PREVIEW_TARGET)[stamps::LABEL_TARGET]
         );
-        // `/` goes through the gateway's own rules, `/_adb/` to the API without them.
+        // `/` goes through the gateway's own rules, `/_perch/` to the API without them.
         let by_name = |name: &str| objects.iter().rfind(|o| o.name() == name).unwrap();
         let middlewares = "traefik.ingress.kubernetes.io/router.middlewares";
         let app = by_name("app-a1b2-preview");
-        let auth = by_name("app-a1b2-preview-adb");
+        let auth = by_name("app-a1b2-preview-perch");
         assert_eq!(
             app.annotation(middlewares),
-            Some("adb-forward-auth@kubernetescrd")
+            Some("perch-forward-auth@kubernetescrd")
         );
         assert_eq!(
             auth.annotation(middlewares),
-            Some("adb-callback-headers@kubernetescrd")
+            Some("perch-callback-headers@kubernetescrd")
         );
     }
 

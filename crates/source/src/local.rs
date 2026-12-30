@@ -30,9 +30,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use agent_devbox_protocol::{is_valid_project_path, stamps};
 use async_trait::async_trait;
 use chrono::DateTime;
+use perch_protocol::{is_valid_project_path, stamps};
 use serde::{Deserialize, Serialize};
 
 use crate::host::*;
@@ -67,12 +67,12 @@ const BUILD_ENV: &[&str] = &[
     "DOCKER_HOST",
     "DOCKER_CONFIG",
     "XDG_RUNTIME_DIR",
-    "ADB_BASIS_UI_TGZ",
+    "PERCH_BASIS_UI_TGZ",
     // What `pipeline/recipe/build.sh` reads: the builder to use and the lab's mirrors.
-    "ADB_BUILDX_BUILDER",
-    "ADB_BUILDKIT_IMAGE",
-    "ADB_NPM_REGISTRY",
-    "ADB_UV_INDEX_URL",
+    "PERCH_BUILDX_BUILDER",
+    "PERCH_BUILDKIT_IMAGE",
+    "PERCH_NPM_REGISTRY",
+    "PERCH_UV_INDEX_URL",
     // A Docker client behind a proxy.
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -82,7 +82,7 @@ const BUILD_ENV: &[&str] = &[
     "no_proxy",
 ];
 /// And every variable whose name starts with this.
-const BUILD_ENV_PREFIX: &str = "ADB_BUILD_";
+const BUILD_ENV_PREFIX: &str = "PERCH_BUILD_";
 
 fn build_env_allowed(name: &OsStr) -> bool {
     name.to_str()
@@ -361,7 +361,7 @@ impl LocalHost {
     ///
     /// The build command later gets only the allowed part of this process's environment
     /// as it is now: `PATH`, `HOME`, `TMPDIR`, `LANG`, `DOCKER_HOST`, `DOCKER_CONFIG`,
-    /// `XDG_RUNTIME_DIR`, `ADB_BASIS_UI_TGZ` and every `ADB_BUILD_*` variable.
+    /// `XDG_RUNTIME_DIR`, `PERCH_BASIS_UI_TGZ` and every `PERCH_BUILD_*` variable.
     pub fn open(
         dir: impl Into<PathBuf>,
         build_command: Option<PathBuf>,
@@ -1700,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn only_listed_and_adb_build_variables_reach_the_build() {
+    fn only_listed_and_perch_build_variables_reach_the_build() {
         for name in [
             "PATH",
             "HOME",
@@ -1709,24 +1709,24 @@ mod tests {
             "DOCKER_HOST",
             "DOCKER_CONFIG",
             "XDG_RUNTIME_DIR",
-            "ADB_BASIS_UI_TGZ",
-            "ADB_BUILD_MEMORY",
-            "ADB_BUILD_CPUS",
-            "ADB_BUILDX_BUILDER",
-            "ADB_NPM_REGISTRY",
+            "PERCH_BASIS_UI_TGZ",
+            "PERCH_BUILD_MEMORY",
+            "PERCH_BUILD_CPUS",
+            "PERCH_BUILDX_BUILDER",
+            "PERCH_NPM_REGISTRY",
             "HTTPS_PROXY",
         ] {
             assert!(build_env_allowed(OsStr::new(name)), "{name}");
         }
         for name in [
-            "ADB_DATABASE_URL",
+            "PERCH_DATABASE_URL",
             "DATABASE_URL",
-            "ADB_JWT_SECRET",
-            "ADB_INTERNAL_SECRET",
-            "ADB_GITHUB_PROVISIONING_KEY_PATH",
-            "ADB_GATEWAY_SECRET_FILE",
-            "ADB_BUILD",
-            "adb_build_memory",
+            "PERCH_JWT_SECRET",
+            "PERCH_INTERNAL_SECRET",
+            "PERCH_GITHUB_PROVISIONING_KEY_PATH",
+            "PERCH_GATEWAY_SECRET_FILE",
+            "PERCH_BUILD",
+            "perch_build_memory",
             "LC_ALL",
             "SSH_AUTH_SOCK",
             "path",
@@ -1759,14 +1759,14 @@ mod tests {
         for (name, value) in [
             ("HOME", "/home/builder"),
             ("LANG", "C.UTF-8"),
-            ("ADB_BASIS_UI_TGZ", "/srv/basis-ui.tgz"),
-            ("ADB_BUILD_MEMORY", "2g"),
+            ("PERCH_BASIS_UI_TGZ", "/srv/basis-ui.tgz"),
+            ("PERCH_BUILD_MEMORY", "2g"),
             // What the API holds; none of it may reach the build.
-            ("ADB_DATABASE_URL", "sentinel-database"),
+            ("PERCH_DATABASE_URL", "sentinel-database"),
             ("DATABASE_URL", "sentinel-database"),
-            ("ADB_JWT_SECRET", "sentinel-jwt"),
-            ("ADB_INTERNAL_SECRET", "sentinel-internal"),
-            ("ADB_GITHUB_PROVISIONING_KEY_PATH", "sentinel-key-path"),
+            ("PERCH_JWT_SECRET", "sentinel-jwt"),
+            ("PERCH_INTERNAL_SECRET", "sentinel-internal"),
+            ("PERCH_GITHUB_PROVISIONING_KEY_PATH", "sentinel-key-path"),
         ] {
             env.push((name.into(), value.into()));
         }
@@ -1807,8 +1807,8 @@ mod tests {
         for expected in [
             "HOME=/home/builder",
             "LANG=C.UTF-8",
-            "ADB_BASIS_UI_TGZ=/srv/basis-ui.tgz",
-            "ADB_BUILD_MEMORY=2g",
+            "PERCH_BASIS_UI_TGZ=/srv/basis-ui.tgz",
+            "PERCH_BUILD_MEMORY=2g",
         ] {
             assert!(seen.lines().any(|l| l == expected), "{expected} missing");
         }

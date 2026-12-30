@@ -3,15 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_devbox_protocol::app_routes::{
+use anyhow::{anyhow, bail, Context, Result};
+use perch_protocol::app_routes::{
     DEPLOYER_BUILT, DEPLOYER_DESIRED, DEPLOYER_OBSERVED, DEPLOYER_PREVIEW, DEPLOYER_PREVIEWS,
     DEPLOYER_PREVIEW_SOURCE, DEPLOYER_RELEASE_SOURCE,
 };
-use agent_devbox_protocol::{
+use perch_protocol::{
     BuiltOutcome, DesiredPreviews, DesiredResponse, ObservedAck, ObservedReport, PreviewReport,
     SourceSnapshot, Target,
 };
-use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -85,10 +85,7 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(base: &str, token_file: PathBuf, target: Target) -> Result<Self> {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_static("agent-devbox-deployer"),
-        );
+        headers.insert(USER_AGENT, HeaderValue::from_static("perch-deployer"));
         let http = reqwest::Client::builder()
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))

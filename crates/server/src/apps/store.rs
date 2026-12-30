@@ -3,8 +3,8 @@
 //! The methods for releases, grants, confirmations and deployer reports are in
 //! `release_store_pg.rs`.
 
-use agent_devbox_protocol::AppState;
 use chrono::{DateTime, Utc};
+use perch_protocol::AppState;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use agent_devbox_protocol::{
+use perch_protocol::{
     app_routes, routes, AccessListResponse, AdminAppListResponse, AppHistoryResponse,
     AppListResponse, AppStatus, EnvCheckResponse, EnvListResponse, Envelope, ErrorCode,
     PreviewRequest, PreviewScreenshot, PreviewView, ReleaseListResponse, ReleaseView, SaveRequest,
@@ -54,7 +54,7 @@ impl ApiClient {
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
-            .user_agent(concat!("agent-devbox/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("perch/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| {
                 CliError::new(
@@ -154,7 +154,7 @@ impl ApiClient {
             }
             // Not from the API: a proxy or a gateway answered.
             Err(_) => {
-                let text = agent_devbox_protocol::redact_text(&text, &[]);
+                let text = perch_protocol::redact_text(&text, &[]);
                 let text: String = text.trim().chars().take(400).collect();
                 CliError::new(
                     status_to_error_code(status),
@@ -169,7 +169,7 @@ impl ApiClient {
             return Err(CliError::with_hint(
                 ErrorCode::SetupRequired,
                 "authentication required: Windows sign-in needs Windows",
-                "Against a development server, set AGENT_DEVBOX_DEV_USER.",
+                "Against a development server, set PERCH_DEV_USER.",
             ));
         }
         Err(err)
@@ -227,8 +227,8 @@ impl ApiClient {
             }
             Err(CliError::with_hint(
                 ErrorCode::RuntimeError,
-                format!("something other than Agent Devbox answers at {}", self.base_url),
-                "It may be a sign-in or block page of the proxy. Check AGENT_DEVBOX_URL, and that NO_PROXY names this address if it is an internal one.",
+                format!("something other than Perch answers at {}", self.base_url),
+                "It may be a sign-in or block page of the proxy. Check PERCH_URL, and that NO_PROXY names this address if it is an internal one.",
             ))
         } else {
             Err(CliError::new(
@@ -363,7 +363,7 @@ fn cause_of(err: &dyn std::error::Error) -> String {
         Some(some) if !some.is_empty() => some.join(": "),
         _ => err.to_string(),
     };
-    agent_devbox_protocol::redact_text(&text, &[])
+    perch_protocol::redact_text(&text, &[])
 }
 
 /// The next thing to look at. The reader is an agent whose user may not know what a proxy is.
@@ -373,11 +373,11 @@ fn connect_hint(cause: &str) -> &'static str {
     if has(&["certificate", "unknownissuer"]) {
         "This computer does not trust the certificate it was shown. The company's root certificate must be in the system's store. Tell the person to ask IT; trying again does not help."
     } else if has(&["dns", "lookup", "no such host"]) {
-        "No such address from here. Is this computer on the company's network or VPN? If it is, check AGENT_DEVBOX_URL."
+        "No such address from here. Is this computer on the company's network or VPN? If it is, check PERCH_URL."
     } else if has(&["tunnel", "proxy"]) {
         "The proxy did not pass it on. Check HTTPS_PROXY, and that NO_PROXY names this address if it is an internal one."
     } else {
-        "Nothing answers there now. Check AGENT_DEVBOX_URL and HTTPS_PROXY with `agent-devbox doctor`, and try again in a minute."
+        "Nothing answers there now. Check PERCH_URL and HTTPS_PROXY with `perch doctor`, and try again in a minute."
     }
 }
 
@@ -394,7 +394,7 @@ async fn a_failed_connection_says_why() {
     assert!(refused.message.contains("refused"), "{refused:?}");
     assert!(refused.hint.unwrap().starts_with("Nothing answers"));
     // Reserved, so no resolver knows it.
-    let unknown = try_at("http://devbox.invalid".into()).await;
+    let unknown = try_at("http://perch.invalid".into()).await;
     assert!(unknown.hint.unwrap().starts_with("No such address"));
     assert!(connect_hint("invalid peer certificate: UnknownIssuer").contains("root certificate"));
 }
@@ -418,12 +418,12 @@ async fn a_page_of_the_proxy_is_not_the_service() {
 #[test]
 fn endpoints_stay_below_the_base_url_and_keep_their_query() {
     let auth = AuthMode::Negotiate;
-    let api = ApiClient::new("https://api.example.com/devbox/?x=1#f", 5, auth).unwrap();
+    let api = ApiClient::new("https://api.example.com/perch/?x=1#f", 5, auth).unwrap();
     for (path, url) in [
-        ("/api/v1/apps", "https://api.example.com/devbox/api/v1/apps"),
+        ("/api/v1/apps", "https://api.example.com/perch/api/v1/apps"),
         (
             &with_query("/api/v1/apps", &[("query", "a/b?c&d")]),
-            "https://api.example.com/devbox/api/v1/apps?query=a%2Fb%3Fc%26d",
+            "https://api.example.com/perch/api/v1/apps?query=a%2Fb%3Fc%26d",
         ),
     ] {
         assert_eq!(api.endpoint(path).as_str(), url);

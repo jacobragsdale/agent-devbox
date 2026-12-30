@@ -9,16 +9,16 @@
 # no network and no secrets, and in the smoke-test container, which has no network either.
 #
 # Environment:
-#   ADB_BASIS_UI_TGZ       required: the Basis UI tarball. Its SHA-256 must match templates/<template>/vendor.sha256.
-#   ADB_TEMPLATE_VERSION   the app's template version; must equal the version in template.toml (default: that version).
-#   ADB_BUILDX_BUILDER     an existing docker-container buildx builder to use. Without it, a fresh one is created for
+#   PERCH_BASIS_UI_TGZ       required: the Basis UI tarball. Its SHA-256 must match templates/<template>/vendor.sha256.
+#   PERCH_TEMPLATE_VERSION   the app's template version; must equal the version in template.toml (default: that version).
+#   PERCH_BUILDX_BUILDER     an existing docker-container buildx builder to use. Without it, a fresh one is created for
 #                          this build and removed afterwards, so no cache is shared with any other build.
-#   ADB_BUILD_MEMORY       memory cap of the builder this script creates (default 4g); ADB_BUILD_CPUS its CPUs (2).
-#   ADB_IMAGE_TAG          tag for the image loaded for the smoke test (default adb-app-build:RELEASE_ID).
-#   ADB_KEEP_IMAGE=1       keep that tag after the smoke test; by default it is removed.
-#   ADB_SMOKE_CONTAINER    name of the smoke-test container (default adb-smoke-RELEASE_ID-RUN_ATTEMPT).
-#   ADB_NPM_REGISTRY, ADB_UV_INDEX_URL   PORT: the internal npm and PyPI mirrors.
-#   ADB_BUILDKIT_IMAGE     PORT: the BuildKit image for a builder this script creates.
+#   PERCH_BUILD_MEMORY       memory cap of the builder this script creates (default 4g); PERCH_BUILD_CPUS its CPUs (2).
+#   PERCH_IMAGE_TAG          tag for the image loaded for the smoke test (default perch-app-build:RELEASE_ID).
+#   PERCH_KEEP_IMAGE=1       keep that tag after the smoke test; by default it is removed.
+#   PERCH_SMOKE_CONTAINER    name of the smoke-test container (default perch-smoke-RELEASE_ID-RUN_ATTEMPT).
+#   PERCH_NPM_REGISTRY, PERCH_UV_INDEX_URL   PORT: the internal npm and PyPI mirrors.
+#   PERCH_BUILDKIT_IMAGE     PORT: the BuildKit image for a builder this script creates.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +43,7 @@ fail_usage() {
 [[ "$run_attempt" =~ ^[0-9]{1,9}$ ]] || fail_usage "run attempt must be a number"
 [[ "$pipeline_commit" =~ ^([0-9a-f]{40}|local)$ ]] || fail_usage "pipeline commit must be a 40-character hex SHA or 'local'"
 [ -d "$src" ] || fail_usage "source directory $src does not exist"
-[ -n "${ADB_BASIS_UI_TGZ:-}" ] && [ -f "$ADB_BASIS_UI_TGZ" ] || fail_usage "ADB_BASIS_UI_TGZ must name the Basis UI tarball"
+[ -n "${PERCH_BASIS_UI_TGZ:-}" ] && [ -f "$PERCH_BASIS_UI_TGZ" ] || fail_usage "PERCH_BASIS_UI_TGZ must name the Basis UI tarball"
 src="$(realpath "$src")"
 mkdir -p "$out"
 out="$(realpath "$out")"
@@ -57,10 +57,10 @@ rm -f "${out:?}/image.tar" "${out:?}/evidence.json"
 work="$(mktemp -d "$out/.build.XXXXXX")"
 checks_file="$work/checks.jsonl"
 : > "$checks_file"
-builder="${ADB_BUILDX_BUILDER:-}"
+builder="${PERCH_BUILDX_BUILDER:-}"
 created_builder=""
-smoke_container="${ADB_SMOKE_CONTAINER:-adb-smoke-${release_id}-${run_attempt}}"
-image_tag="${ADB_IMAGE_TAG:-adb-app-build:${release_id}}"
+smoke_container="${PERCH_SMOKE_CONTAINER:-perch-smoke-${release_id}-${run_attempt}}"
+image_tag="${PERCH_IMAGE_TAG:-perch-app-build:${release_id}}"
 
 cleanup() {
   local status=$?
@@ -70,7 +70,7 @@ cleanup() {
     evidence ""
   fi
   docker rm -f "$smoke_container" >/dev/null 2>&1 || true
-  if [ "${ADB_KEEP_IMAGE:-0}" != 1 ]; then
+  if [ "${PERCH_KEEP_IMAGE:-0}" != 1 ]; then
     docker image rm "$image_tag" >/dev/null 2>&1 || true
   fi
   if [ -n "$created_builder" ]; then
@@ -126,8 +126,8 @@ fail() {
 echo "build.sh: app $app_id release $release_id commit $source_commit (template $template $template_version, recipe $recipe_version)"
 
 # The template version this pipeline builds.
-if [ -n "${ADB_TEMPLATE_VERSION:-}" ] && [ "$ADB_TEMPLATE_VERSION" != "$template_version" ]; then
-  fail template_version "the app is on $template $ADB_TEMPLATE_VERSION; this pipeline builds $template $template_version only"
+if [ -n "${PERCH_TEMPLATE_VERSION:-}" ] && [ "$PERCH_TEMPLATE_VERSION" != "$template_version" ]; then
+  fail template_version "the app is on $template $PERCH_TEMPLATE_VERSION; this pipeline builds $template $template_version only"
 fi
 
 # A source tree holds regular files and directories only.
@@ -148,15 +148,15 @@ with open(sys.argv[2], "w", encoding="utf-8") as out:
 PY
 cp "$template_dir/vendor.sha256" "$work/recipe/vendor.sha256"
 vendor_name="$(awk '{print $2}' "$template_dir/vendor.sha256")"
-cp "$ADB_BASIS_UI_TGZ" "$work/recipe/$vendor_name"
+cp "$PERCH_BASIS_UI_TGZ" "$work/recipe/$vendor_name"
 
 if [ -z "$builder" ]; then
-  builder="adb-recipe-${release_id}-${run_attempt}"
+  builder="perch-recipe-${release_id}-${run_attempt}"
   # PORT: mirror moby/buildkit.
   docker buildx create --name "$builder" --driver docker-container \
-    --driver-opt "image=${ADB_BUILDKIT_IMAGE:-moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c}" \
-    --driver-opt "memory=${ADB_BUILD_MEMORY:-4g}" \
-    --driver-opt "cpu-period=100000" --driver-opt "cpu-quota=$((${ADB_BUILD_CPUS:-2} * 100000))" \
+    --driver-opt "image=${PERCH_BUILDKIT_IMAGE:-moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c}" \
+    --driver-opt "memory=${PERCH_BUILD_MEMORY:-4g}" \
+    --driver-opt "cpu-period=100000" --driver-opt "cpu-quota=$((${PERCH_BUILD_CPUS:-2} * 100000))" \
     --bootstrap > "$out/build-builder.log" 2>&1
   created_builder="$builder"
 fi
@@ -169,8 +169,8 @@ common=(
   --platform linux/amd64
   --provenance=false --sbom=false
   --progress=plain
-  --build-arg "NPM_REGISTRY=${ADB_NPM_REGISTRY:-https://registry.npmjs.org/}"
-  --build-arg "UV_INDEX_URL=${ADB_UV_INDEX_URL:-https://pypi.org/simple}"
+  --build-arg "NPM_REGISTRY=${PERCH_NPM_REGISTRY:-https://registry.npmjs.org/}"
+  --build-arg "UV_INDEX_URL=${PERCH_UV_INDEX_URL:-https://pypi.org/simple}"
 )
 
 # stage CHECK TARGET: build one target, recording the check by name.
@@ -246,7 +246,7 @@ status, ctype, body = get("/")
 assert status == 200 and ctype.startswith("text/html") and b'id="root"' in body, f"/ answered {status} {ctype}"
 status, ctype, body = get("/a/deep/link")
 assert status == 200 and b'id="root"' in body, f"a deep link answered {status} {ctype}, not the app"
-status, ctype, body = get("/api/__adb_smoke_missing__")
+status, ctype, body = get("/api/__perch_smoke_missing__")
 assert status == 404 and "json" in ctype, f"an unknown /api path answered {status} {ctype}, not a JSON 404"
 # One real API route: the first GET route without parameters that the app's own OpenAPI document lists.
 status, ctype, body = get("/api/openapi.json")

@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use perch_protocol::{
     limits, reasons, AccessListResponse, AccessScope, AppStatus, AppSummary, BuildStatus,
     ErrorCode, ExitCode, ObservedState, PreviewCheckState, PreviewState, PreviewView, RejectedFile,
     ReleaseView, RequestedState, SaveResponse, SaveStatus,
 };
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -59,7 +59,7 @@ fn here(ctx: &Ctx<'_>) -> CliResult<Option<Here>> {
                     root.display(),
                     state.server
                 ),
-                "Unset AGENT_DEVBOX_URL and leave out --url, or run this somewhere else.",
+                "Unset PERCH_URL and leave out --url, or run this somewhere else.",
             ));
         }
     }
@@ -83,7 +83,7 @@ async fn target(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<Target> {
             None => Err(CliError::with_hint(
                 ErrorCode::InvalidInput,
                 "which app? this is not an app's folder",
-                "Run this inside the app's folder, or name the app. `agent-devbox list` shows the apps.",
+                "Run this inside the app's folder, or name the app. `perch list` shows the apps.",
             )),
         };
     };
@@ -104,7 +104,7 @@ async fn resolve(ctx: &Ctx<'_>, name: &str) -> CliResult<String> {
         [] => Err(CliError::with_hint(
             ErrorCode::NotFound,
             format!("no app is called `{name}`"),
-            "Run `agent-devbox list` to see the apps and their short names.",
+            "Run `perch list` to see the apps and their short names.",
         )),
         many => Err(CliError::with_hint(
             ErrorCode::InvalidInput,
@@ -122,7 +122,7 @@ fn app_line(a: &AppSummary) -> String {
         Some(n) => format!("published (release {n})"),
         None => "not published".into(),
     };
-    let paused = if a.state == agent_devbox_protocol::AppState::Paused {
+    let paused = if a.state == perch_protocol::AppState::Paused {
         ", paused by an administrator"
     } else {
         ""
@@ -177,9 +177,9 @@ pub async fn list(ctx: &Ctx<'_>, words: &[String]) -> CliResult<ExitCode> {
     lines.extend(apps.iter().map(app_line));
     let next = if apps.is_empty() {
         lines.push("No apps yet.".into());
-        "agent-devbox create \"<name>\" --purpose \"<one sentence>\""
+        "perch create \"<name>\" --purpose \"<one sentence>\""
     } else {
-        "agent-devbox pull <short name> gets an app's files, so you can change it"
+        "perch pull <short name> gets an app's files, so you can change it"
     };
     finish(ctx, json!({ "apps": apps }), lines, next.into())?;
     Ok(ExitCode::Ok)
@@ -290,7 +290,7 @@ pub async fn create(ctx: &Ctx<'_>, req: Create) -> CliResult<ExitCode> {
         return Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             format!("this folder already holds the app `{}` ({})", state.slug, root.display()),
-            "To change that app, edit its files and run `agent-devbox push`. To make another app, go to a folder outside it first.",
+            "To change that app, edit its files and run `perch push`. To make another app, go to a folder outside it first.",
         ));
     }
     if let Some(folder) = &req.folder {
@@ -328,9 +328,12 @@ pub async fn create(ctx: &Ctx<'_>, req: Create) -> CliResult<ExitCode> {
         fetch_new(ctx, &app.id, &root).await
     };
     fetched.await.map_err(|mut e| {
-        e.message = format!("the app `{}` was made, but its files are not here yet: {}", app.slug, e.message);
+        e.message = format!(
+            "the app `{}` was made, but its files are not here yet: {}",
+            app.slug, e.message
+        );
         e.hint = Some(format!(
-            "Do not create it again. Get its files with `agent-devbox pull {} --folder <new folder>`.",
+            "Do not create it again. Get its files with `perch pull {} --folder <new folder>`.",
             app.slug
         ));
         e
@@ -339,7 +342,7 @@ pub async fn create(ctx: &Ctx<'_>, req: Create) -> CliResult<ExitCode> {
         format!("Made \u{201c}{}\u{201d} ({}). It starts as a working sample dashboard, and only its owner can open it.", app.name, app.slug),
         format!("Its files are in {}", root.display()),
     ];
-    let next = "go to that folder, read AGENTS.md, change the files, then run `agent-devbox push`";
+    let next = "go to that folder, read AGENTS.md, change the files, then run `perch push`";
     finish(
         ctx,
         json!({ "app": app, "folder": root }),
@@ -429,7 +432,8 @@ pub async fn pull(ctx: &Ctx<'_>, app: &AppArg, folder: Option<PathBuf>) -> CliRe
         state.name,
         root.display()
     )];
-    let next = "go to that folder, read AGENTS.md and PROJECT.md, change the files, then run `agent-devbox push`";
+    let next =
+        "go to that folder, read AGENTS.md and PROJECT.md, change the files, then run `perch push`";
     let data = json!({ "app": state.slug, "folder": root, "commit": state.commit });
     finish(ctx, data, lines, next.into())?;
     Ok(ExitCode::Ok)
@@ -474,12 +478,12 @@ async fn pull_here(ctx: &Ctx<'_>, (root, mut state): Here) -> CliResult<ExitCode
     let conflicts: Vec<String> = state.conflicts.iter().cloned().collect();
     let next = if !conflicts.is_empty() {
         lines.push(format!("changed in both places: {}", say_paths(&conflicts)));
-        "open each file changed in both places, keep what is right from the two versions between the <<<<<<< and >>>>>>> lines, delete those marker lines, then run `agent-devbox push`"
+        "open each file changed in both places, keep what is right from the two versions between the <<<<<<< and >>>>>>> lines, delete those marker lines, then run `perch push`"
     } else if !changes.is_empty() {
         lines.push(format!("not pushed yet: {}", say_paths(&changes)));
-        "run `agent-devbox push`"
+        "run `perch push`"
     } else {
-        "change the files, then run `agent-devbox push`"
+        "change the files, then run `perch push`"
     };
     let data = json!({ "app": state.slug, "folder": root, "commit": state.commit, "merged": merged, "changes": changes });
     finish(ctx, data, lines, next.into())?;
@@ -499,7 +503,7 @@ fn need_folder(here: Option<Here>, app: &str) -> CliResult<Here> {
         CliError::with_hint(
             ErrorCode::InvalidInput,
             "this is not an app's folder, so there is nothing to push",
-            format!("Go to the app's folder. If it is not on this computer, get it with `agent-devbox pull {app}`."),
+            format!("Go to the app's folder. If it is not on this computer, get it with `perch pull {app}`."),
         )
     })
 }
@@ -581,8 +585,7 @@ async fn save(
             if e.detail("reason") == Some(reasons::SAVE_PARENT_MISMATCH) {
                 e.message = "nothing was pushed: this app has newer saved work, from another computer or chat".into();
                 e.hint = Some(
-                    "Run `agent-devbox pull` to bring it in. Your changes stay. Then push again."
-                        .into(),
+                    "Run `perch pull` to bring it in. Your changes stay. Then push again.".into(),
                 );
             }
             Err(e)
@@ -615,7 +618,7 @@ pub async fn push(ctx: &Ctx<'_>, message: Option<String>) -> CliResult<ExitCode>
         return Err(CliError::with_hint(
             ErrorCode::InvalidInput,
             "every file of the app is gone from this folder, so nothing was pushed",
-            "Get them back with `agent-devbox pull <app> --folder <new folder>`.",
+            "Get them back with `perch pull <app> --folder <new folder>`.",
         ));
     }
     let saved = if changes.is_empty() && state.pending.is_none() && now.skipped.is_empty() {
@@ -745,12 +748,12 @@ fn is_failed(p: &PreviewView) -> bool {
 
 fn after_push(shown: &Shown) -> String {
     match &shown.preview {
-        _ if shown.overtaken => "run `agent-devbox pull` to bring the newer work in, then push again".into(),
+        _ if shown.overtaken => "run `perch pull` to bring the newer work in, then push again".into(),
         None => "tell the person what changed, in plain words".into(),
-        Some(p) if p.platform_failure => "wait a minute and run `agent-devbox push` again. If it fails the same way, tell the person that their work is saved and that whoever runs Agent Devbox must look at it".into(),
-        Some(p) if is_failed(p) => "fix what failed, then run `agent-devbox push` again. Do not tell the person it works yet".into(),
-        Some(p) if p.state == PreviewState::Waiting => "run `agent-devbox status` in a minute. If it still says that the preview has not started, tell the person that their work is saved and that whoever runs Agent Devbox must look at it".into(),
-        Some(p) if !p.finished => "run `agent-devbox status` in a few seconds to see the rest".into(),
+        Some(p) if p.platform_failure => "wait a minute and run `perch push` again. If it fails the same way, tell the person that their work is saved and that whoever runs Perch must look at it".into(),
+        Some(p) if is_failed(p) => "fix what failed, then run `perch push` again. Do not tell the person it works yet".into(),
+        Some(p) if p.state == PreviewState::Waiting => "run `perch status` in a minute. If it still says that the preview has not started, tell the person that their work is saved and that whoever runs Perch must look at it".into(),
+        Some(p) if !p.finished => "run `perch status` in a few seconds to see the rest".into(),
         Some(p) => format!(
             "{}then tell the person what changed and give them {}. When they are happy with it, offer to share or publish it",
             if shown.screenshot.is_some() { "look at the picture to see that it is right, " } else { "" },
@@ -891,18 +894,18 @@ pub async fn status(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
             if !f.changes.is_empty() {
                 lines.push(format!("not pushed yet: {}", say_paths(&f.changes)));
             }
-            "run `agent-devbox pull` to bring it in; changes made here stay".into()
+            "run `perch pull` to bring it in; changes made here stay".into()
         }
         Some(f) if !f.changes.is_empty() => {
             lines.push(format!("not pushed yet: {}", say_paths(&f.changes)));
-            "run `agent-devbox push`".into()
+            "run `perch push`".into()
         }
         _ if s
             .preview
             .as_ref()
             .is_some_and(|p| p.commit == s.draft.commit && is_failed(p)) =>
         {
-            "fix what failed, then run `agent-devbox push`".into()
+            "fix what failed, then run `perch push`".into()
         }
         Some(_) => {
             lines.push("Everything in this folder is saved.".into());
@@ -938,8 +941,7 @@ pub async fn history(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
             c.message
         ));
     }
-    let next =
-        "to go back to one of these: agent-devbox restore <version>. Later versions are kept";
+    let next = "to go back to one of these: perch restore <version>. Later versions are kept";
     finish(ctx, json!(h), lines, next.into())?;
     Ok(ExitCode::Ok)
 }
@@ -957,9 +959,7 @@ fn all_pushed(s: &AppStatus, folder: Option<&Here>, what: &str) -> CliResult<()>
             "this folder has changes that are not pushed: {}",
             say_paths(&f.changes)
         ),
-        format!(
-            "Run `agent-devbox push` first and let the person look at the result, then {what}."
-        ),
+        format!("Run `perch push` first and let the person look at the result, then {what}."),
     ))
 }
 
@@ -1116,7 +1116,9 @@ pub async fn share(ctx: &Ctx<'_>, req: Share) -> CliResult<ExitCode> {
         lines.push(if is_up(&r) {
             format!("The copy is ready at {url}")
         } else {
-            format!("The copy at {url} is still being prepared. `agent-devbox status` says when it is ready.")
+            format!(
+                "The copy at {url} is still being prepared. `perch status` says when it is ready."
+            )
         });
         up = Some(is_up(&r));
     }
@@ -1184,7 +1186,7 @@ pub async fn unshare(ctx: &Ctx<'_>, people: Vec<String>, app: &AppArg) -> CliRes
         .iter()
         .any(|a| a.still_allowed_via.iter().any(|w| w.allowed));
     let next = if still {
-        "tell the person that a group still lets them in, and ask whether to remove that group with `agent-devbox unshare <group>`"
+        "tell the person that a group still lets them in, and ask whether to remove that group with `perch unshare <group>`"
     } else {
         "tell the person. A page that is already open stops within about two minutes"
     };
@@ -1204,9 +1206,9 @@ fn someone_sees_the_live_app(l: &AccessListResponse) -> bool {
 /// Who can open what, besides the owner.
 fn viewer_lines(l: &AccessListResponse, live: bool) -> Vec<String> {
     let only_the_owner = match (live, l.grants.is_empty()) {
-        (true, _) if !someone_sees_the_live_app(l) => Some(
-            "Only the owner can open the live app. `agent-devbox share <email>` lets others in.",
-        ),
+        (true, _) if !someone_sees_the_live_app(l) => {
+            Some("Only the owner can open the live app. `perch share <email>` lets others in.")
+        }
         (false, true) => Some("Nobody else can open it."),
         _ => None,
     };
@@ -1230,8 +1232,7 @@ pub async fn viewers(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
     let s = ctx.client.app_status(&t.app).await?;
     let mut lines = vec![format!("{} owns it and can always open it.", l.owner_upn)];
     lines.extend(viewer_lines(&l, s.live.is_some()));
-    let next =
-        "agent-devbox share <email> adds someone; agent-devbox unshare <email> removes someone";
+    let next = "perch share <email> adds someone; perch unshare <email> removes someone";
     finish(ctx, json!(l), lines, next.into())?;
     Ok(ExitCode::Ok)
 }
@@ -1278,7 +1279,7 @@ pub async fn publish(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
             "Release {} is still being prepared. Nothing is published.",
             r.number
         )];
-        let next = "run `agent-devbox publish` again in a minute; it goes on from here";
+        let next = "run `perch publish` again in a minute; it goes on from here";
         finish(
             ctx,
             json!({ "app": s.app.slug, "release": r }),
@@ -1300,12 +1301,12 @@ pub async fn publish(ctx: &Ctx<'_>, app: &AppArg) -> CliResult<ExitCode> {
         ));
     }
     lines.extend(confirmation_lines(&asked));
-    let mut next = "give the person the link and say you cannot confirm it for them. They may do it without telling you, so run `agent-devbox status` before you next say what is live".to_string();
+    let mut next = "give the person the link and say you cannot confirm it for them. They may do it without telling you, so run `perch status` before you next say what is live".to_string();
     // Whoever could open a review copy does not follow the app when it goes live.
     let list = ctx.client.access_list(&t.app).await?;
     if !someone_sees_the_live_app(&list) {
         lines.push("Once it is live, only the owner can open it. The review copy is a separate link, and the people it was shared with are not let into the live app by it.".into());
-        next.push_str(". Once it is live, run `agent-devbox share <email>` for each person who should use the live app: it asks for one more confirmation, and an approver's");
+        next.push_str(". Once it is live, run `perch share <email>` for each person who should use the live app: it asks for one more confirmation, and an approver's");
     }
     finish(
         ctx,
@@ -1325,7 +1326,7 @@ pub async fn rollback(ctx: &Ctx<'_>, app: &AppArg, to: Option<u32>) -> CliResult
     let mut lines =
         vec!["The published app has NOT changed yet. A person has to confirm it.".to_string()];
     lines.extend(confirmation_lines(&asked));
-    let next = "give the person the link and say you cannot confirm it for them. The newer version stays saved. They may do it without telling you, so run `agent-devbox status` before you next say what is live".to_string();
+    let next = "give the person the link and say you cannot confirm it for them. The newer version stays saved. They may do it without telling you, so run `perch status` before you next say what is live".to_string();
     finish(ctx, json!({ "confirm": asked }), lines, next)?;
     Ok(ExitCode::Ok)
 }

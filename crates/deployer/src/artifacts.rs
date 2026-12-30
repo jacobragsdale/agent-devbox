@@ -10,11 +10,11 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_devbox_protocol::{
-    BuildEvidence, BuildFailedReport, BuildRef, BuiltOutcome, BuiltReport, DesiredDeployment,
-};
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
+use perch_protocol::{
+    BuildEvidence, BuildFailedReport, BuildRef, BuiltOutcome, BuiltReport, DesiredDeployment,
+};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -149,10 +149,7 @@ impl GitHubArtifacts {
         let api = Url::parse(&format!("{}/", api_url.trim_end_matches('/')))
             .context("--github-api-url")?;
         let mut headers = HeaderMap::new();
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_static("agent-devbox-deployer"),
-        );
+        headers.insert(USER_AGENT, HeaderValue::from_static("perch-deployer"));
         headers.insert(
             "X-GitHub-Api-Version",
             HeaderValue::from_static("2022-11-28"),
@@ -582,7 +579,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::manifests::tests::desired;
     use crate::memory::MemoryRegistry;
-    use agent_devbox_protocol::CheckResult;
+    use perch_protocol::CheckResult;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use zip::write::SimpleFileOptions;

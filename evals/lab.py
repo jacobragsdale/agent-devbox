@@ -8,13 +8,13 @@ sign-in and local Git repositories, and that script's stand-in for the deployer'
 top of that it runs:
 
 - a container per preview and per release, from the development image with the preview runner
-  (`adb-preview`), on a Docker network with no way out;
+  (`perch-preview`), on a Docker network with no way out;
 - Traefik with the chart's own middlewares, on 127.0.0.1 only, so the gateway decides who
   sees what;
 - a headless Chromium in a container, which can be any of the lab's people. It resolves only
   the lab's names, so it never asks this machine's DNS anything.
 
-Everything is named adb-evals-<slot>-* and removed by exact name.
+Everything is named perch-evals-<slot>-* and removed by exact name.
 """
 
 import base64
@@ -33,11 +33,11 @@ E = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(E)
 
 # Several labs run side by side, each with its own database, gateway and apps.
-SLOT = int(os.environ.get("ADB_EVALS_SLOT", "1"))
-PREFIX = f"adb-evals-{SLOT}-"
+SLOT = int(os.environ.get("PERCH_EVALS_SLOT", "1"))
+PREFIX = f"perch-evals-{SLOT}-"
 SCRATCH = ROOT / "target-scratch" / f"evals-{SLOT}"
 E.SCRATCH, E.PG = SCRATCH, f"{PREFIX}pg"
-IMAGE = os.environ.get("ADB_EVALS_IMAGE", "adb-evals-app:1")
+IMAGE = os.environ.get("PERCH_EVALS_IMAGE", "perch-evals-app:1")
 TRAEFIK_IMAGE = "traefik:v3.8.1"
 TRAEFIK, BROWSER, NETWORK = f"{PREFIX}traefik", f"{PREFIX}browser", f"{PREFIX}net"
 PORT = 18442 + SLOT
@@ -61,8 +61,8 @@ class Running:
             "docker", "run", "-d", "--name", self.name, "--network", NETWORK, "--memory", "1536m", "--cpus", "2",
             "--pids-limit", "512", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
             "--tmpfs", "/tmp:size=256m,mode=1777", "--mount", "type=volume,destination=/work",
-            "--mount", f"type=bind,source={self.lab.secrets / 'preview.token'},destination=/run/adb/token,readonly",
-            "--env", "ADB_PREVIEW_TOKEN_FILE=/run/adb/token", IMAGE, "adb-preview",
+            "--mount", f"type=bind,source={self.lab.secrets / 'preview.token'},destination=/run/perch/token,readonly",
+            "--env", "PERCH_PREVIEW_TOKEN_FILE=/run/perch/token", IMAGE, "perch-preview",
         ])  # fmt: skip
         out = E.run(
             [
@@ -126,8 +126,8 @@ class EvalLab(E.Lab):
             E.shutil.rmtree(SCRATCH)
         super().setup()
         # Its own copy: a build beside a running eval must not change what agents run.
-        self.cli_program = SCRATCH / "agent-devbox"
-        E.shutil.copy2(self.bin / "agent-devbox", self.cli_program)
+        self.cli_program = SCRATCH / "perch"
+        E.shutil.copy2(self.bin / "perch", self.cli_program)
         token = self.secrets / "preview.token"
         token.write_text(self.preview_token)
         token.chmod(0o644)  # The container's user is not this one.
@@ -181,7 +181,7 @@ class EvalLab(E.Lab):
                 if not r.ip:
                     continue
                 routers[f"{r.name}-auth"] = {
-                    "rule": f"Host(`{r.host}`) && PathPrefix(`/_adb/`)",
+                    "rule": f"Host(`{r.host}`) && PathPrefix(`/_perch/`)",
                     "service": "api",
                 }
                 routers[r.name] = {
@@ -196,17 +196,17 @@ class EvalLab(E.Lab):
                 router.update(entryPoints=["websecure"], tls={})
             stripped = [
                 "Cookie",
-                "X-Adb-Gateway-Secret",
-                "X_Adb_Gateway_Secret",
-                "X_Adb_User",
+                "X-Perch-Gateway-Secret",
+                "X_Perch_Gateway_Secret",
+                "X_Perch_User",
                 "Upgrade",
             ]
             middlewares = {
-                "secret": {"headers": {"customRequestHeaders": {"X-Adb-Gateway-Secret": self.gateway_secret}}},
+                "secret": {"headers": {"customRequestHeaders": {"X-Perch-Gateway-Secret": self.gateway_secret}}},
                 "auth": {"forwardAuth": {
                     "address": f"{api}/gateway/v1/authz", "trustForwardHeader": False,
-                    "authRequestHeaders": ["Cookie", "Service-Worker", "X-Adb-Gateway-Secret"],
-                    "authResponseHeaders": ["X-Adb-User"]}},
+                    "authRequestHeaders": ["Cookie", "Service-Worker", "X-Perch-Gateway-Secret"],
+                    "authResponseHeaders": ["X-Perch-User"]}},
                 "clean": {"headers": {"customRequestHeaders": dict.fromkeys(stripped, ""),
                                       "customResponseHeaders": {"Set-Cookie": ""}}},
             }  # fmt: skip

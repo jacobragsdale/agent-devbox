@@ -2,8 +2,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use agent_devbox_protocol::{redact_json, redact_text, Envelope, ErrorCode, MAX_STDOUT_BYTES};
 use chrono::Utc;
+use perch_protocol::{redact_json, redact_text, Envelope, ErrorCode, MAX_STDOUT_BYTES};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tempfile::NamedTempFile;

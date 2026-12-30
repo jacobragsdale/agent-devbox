@@ -3,10 +3,10 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: agent-devbox-api
+  name: perch-api
   namespace: {{ .Values.namespace }}
   labels:
-    app.kubernetes.io/name: agent-devbox
+    app.kubernetes.io/name: perch
     app.kubernetes.io/component: api
   {{- with .Values.ingress.apiAnnotations }}
   annotations:
@@ -26,7 +26,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: agent-devbox-api
+                name: perch-api
                 port:
                   name: http
 {{- end }}

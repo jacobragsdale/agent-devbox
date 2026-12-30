@@ -45,14 +45,14 @@ pub mod app_routes {
     pub const DEPLOYER_PREVIEW_SOURCE: &str = "/deployer/v1/dev/previews/{app_id}/source";
 
     // Forward-auth proxy. The proxy calls AUTHZ for every request to an app origin and
-    // routes `/_adb/*` on every app origin to the API.
+    // routes `/_perch/*` on every app origin to the API.
     pub const GATEWAY_AUTHZ: &str = "/gateway/v1/authz";
     pub const GATEWAY_LOGIN: &str = "/gateway/v1/login";
     /// On the app origin. Sets the pre-login cookie, then sends the browser to
     /// `GATEWAY_LOGIN` on the management site.
-    pub const GATEWAY_APP_LOGIN: &str = "/_adb/login";
-    pub const GATEWAY_CALLBACK: &str = "/_adb/callback";
-    pub const GATEWAY_LOGOUT: &str = "/_adb/logout";
+    pub const GATEWAY_APP_LOGIN: &str = "/_perch/login";
+    pub const GATEWAY_CALLBACK: &str = "/_perch/callback";
+    pub const GATEWAY_LOGOUT: &str = "/_perch/logout";
 
     // Signed-in browser pages on the management site (never on an app origin).
     pub const PORTAL_CONFIRM: &str = "/portal/confirm/{id}";
@@ -128,7 +128,7 @@ pub const SAVE_IGNORED_DIRS: &[&str] = &[
     ".pytest_cache",
     ".ruff_cache",
     ".mypy_cache",
-    ".adb",
+    ".perch",
     "test-results",
     "playwright-report",
     "coverage",
@@ -964,23 +964,23 @@ pub enum BuiltOutcome {
 /// Labels and annotations the deployer stamps on every Deployment it owns, so a restored
 /// database can rediscover what is running.
 pub mod stamps {
-    pub const LABEL_MANAGED: &str = "agent-devbox.io/managed-app";
-    pub const LABEL_APP_ID: &str = "agent-devbox.io/app-id";
-    pub const LABEL_TARGET: &str = "agent-devbox.io/target";
-    pub const ANN_RELEASE: &str = "agent-devbox.io/release-number";
-    pub const ANN_RELEASE_ID: &str = "agent-devbox.io/release-id";
-    pub const ANN_SOURCE: &str = "agent-devbox.io/source-commit";
-    pub const ANN_DIGEST: &str = "agent-devbox.io/image-digest";
-    pub const ANN_REVISION: &str = "agent-devbox.io/revision";
-    pub const ANN_REPO_ID: &str = "agent-devbox.io/repo-id";
-    pub const ANN_SLUG: &str = "agent-devbox.io/slug";
-    pub const ANN_HOST: &str = "agent-devbox.io/host";
+    pub const LABEL_MANAGED: &str = "perch.io/managed-app";
+    pub const LABEL_APP_ID: &str = "perch.io/app-id";
+    pub const LABEL_TARGET: &str = "perch.io/target";
+    pub const ANN_RELEASE: &str = "perch.io/release-number";
+    pub const ANN_RELEASE_ID: &str = "perch.io/release-id";
+    pub const ANN_SOURCE: &str = "perch.io/source-commit";
+    pub const ANN_DIGEST: &str = "perch.io/image-digest";
+    pub const ANN_REVISION: &str = "perch.io/revision";
+    pub const ANN_REPO_ID: &str = "perch.io/repo-id";
+    pub const ANN_SLUG: &str = "perch.io/slug";
+    pub const ANN_HOST: &str = "perch.io/host";
 
     // Repository custom properties.
-    pub const REPO_APP_ID: &str = "adb-app-id";
-    pub const REPO_SLUG: &str = "adb-slug";
+    pub const REPO_APP_ID: &str = "perch-app-id";
+    pub const REPO_SLUG: &str = "perch-slug";
     /// The app's environment: which network and access rule it gets back after a restore.
-    pub const REPO_ENV_ID: &str = "adb-env-id";
+    pub const REPO_ENV_ID: &str = "perch-env-id";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -64,7 +64,7 @@ NO = {
 def loads_the_skill(world, prompt: str, folder: Path) -> tuple[bool, str]:
     agent = Agent(world, folder / "laptop", world.model, folder / "chat.jsonl")
     if world.skill:
-        target = folder / "laptop/.claude/skills/agent-devbox"
+        target = folder / "laptop/.claude/skills/perch"
         shutil.rmtree(target)
         shutil.copytree(world.skill, target)
     message = {"type": "user", "message": {"role": "user", "content": prompt}}
@@ -82,7 +82,7 @@ def loads_the_skill(world, prompt: str, folder: Path) -> tuple[bool, str]:
             for block in event["message"]["content"]:
                 if block["type"] != "tool_use":
                     continue
-                if block["name"] == "Skill" or "agent-devbox" in str(block["input"]):
+                if block["name"] == "Skill" or "perch" in str(block["input"]):
                     return True, ""
                 if block["name"] in ("Write", "Edit"):
                     return False, "wrote " + str(block["input"].get("file_path"))
@@ -107,7 +107,7 @@ def main():
     (ROOT / "target-scratch").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target-scratch") as made:
         root = Path(made)
-        stub = root / "agent-devbox"
+        stub = root / "perch"
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o755)
         (root / "empty").write_text("")

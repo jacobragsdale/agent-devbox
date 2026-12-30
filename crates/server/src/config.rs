@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use agent_devbox_protocol::DirectoryKind;
-use agent_devbox_source::{GitHubConfig, SourceConfig};
 use clap::{Parser, ValueEnum};
+use perch_protocol::DirectoryKind;
+use perch_source::{GitHubConfig, SourceConfig};
 
 use crate::apps::web::normalize_host;
 use crate::apps::Builds;
@@ -38,73 +38,81 @@ impl From<AudienceDirectory> for DirectoryKind {
 #[derive(Clone, Debug, clap::Args)]
 pub struct AppArgs {
     /// Directory of app templates (`<dir>/<name>/template.toml` and `project/`).
-    #[arg(long, env = "ADB_TEMPLATES_DIR", default_value = "templates")]
+    #[arg(long, env = "PERCH_TEMPLATES_DIR", default_value = "templates")]
     pub templates_dir: PathBuf,
     /// Source host for app repositories and builds. Defaults to `memory`.
-    #[arg(long = "source", env = "ADB_SOURCE", value_enum)]
+    #[arg(long = "source", env = "PERCH_SOURCE", value_enum)]
     pub source: Option<SourceKind>,
-    #[arg(long, env = "ADB_SOURCE_LOCAL_DIR")]
+    #[arg(long, env = "PERCH_SOURCE_LOCAL_DIR")]
     pub source_local_dir: Option<PathBuf>,
     /// Program started for each dispatched lab build.
-    #[arg(long, env = "ADB_SOURCE_LOCAL_BUILD_COMMAND")]
+    #[arg(long, env = "PERCH_SOURCE_LOCAL_BUILD_COMMAND")]
     pub source_local_build_command: Option<PathBuf>,
     /// PORT: `https://api.github.com` or the GHE.com data-residency API host.
     #[arg(
         long,
-        env = "ADB_GITHUB_API_URL",
+        env = "PERCH_GITHUB_API_URL",
         default_value = "https://api.github.com"
     )]
     pub github_api_url: String,
     /// PORT: the organization that holds app repositories and nothing else.
-    #[arg(long, env = "ADB_GITHUB_ORG")]
+    #[arg(long, env = "PERCH_GITHUB_ORG")]
     pub github_org: Option<String>,
-    #[arg(long, env = "ADB_GITHUB_PROVISIONING_APP_ID")]
+    #[arg(long, env = "PERCH_GITHUB_PROVISIONING_APP_ID")]
     pub github_provisioning_app_id: Option<String>,
-    #[arg(long, env = "ADB_GITHUB_PROVISIONING_KEY_PATH")]
+    #[arg(long, env = "PERCH_GITHUB_PROVISIONING_KEY_PATH")]
     pub github_provisioning_key_path: Option<PathBuf>,
-    #[arg(long, env = "ADB_GITHUB_CONTENT_APP_ID")]
+    #[arg(long, env = "PERCH_GITHUB_CONTENT_APP_ID")]
     pub github_content_app_id: Option<String>,
-    #[arg(long, env = "ADB_GITHUB_CONTENT_KEY_PATH")]
+    #[arg(long, env = "PERCH_GITHUB_CONTENT_KEY_PATH")]
     pub github_content_key_path: Option<PathBuf>,
     /// Who builds releases: the source host's pipeline, or the dev deployer in a sandboxed
     /// pod (`--artifact-source pod` there).
-    #[arg(long, env = "ADB_BUILDS", value_enum, default_value_t = Builds::Pipeline)]
+    #[arg(long, env = "PERCH_BUILDS", value_enum, default_value_t = Builds::Pipeline)]
     pub builds: Builds,
     /// PORT: `owner/name` of the platform repository holding the one build workflow.
-    #[arg(long, env = "ADB_PIPELINE_REPO")]
+    #[arg(long, env = "PERCH_PIPELINE_REPO")]
     pub pipeline_repo: Option<String>,
-    #[arg(long, env = "ADB_PIPELINE_WORKFLOW", default_value = "app-release.yml")]
+    #[arg(
+        long,
+        env = "PERCH_PIPELINE_WORKFLOW",
+        default_value = "app-release.yml"
+    )]
     pub pipeline_workflow: String,
-    #[arg(long, env = "ADB_PIPELINE_REF", default_value = "main")]
+    #[arg(long, env = "PERCH_PIPELINE_REF", default_value = "main")]
     pub pipeline_ref: String,
     /// Public base URL of the management site (API and portal) for confirmation links.
-    /// PORT: the work management origin, such as `https://devbox.contoso.internal`.
-    #[arg(long, env = "ADB_PORTAL_URL", default_value = "http://127.0.0.1:8080")]
+    /// PORT: the work management origin, such as `https://perch.contoso.internal`.
+    #[arg(
+        long,
+        env = "PERCH_PORTAL_URL",
+        default_value = "http://127.0.0.1:8080"
+    )]
     pub portal_url: String,
     /// Directory group ID (objectGUID or Entra object ID) of app administrators.
-    #[arg(long, env = "ADB_ADMIN_GROUP")]
+    #[arg(long, env = "PERCH_ADMIN_GROUP")]
     pub admin_group: Option<String>,
     /// Directory group ID of approvers of new production audiences.
-    #[arg(long, env = "ADB_APPROVER_GROUP")]
+    #[arg(long, env = "PERCH_APPROVER_GROUP")]
     pub approver_group: Option<String>,
     /// Directory in which app audiences, approvers and administrators are resolved.
-    #[arg(long, env = "ADB_AUDIENCE_DIRECTORY", value_enum, default_value_t = AudienceDirectory::Ad)]
+    #[arg(long, env = "PERCH_AUDIENCE_DIRECTORY", value_enum, default_value_t = AudienceDirectory::Ad)]
     pub audience_directory: AudienceDirectory,
     /// Production app origins are `<slug>.<domain>`. PORT: a registrable domain different
     /// from the portal's, such as `apps.contoso-apps.example.com`.
-    #[arg(long, env = "ADB_APPS_PROD_DOMAIN")]
+    #[arg(long, env = "PERCH_APPS_PROD_DOMAIN")]
     pub apps_prod_domain: Option<String>,
     /// Review origins are `<slug>-r<number>-<random>.<domain>`. PORT: as above.
-    #[arg(long, env = "ADB_APPS_DEV_DOMAIN")]
+    #[arg(long, env = "PERCH_APPS_DEV_DOMAIN")]
     pub apps_dev_domain: Option<String>,
     /// File holding the dev deployer's bearer token; read again when it changes.
-    #[arg(long, env = "ADB_DEPLOYER_TOKEN_DEV_FILE")]
+    #[arg(long, env = "PERCH_DEPLOYER_TOKEN_DEV_FILE")]
     pub deployer_token_dev_file: Option<PathBuf>,
     /// File holding the prod deployer's bearer token; read again when it changes.
-    #[arg(long, env = "ADB_DEPLOYER_TOKEN_PROD_FILE")]
+    #[arg(long, env = "PERCH_DEPLOYER_TOKEN_PROD_FILE")]
     pub deployer_token_prod_file: Option<PathBuf>,
     /// File holding the secret the gateway proxy sends to `/gateway/v1/authz`.
-    #[arg(long, env = "ADB_GATEWAY_SECRET_FILE")]
+    #[arg(long, env = "PERCH_GATEWAY_SECRET_FILE")]
     pub gateway_secret_file: Option<PathBuf>,
 }
 
@@ -206,30 +214,30 @@ impl AppArgs {
 /// PORT: directory endpoints and credentials.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct DirectoryConfig {
-    #[arg(long, env = "ADB_LDAP_URL", hide_env_values = true)]
+    #[arg(long, env = "PERCH_LDAP_URL", hide_env_values = true)]
     pub ldap_url: Option<String>,
-    #[arg(long, env = "ADB_LDAP_DOMAIN", hide_env_values = true)]
+    #[arg(long, env = "PERCH_LDAP_DOMAIN", hide_env_values = true)]
     pub ldap_domain: Option<String>,
-    #[arg(long, env = "ADB_LDAP_BASE_DN", hide_env_values = true)]
+    #[arg(long, env = "PERCH_LDAP_BASE_DN", hide_env_values = true)]
     pub ldap_base_dn: Option<String>,
-    #[arg(long, env = "ADB_LDAP_BIND_DN", hide_env_values = true)]
+    #[arg(long, env = "PERCH_LDAP_BIND_DN", hide_env_values = true)]
     pub ldap_bind_dn: Option<String>,
-    #[arg(long, env = "ADB_LDAP_BIND_PASSWORD", hide_env_values = true)]
+    #[arg(long, env = "PERCH_LDAP_BIND_PASSWORD", hide_env_values = true)]
     pub ldap_bind_password: Option<String>,
-    #[arg(long, env = "ADB_ENTRA_TENANT_ID", hide_env_values = true)]
+    #[arg(long, env = "PERCH_ENTRA_TENANT_ID", hide_env_values = true)]
     pub entra_tenant_id: Option<String>,
-    #[arg(long, env = "ADB_ENTRA_CLIENT_ID", hide_env_values = true)]
+    #[arg(long, env = "PERCH_ENTRA_CLIENT_ID", hide_env_values = true)]
     pub entra_client_id: Option<String>,
-    #[arg(long, env = "ADB_ENTRA_CLIENT_SECRET", hide_env_values = true)]
+    #[arg(long, env = "PERCH_ENTRA_CLIENT_SECRET", hide_env_values = true)]
     pub entra_client_secret: Option<String>,
-    #[arg(long, env = "ADB_ENTRA_TOKEN_FILE", hide_env_values = true)]
+    #[arg(long, env = "PERCH_ENTRA_TOKEN_FILE", hide_env_values = true)]
     pub entra_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "agent-devbox-server",
-    about = "Control plane for agent-devbox: the API, the portal and the app gateway check"
+    name = "perch-server",
+    about = "Control plane for perch: the API, the portal and the app gateway check"
 )]
 pub struct CliArgs {
     #[command(flatten)]
@@ -237,27 +245,27 @@ pub struct CliArgs {
     #[command(flatten)]
     pub apps: AppArgs,
 
-    #[arg(long, env = "ADB_LISTEN", default_value = "127.0.0.1:8080")]
+    #[arg(long, env = "PERCH_LISTEN", default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
 
     /// Path to the static `envs.toml` catalog file.
-    #[arg(long, env = "ADB_CATALOG")]
+    #[arg(long, env = "PERCH_CATALOG")]
     pub catalog: PathBuf,
 
-    #[arg(long, env = "ADB_DATABASE_URL", hide_env_values = true)]
+    #[arg(long, env = "PERCH_DATABASE_URL", hide_env_values = true)]
     pub database_url: String,
 
     /// Signs viewer sessions, sign-in codes and CSRF tokens. Required in non-dev mode.
-    #[arg(long, env = "ADB_JWT_SECRET", hide_env_values = true)]
+    #[arg(long, env = "PERCH_JWT_SECRET", hide_env_values = true)]
     pub jwt_secret: Option<String>,
 
     /// Explicit opt-in flag enabling `X-Dev-User` / `X-Dev-Groups` and `StaticDevDirectory`.
     /// Must stay `false` in production.
-    #[arg(long, env = "ADB_DEV_AUTH", default_value_t = false)]
+    #[arg(long, env = "PERCH_DEV_AUTH", default_value_t = false)]
     pub dev_auth: bool,
 
     /// Seconds between passes over builds, review expiry and confirmations.
-    #[arg(long, env = "ADB_RECONCILE_INTERVAL_SECS", default_value_t = 30)]
+    #[arg(long, env = "PERCH_RECONCILE_INTERVAL_SECS", default_value_t = 30)]
     pub reconcile_interval_secs: u64,
 }
 
@@ -274,10 +282,10 @@ impl ServerConfig {
         let jwt_secret = match &args.jwt_secret {
             Some(s) if !s.trim().is_empty() => s.clone(),
             _ if args.dev_auth => {
-                tracing::warn!("ADB_JWT_SECRET not set; using an ephemeral secret (--dev-auth)");
+                tracing::warn!("PERCH_JWT_SECRET not set; using an ephemeral secret (--dev-auth)");
                 uuid::Uuid::new_v4().simple().to_string()
             }
-            _ => anyhow::bail!("ADB_JWT_SECRET is required when --dev-auth is not enabled"),
+            _ => anyhow::bail!("PERCH_JWT_SECRET is required when --dev-auth is not enabled"),
         };
         let source = args.apps.source_config()?;
         let portal_url = &mut args.apps.portal_url;
@@ -316,7 +324,7 @@ mod tests {
     #[test]
     fn the_signing_key_is_required_outside_dev_auth() {
         let err = config(&[]).unwrap_err().to_string();
-        assert!(err.contains("ADB_JWT_SECRET"), "{err}");
+        assert!(err.contains("PERCH_JWT_SECRET"), "{err}");
         assert!(config(&["--jwt-secret", " "]).is_err());
         assert_eq!(config(&["--jwt-secret", "j"]).unwrap().jwt_secret, "j");
         let dev = config(&["--dev-auth"]).unwrap();
@@ -350,7 +358,7 @@ mod tests {
             "--pipeline-repo",
             "contoso/app-pipeline",
             "--portal-url",
-            "https://devbox.contoso.internal/",
+            "https://perch.contoso.internal/",
             "--audience-directory",
             "entra",
             "--approver-group",
@@ -366,7 +374,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         let apps = &cfg.args.apps;
-        assert_eq!(apps.portal_url, "https://devbox.contoso.internal");
+        assert_eq!(apps.portal_url, "https://perch.contoso.internal");
         // The dev directory's seeded administrators administer a `--dev-auth` server.
         assert_eq!(
             apps.admin_group.as_deref(),
@@ -377,7 +385,7 @@ mod tests {
 
     #[test]
     fn app_domains_stay_off_the_portal() {
-        let portal = ["--dev-auth", "--portal-url", "https://devbox.example.com"];
+        let portal = ["--dev-auth", "--portal-url", "https://perch.example.com"];
         let with = |extra: &[&str]| config(&[&portal[..], extra].concat());
         let cfg = with(&[
             "--apps-prod-domain",
@@ -390,9 +398,9 @@ mod tests {
         assert_eq!(apps.apps_prod_domain.as_deref(), Some("apps.example.net"));
         assert_eq!(apps.apps_dev_domain.as_deref(), Some("review.example.org"));
         for (flag, domain) in [
-            ("--apps-prod-domain", "devbox.example.com"),
+            ("--apps-prod-domain", "perch.example.com"),
             ("--apps-prod-domain", "example.com"),
-            ("--apps-dev-domain", "apps.devbox.example.com"),
+            ("--apps-dev-domain", "apps.perch.example.com"),
             ("--apps-dev-domain", "not a domain"),
             ("--apps-dev-domain", "localhost"),
         ] {

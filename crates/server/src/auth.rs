@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_devbox_protocol::{AccessSpec, DirectoryKind, GroupRef, PrincipalKind};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use perch_protocol::{AccessSpec, DirectoryKind, GroupRef, PrincipalKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,7 +31,7 @@ pub const DEV_GROUP_RISK_NAME: &str = "sg-risk-dev-ro";
 pub const DEV_DANA_PRINCIPAL_ID: &str = "00000000-0000-0000-0000-00000000da1a";
 pub const DEV_DANA_UPN: &str = "dana@contoso.com";
 pub const DEV_GROUP_ADMIN_ID: &str = "33333333-3333-3333-3333-333333333333";
-pub const DEV_GROUP_ADMIN_NAME: &str = "sg-adb-app-admins";
+pub const DEV_GROUP_ADMIN_NAME: &str = "sg-perch-app-admins";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallerIdentity {

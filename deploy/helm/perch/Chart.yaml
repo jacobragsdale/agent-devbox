@@ -1,0 +1,6 @@
+apiVersion: v2
+name: perch
+description: The perch control plane, the app deployers and the namespaces apps run in
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

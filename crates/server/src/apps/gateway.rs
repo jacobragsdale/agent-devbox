@@ -2,23 +2,23 @@
 //! request; the API answers from PostgreSQL and the directory, never from anything the
 //! browser sends except its session cookie.
 //!
-//! Sign-in starts and ends on the app origin. `/_adb/login` sets a short-lived pre-login
+//! Sign-in starts and ends on the app origin. `/_perch/login` sets a short-lived pre-login
 //! cookie and sends the browser to the management site with a `state` that binds the host
 //! to that cookie; the management site mints a single-use code for that host and cookie;
-//! `/_adb/callback` accepts the code only from the browser holding the cookie. A sign-in
+//! `/_perch/callback` accepts the code only from the browser holding the cookie. A sign-in
 //! link made in one browser therefore cannot sign another browser in, and a session for
 //! one host is refused on every other.
 //!
 //! `authz` never sets a cookie on any status, since a proxy may copy one onto the app's
-//! response. Cookies are set only on `/_adb/*`.
+//! response. Cookies are set only on `/_perch/*`.
 
-use agent_devbox_protocol::{app_routes, AccessScope, AppState};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use chrono::{Duration, Utc};
+use perch_protocol::{app_routes, AccessScope, AppState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -33,13 +33,13 @@ use crate::auth::{
 };
 use crate::error::ApiError;
 
-pub const SESSION_COOKIE: &str = "__Host-adb-session";
-pub const PRELOGIN_COOKIE: &str = "__Host-adb-prelogin";
-pub const SECRET_HEADER: &str = "x-adb-gateway-secret";
-pub const USER_HEADER: &str = "x-adb-user";
+pub const SESSION_COOKIE: &str = "__Host-perch-session";
+pub const PRELOGIN_COOKIE: &str = "__Host-perch-prelogin";
+pub const SECRET_HEADER: &str = "x-perch-gateway-secret";
+pub const USER_HEADER: &str = "x-perch-user";
 const SESSION_KIND: &str = "gateway-session";
 const CODE_KIND: &str = "gateway-code";
-const STATE_LABEL: &str = "adb-gateway-prelogin";
+const STATE_LABEL: &str = "perch-gateway-prelogin";
 const SESSION_TTL_HOURS: i64 = 8;
 const CODE_TTL_SECS: i64 = 60;
 const PRELOGIN_TTL_SECS: i64 = 600;
@@ -283,7 +283,7 @@ fn denied() -> Response {
     )
 }
 
-/// `GET /gateway/v1/authz`: 200 with `X-Adb-User` and an empty `Cookie` to allow; 302 or
+/// `GET /gateway/v1/authz`: 200 with `X-Perch-User` and an empty `Cookie` to allow; 302 or
 /// 401 to sign in; 403 to refuse. Never `Set-Cookie`.
 async fn authz_handler(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     let mut response = match authz(&state, &headers).await {
@@ -400,7 +400,7 @@ struct AppLoginQuery {
     rd: Option<String>,
 }
 
-/// `GET /_adb/login` on an app origin: sets the pre-login cookie and sends the browser to
+/// `GET /_perch/login` on an app origin: sets the pre-login cookie and sends the browser to
 /// sign in on the management site.
 async fn app_login_handler(
     State(state): State<ApiState>,
@@ -515,7 +515,7 @@ struct CallbackQuery {
     rd: Option<String>,
 }
 
-/// `GET /_adb/callback` on an app origin: trades a code for this host's session cookie.
+/// `GET /_perch/callback` on an app origin: trades a code for this host's session cookie.
 async fn callback_handler(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -595,7 +595,7 @@ async fn callback(
     Ok(response)
 }
 
-/// `GET /_adb/logout` on an app origin: forgets this host's session.
+/// `GET /_perch/logout` on an app origin: forgets this host's session.
 async fn logout_handler() -> Response {
     let mut response = html(
         StatusCode::OK,
@@ -605,7 +605,7 @@ async fn logout_handler() -> Response {
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_static(
-            "__Host-adb-session=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+            "__Host-perch-session=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
         ),
     );
     response
